@@ -13,6 +13,7 @@ _FIXED: dict[str, dace.dtypes.typeclass] = {
     "fp16": dace.float16,
     "fp32": dace.float32,
     "fp64": dace.float64,
+    "fp16sr": dace.float16sr,
     "fp32sr": dace.float32sr,
     "fp64sr": dace.float64sr,
 }

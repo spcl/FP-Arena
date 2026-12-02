@@ -141,6 +141,53 @@ FP_ARENA_HD inline float stochastic_round_to_float(double x) {
 }
 
 //==========================================================================
+// fp16 (IEEE binary16) stochastic rounding: round a double to half bits.
+//
+// The half grid spacing at |x| is ``ulp = 2^(e - 10)`` with ``e`` the binade
+// of |x|, clamped at -14 so subnormals share the smallest normal spacing.
+// ``|x| / ulp`` scales by a power of two (exact) and lies below 2^11, so its
+// integer part ``m`` and fraction are exact; ``m`` rounds up with probability
+// equal to the fraction. Integer and bit arithmetic only, host and device.
+//==========================================================================
+FP_ARENA_HD inline double pow2(int e) {
+    return bits_to_f64(static_cast<uint64_t>(e + 1023) << 52);  // normal range only
+}
+
+FP_ARENA_HD inline uint16_t stochastic_round_to_half_bits(double x) {
+    uint64_t bits = f64_to_bits(x);
+    uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
+    double ax = f64_abs(x);
+    if (ax != ax)
+        return 0x7E00;  // NaN
+    if (ax >= 65536.0)
+        return sign | 0x7C00u;  // beyond the largest binade: inf
+
+    int e = static_cast<int>((f64_to_bits(ax) >> 52) & 0x7FF) - 1023;
+    if (e < -14)
+        e = -14;
+    double q = ax * pow2(10 - e);  // exact, in [0, 2^11)
+    uint32_t m = static_cast<uint32_t>(q);
+    double frac = q - static_cast<double>(m);  // exact
+    if (frac != 0.0 && random_unit_double() < frac)
+        m += 1;
+    // m in [0, 2048]: the binade's encoding plus m - 1024 covers subnormals,
+    // normals and the carry into the next binade (or inf) alike.
+    return sign | static_cast<uint16_t>(((e + 15) << 10) + static_cast<int>(m) - 1024);
+}
+
+// Exact binary16 -> double.
+FP_ARENA_HD inline double half_bits_to_double(uint16_t h) {
+    double sign = (h & 0x8000u) ? -1.0 : 1.0;
+    int exp = (h >> 10) & 0x1F;
+    int mant = h & 0x3FF;
+    if (exp == 0)
+        return sign * mant * pow2(-24);
+    if (exp == 31)
+        return mant ? bits_to_f64(0x7FF8000000000000ull) : sign * bits_to_f64(0x7FF0000000000000ull);
+    return sign * (1024 + mant) * pow2(exp - 25);
+}
+
+//==========================================================================
 // fp64 stochastic rounding.
 //
 // There is no wider native type to round from, so the exact result of an

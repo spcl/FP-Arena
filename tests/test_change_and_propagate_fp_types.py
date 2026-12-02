@@ -1,3 +1,4 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 import re
 import shutil
 
@@ -10,6 +11,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
 from dace.transformation.dataflow import MapFusion
 
+import fp_arena
 from fp_arena.corpus.heat3d import heat3d_kernel
 from fp_arena.dtypes import mpfr
 from fp_arena.search.retarget import apply_target
@@ -1838,6 +1840,116 @@ def test_reference_rejected():
         change_and_propagate_fp_types(sdfg, {"A": dace.float32})
 
 
+def _product_sdfg(n: int) -> dace.SDFG:
+    """C = A * B elementwise, all fp64 and non-transient, through a transient T."""
+    sdfg = dace.SDFG("storage_only_product")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [n], dace.float64)
+    sdfg.add_transient("T", [n], dace.float64)
+    first = sdfg.add_state("mul")
+    first.add_mapped_tasklet(
+        "mul",
+        {"i": f"0:{n}"},
+        {"a": dace.Memlet("A[i]"), "b": dace.Memlet("B[i]")},
+        "t = a * b",
+        {"t": dace.Memlet("T[i]")},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "copy")
+    second.add_mapped_tasklet(
+        "copy",
+        {"i": f"0:{n}"},
+        {"t": dace.Memlet("T[i]")},
+        "c = t",
+        {"c": dace.Memlet("C[i]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_storage_only_computes_at_the_original_type():
+    """Inputs stored as fp16, product computed and kept in fp64."""
+    n = 64
+    sdfg = _product_sdfg(n)
+    change_and_propagate_fp_types(
+        sdfg, {"A": dace.float16, "B": dace.float16}, storage_only=True
+    )
+    sdfg.validate()
+
+    assert sdfg.arrays["fp_casted_A_float16"].dtype == dace.float16
+    assert sdfg.arrays["T"].dtype == dace.float64
+    assert sdfg.arrays["C"].dtype == dace.float64
+
+    rng = np.random.default_rng(0)
+    A = rng.uniform(1.0, 2.0, n)
+    B = rng.uniform(1.0, 2.0, n)
+    C = np.zeros(n)
+    sdfg(A=A, B=B, C=C)
+    A16 = A.astype(np.float16)
+    B16 = B.astype(np.float16)
+    np.testing.assert_array_equal(C, A16.astype(np.float64) * B16.astype(np.float64))
+    # An fp16 product would round: the check above tells the two apart.
+    assert not np.array_equal(C, (A16 * B16).astype(np.float64))
+
+
+def test_storage_only_rounds_stores():
+    """A pinned output is rounded on store; the transient feeding it stays fp64."""
+    n = 64
+    sdfg = _product_sdfg(n)
+    change_and_propagate_fp_types(sdfg, {"C": dace.float16}, storage_only=True)
+    sdfg.validate()
+    assert sdfg.arrays["T"].dtype == dace.float64
+
+    rng = np.random.default_rng(1)
+    A = rng.uniform(1.0, 2.0, n)
+    B = rng.uniform(1.0, 2.0, n)
+    C = np.zeros(n)
+    sdfg(A=A, B=B, C=C)
+    np.testing.assert_array_equal(C, (A * B).astype(np.float16).astype(np.float64))
+
+
+def test_storage_only_rejects_library_node_on_retyped_data():
+    """A Reduce would read the fp16 array in place and sum at fp16."""
+    sdfg = dace.SDFG("storage_only_reduce")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_scalar("S", dace.float64, transient=True)
+    s = sdfg.add_state("s")
+    reduce_node = Reduce("sum", "lambda a, b: a + b", axes=[0], identity=0)
+    s.add_node(reduce_node)
+    s.add_edge(s.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:4]"))
+    s.add_edge(reduce_node, "_out", s.add_write("S"), None, dace.Memlet("S"))
+
+    with pytest.raises(NotImplementedError, match="storage_only"):
+        change_and_propagate_fp_types(sdfg, {"A": dace.float16}, storage_only=True)
+
+
+def test_float16sr_widens_with_double():
+    """float16sr joined with fp64 gives float64sr."""
+    n = 8
+    sdfg = _product_sdfg(n)
+    change_and_propagate_fp_types(sdfg, {"A": fp_arena.float16sr})
+    assert sdfg.arrays["T"].dtype == fp_arena.float64sr
+
+
+def test_float16sr_end_to_end():
+    """Pinned float16sr inputs: the product is a half within one half ulp of the exact one."""
+    n = 64
+    sdfg = _product_sdfg(n)
+    change_and_propagate_fp_types(
+        sdfg, {"A": fp_arena.float16sr, "B": fp_arena.float16sr}
+    )
+    assert sdfg.arrays["T"].dtype == fp_arena.float16sr
+
+    rng = np.random.default_rng(2)
+    A = rng.uniform(1.0, 2.0, n).astype(np.float16).astype(np.float64)
+    B = rng.uniform(1.0, 2.0, n).astype(np.float16).astype(np.float64)
+    C = np.zeros(n)
+    sdfg(A=A, B=B, C=C)
+    exact = A * B
+    np.testing.assert_array_equal(C, C.astype(np.float16).astype(np.float64))
+    assert np.all(np.abs(C - exact) < np.spacing(exact.astype(np.float16)))
+
+
 if __name__ == "__main__":
     test_transient_intermediate_propagates()
     test_all_nontransient_interface_preserved()
@@ -1896,4 +2008,9 @@ if __name__ == "__main__":
     test_write_through_view_into_pinned_array()
     test_reinterpreting_view_rejected()
     test_reference_rejected()
+    test_storage_only_computes_at_the_original_type()
+    test_storage_only_rounds_stores()
+    test_storage_only_rejects_library_node_on_retyped_data()
+    test_float16sr_widens_with_double()
+    test_float16sr_end_to_end()
     print("All tests passed.")

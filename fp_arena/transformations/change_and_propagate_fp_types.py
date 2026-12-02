@@ -1,3 +1,4 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 from __future__ import annotations
 
 import ast
@@ -15,7 +16,7 @@ from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation.transformation import ExpandTransformation
 from tqdm.auto import tqdm
 
-from fp_arena.dtypes import float32sr, float64sr, mpfr
+from fp_arena.dtypes import float16sr, float32sr, float64sr, mpfr
 
 # Default promotion rules for the standard float/SR types.
 DEFAULT_PROMOTION_RULES: dict[frozenset, dace.dtypes.typeclass] = {
@@ -32,6 +33,12 @@ DEFAULT_PROMOTION_RULES: dict[frozenset, dace.dtypes.typeclass] = {
     frozenset({dace.float64, float64sr}): float64sr,
     # Two SR floats: widen.
     frozenset({float32sr, float64sr}): float64sr,
+    # float16sr: an exact half joins it; wider types widen it.
+    frozenset({dace.float16, float16sr}): float16sr,
+    frozenset({dace.float32, float16sr}): float32sr,
+    frozenset({dace.float64, float16sr}): float64sr,
+    frozenset({float16sr, float32sr}): float32sr,
+    frozenset({float16sr, float64sr}): float64sr,
 }
 
 
@@ -45,7 +52,14 @@ def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
         return False
     if isinstance(tc, dace.mpfr):
         return True
-    return tc in (dace.float16, dace.float32, dace.float64, float32sr, float64sr)
+    return tc in (
+        dace.float16,
+        dace.float32,
+        dace.float64,
+        float16sr,
+        float32sr,
+        float64sr,
+    )
 
 
 # Returns the promoted type of *t1* and *t2* according to *rules*.
@@ -451,9 +465,10 @@ def _input_join(
     node: nodes.Tasklet,
     sdfg: dace.SDFG,
     rules: dict[frozenset, dace.dtypes.typeclass],
+    compute_types: dict[str, dace.dtypes.typeclass],
 ) -> dace.dtypes.typeclass | None:
     in_types = [
-        sdfg.arrays[e.data.data].dtype
+        compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype)
         for e in state.in_edges(node)
         if e.dst_conn is not None and e.data is not None and e.data.data is not None
     ]
@@ -486,6 +501,27 @@ def _has_bulk_fp_connector(
         if isinstance(connectors.get(conn), dace.dtypes.pointer):
             return True
     return False
+
+
+# Storage-only retyping leaves a library node or a bulk (pointer) tasklet
+# reading a retyped container in place, so it would compute at the storage type.
+def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
+    for state in _states_in_order(sdfg):
+        for node in state.nodes():
+            if not isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
+                continue
+            if isinstance(node, nodes.Tasklet) and not _has_bulk_fp_connector(
+                state, node, sdfg
+            ):
+                continue
+            touched = {
+                e.data.data for e in state.all_edges(node) if e.data.data is not None
+            } & retyped
+            if touched:
+                raise NotImplementedError(
+                    f"storage_only: {node.label!r} reads or writes {sorted(touched)} "
+                    "as a whole subset; expand library nodes or split the tasklet first"
+                )
 
 
 # Reads edge *e*'s array, converts it to *dtype*, and feeds that to the tasklet.
@@ -534,18 +570,21 @@ def _cast_after(
 
 # Gives every conversion hidden inside a tasklet a node of its own: a tasklet
 # reads and writes exactly one floating-point dtype -- the join of the types it
-# reads -- and each conversion to or from it lives in a cast tasklet.
+# reads (taken from *compute_types* where given) -- and each conversion to or
+# from it lives in a cast tasklet.
 def _homogenize_tasklet_dtypes(
     sdfg: dace.SDFG,
     rules: dict[frozenset, dace.dtypes.typeclass],
     constant_tasklets: set[int] = frozenset(),
     constant_type: dace.dtypes.typeclass | None = None,
+    compute_types: dict[str, dace.dtypes.typeclass] | None = None,
 ) -> None:
+    compute_types = compute_types or {}
     for state in _states_in_order(sdfg):
         for node in list(state.nodes()):
             if not isinstance(node, nodes.Tasklet):
                 continue
-            join = _input_join(state, node, sdfg, rules)
+            join = _input_join(state, node, sdfg, rules, compute_types)
             # The tasklet's literals take part in the operation at the
             # constant type too (see _add_constant_sources).
             if join is not None and id(node) in constant_tasklets:
@@ -1230,6 +1269,7 @@ def change_and_propagate_fp_types(
     constant_type: dace.dtypes.typeclass | None = None,
     report: bool = False,
     preserve_interface: bool = True,
+    storage_only: bool = False,
 ) -> None:
     """Retarget the floating-point types of ``sdfg``: pin ``initial_types`` (top-level array name ->
     type), propagate them through the dataflow under ``promotion_rules`` and insert the casts the result
@@ -1239,6 +1279,11 @@ def change_and_propagate_fp_types(
     keeps its type for the caller: the program works on a transient ``fp_casted_<name>_<type>`` copied
     in at the start and out at the end. Without it the argument itself takes the new type, and the
     caller passes (and reads back) data of that type.
+
+    With ``storage_only`` only the pinned containers change type: nothing propagates, and every
+    tasklet computes at the join of the types its inputs had before the pass. A value stored in a
+    pinned container is converted on store and widened back on load, e.g. pinning the fp64 inputs to
+    fp16 keeps every operation in fp64 and only rounds the stored data.
     """
 
     # Use default promotion rules if none are provided.
@@ -1327,14 +1372,17 @@ def change_and_propagate_fp_types(
             elif widens:
                 pins[_sym(sd, name)] = constant_type
 
-    inferred = _infer_types(
-        members,
-        producers,
-        consumers,
-        pins,
-        original_types,
-        rules,
-    )
+    if storage_only:
+        inferred = {rep: pins.get(rep, original_types[rep]) for rep in members}
+    else:
+        inferred = _infer_types(
+            members,
+            producers,
+            consumers,
+            pins,
+            original_types,
+            rules,
+        )
 
     # Optional report, with level-qualified names (the root level stays unqualified).
     if report:
@@ -1360,16 +1408,32 @@ def change_and_propagate_fp_types(
 
     for sd in sdfgs:
         level_inferred = {name: inferred[uf.find((id(sd), name))] for name in sd.arrays}
+        level_original = {name: desc.dtype for name, desc in sd.arrays.items()}
         for name, dtype in level_inferred.items():
             if sd.arrays[name].dtype != dtype:
                 sd.arrays[name].dtype = dtype
 
         _apply_connector_types(sd, level_inferred)
+        if storage_only:
+            _check_storage_only(
+                sd,
+                {
+                    name
+                    for name, dtype in level_inferred.items()
+                    if not _types_equal(dtype, level_original[name])
+                },
+            )
 
         # Give every conversion a node of its own: first the ones a tasklet body
         # would otherwise hide, then those on edges between differently-typed
         # containers.
-        _homogenize_tasklet_dtypes(sd, rules, literal_tasklets, constant_type)
+        _homogenize_tasklet_dtypes(
+            sd,
+            rules,
+            literal_tasklets,
+            constant_type,
+            level_original if storage_only else None,
+        )
         _insert_edge_casts(sd)
         _cast_mixed_half_ternaries(sd)
         _cast_half_powers(sd)

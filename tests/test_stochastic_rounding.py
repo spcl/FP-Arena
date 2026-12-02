@@ -116,3 +116,51 @@ def test_fp64sr_exact_sum_is_deterministic():
     C = np.zeros(n, np.float64)
     sdfg(A=A, B=B, C=C)
     assert np.all(C == 1.25)
+
+
+def _p_up(sdfg: dace.SDFG, value: float, low: float, high: float, n: int) -> float:
+    """Cast ``n`` copies of ``value`` to float16sr; only ``low``/``high`` may appear."""
+    A = np.full(n, value, np.float64)
+    C = np.zeros(n, np.float16)
+    sdfg(A=A, C=C)
+    assert np.isin(C, np.array([low, high], np.float16)).all()
+    return float(np.mean(C == np.float16(high)))
+
+
+def test_fp16sr_probability_proportional_to_distance():
+    n = 2_000_000
+    sdfg = _cast_sdfg("f16sr_cast", dace.float64, fp_arena.float16sr, n)
+    # The half ulp at 1024 is 1.0.
+    p_up = _p_up(sdfg, 1024.3, 1024.0, 1025.0, n)
+    assert abs(p_up - 0.3) < 0.01, p_up
+
+
+def test_fp16sr_subnormal_probability():
+    n = 2_000_000
+    tiny = 2.0**-24  # smallest half subnormal
+    sdfg = _cast_sdfg("f16sr_subnormal", dace.float64, fp_arena.float16sr, n)
+    p_up = _p_up(sdfg, 0.25 * tiny, 0.0, tiny, n)
+    assert abs(p_up - 0.25) < 0.01, p_up
+
+
+def test_fp16sr_exact_and_special_values_are_deterministic():
+    finite = [0.5, -3.0, 65504.0, 2.0**-24, 0.0]
+    values = np.array(finite + [np.inf, -np.inf, 1e6], np.float64)
+    expected = np.array(finite + [np.inf, -np.inf, np.inf], np.float16)
+    sdfg = _cast_sdfg("f16sr_exact", dace.float64, fp_arena.float16sr, values.size)
+    C = np.zeros(values.size, np.float16)
+    sdfg(A=values, C=C)
+    np.testing.assert_array_equal(C, expected)
+
+
+def test_fp16sr_add_half_ulp_rounds_half_the_time():
+    n = 2_000_000
+    sdfg = _add_sdfg("f16sr_add", fp_arena.float16sr, n)
+    # The half ulp at 2048 is 2.0, so 2048 + 1 lies halfway to 2050.
+    A = np.full(n, 2048.0, np.float16)
+    B = np.full(n, 1.0, np.float16)
+    C = np.zeros(n, np.float16)
+    sdfg(A=A, B=B, C=C)
+    assert np.isin(C, np.array([2048.0, 2050.0], np.float16)).all()
+    p_up = float(np.mean(C == np.float16(2050.0)))
+    assert abs(p_up - 0.5) < 0.01, p_up
