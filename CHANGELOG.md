@@ -2,12 +2,14 @@
 
 # Changelog
 
-## Unreleased
+## 0.1.1 (2026-12-02)
 
 - `float16sr`: a stochastically-rounded IEEE binary16 type (`fp_arena.float16sr`, search key `fp16sr`), with
   promotion rules against the native and SR floats.
 - `change_and_propagate_fp_types(..., storage_only=True)`: lower only the storage precision of the pinned
   containers and keep every computation at its original precision.
+- The `extended` extra requires dace-extended>=1.0.7; the `dace` extra stays at dace>=2.0.0b2.
+- `helpers/release_patch.sh --without-green-ci` releases without the CI check.
 
 ## 0.1.0 (2026-11-23)
 
