@@ -23,6 +23,8 @@ jobs:
         # dace: `fp-arena[dace]` (PyPI dace >= 2.0.0b2); main: spcl's dace main; extended: `fp-arena[extended]`.
         dace: [dace, main, extended]
     name: test (dace ${{ matrix.dace }})
+    # spcl's dace is the target; DaCe extended is informational and never blocks.
+    continue-on-error: ${{ matrix.dace == 'extended' }}
     steps:
     - name: Checkout FP-Arena
       uses: actions/checkout@v4
