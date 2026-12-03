@@ -18,7 +18,7 @@ INCLUDE_DIR = os.path.join(
 @dace.library.environment
 class FPArenaSR:
     """
-    The header-only stochastic-rounding value types (``fp_arena::float32sr`` and ``fp_arena::float64sr``).
+    The header-only stochastic-rounding value types (``fp_arena::float16sr``, ``fp_arena::float32sr`` and ``fp_arena::float64sr``).
     """
 
     cmake_minimum_version: ClassVar[str | None] = None
@@ -31,8 +31,16 @@ class FPArenaSR:
     cmake_files: ClassVar[list] = []
 
     headers: ClassVar[dict] = {
-        "frame": ["fp_arena/float32sr.h", "fp_arena/float64sr.h"],
-        "cuda": ["fp_arena/float32sr.h", "fp_arena/float64sr.h"],
+        "frame": [
+            "fp_arena/float16sr.h",
+            "fp_arena/float32sr.h",
+            "fp_arena/float64sr.h",
+        ],
+        "cuda": [
+            "fp_arena/float16sr.h",
+            "fp_arena/float32sr.h",
+            "fp_arena/float64sr.h",
+        ],
     }
     state_fields: ClassVar[list] = []
     init_code: ClassVar[str] = ""

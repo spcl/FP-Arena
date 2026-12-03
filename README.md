@@ -1,3 +1,5 @@
+<!-- Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved. -->
+
 # FP-Arena
 
 A rapid-prototyping environment for testing custom floating-point types in
@@ -8,17 +10,23 @@ time — no fork, no DaCe source changes.
 
 ## Install
 
-FP-Arena tracks the latest DaCe [`extended`](https://github.com/spcl/dace/commits/extended/):
+Pick the DaCe FP-Arena runs on with an extra; both install the `dace` package, so take exactly one:
 
 ```bash
-pip install git+https://github.com/spcl/FP-Arena.git
+pip install "fp-arena[extended]"   # DaCe extended (PyPI dace-extended): all of FP-Arena
+pip install "fp-arena[dace]"       # spcl's dace: the types and change_and_propagate_fp_types; not fp_arena.search
 ```
 
-Already have a DaCe checkout (any `extended`-based branch) you want to use? Install
-without pulling DaCe:
+`fp_arena.search` uses DaCe extended's vectorization passes.
+
+The benchmark kernels the examples and tests use (heat3d, hdiff, vadv, CLOUDSC) live in `fp_arena.corpus`; their
+reference data (`.h5`, `.sdfg`) ships only with a checkout.
+
+Already have a DaCe checkout (any `extended`-based branch) you want to use? Install without an extra, which pulls no
+DaCe:
 
 ```bash
-pip install --no-deps git+https://github.com/spcl/FP-Arena.git   # or: pip install --no-deps -e .
+pip install fp-arena   # or, from a checkout: pip install -e .
 ```
 
 ## Quick start
@@ -57,9 +65,16 @@ sdfg(a=a, b=b, c=c)                    # headers injected + fast-math stripped a
   `-ffast-math` / `/fp:fast` / `--use_fast_math` from DaCe's compiler flags
   (otherwise on by default). Auto-enable scopes this to the SR compile; the
   explicit `enable_fp_arena_extensions` makes it a persistent default.
-- Both types capture each operation's result exactly (error-free), which is what
-  matters for error analysis. `float32sr` evaluates each op in `double` (exact
-  for +/−/×) and rounds by perturbing the dropped mantissa bits; `float64sr`
+- The SR types capture each operation's result exactly (error-free), which is what
+  matters for error analysis. `float16sr` (IEEE binary16 storage) evaluates each
+  op in `double` (exact for +/−/×) and rounds the scaled value's fraction against
+  a uniform draw, subnormals included; `float32sr` evaluates each op in `double`
+  (exact for +/−/×) and rounds by perturbing the dropped mantissa bits; `float64sr`
   uses error-free transforms (TwoSum, FMA TwoProd) since there is no wider native
   type, then rounds against the exact residual (`ulp` is a power of two, so the
   probability compare is exact too).
+- `change_and_propagate_fp_types(sdfg, {"A": dace.float16}, storage_only=True)`
+  lowers only the storage of the pinned containers: nothing propagates, every
+  tasklet computes at the type its inputs had before, and values are rounded on
+  store and widened on load. Library nodes and whole-subset tasklets on a pinned
+  container raise `NotImplementedError`; expand them first.

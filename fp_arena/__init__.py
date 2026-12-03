@@ -3,8 +3,8 @@
 FP-Arena: a rapid-prototyping environment for testing custom floating-point
 types in DaCe.
 
-Importing this package registers the FP-Arena types (e.g. ``float32sr``,
-``float64sr``) into DaCe without modifying DaCe itself, so they can be used like
+Importing this package registers the FP-Arena types (e.g. ``float16sr``,
+``float32sr``, ``float64sr``) into DaCe without modifying DaCe itself, so they can be used like
 any built-in DaCe scalar type. Call :func:`enable_fp_arena_extensions` on an
 SDFG before compiling it to attach the DaCe environments that pull in the
 matching C++ headers and link flags.
@@ -12,8 +12,10 @@ matching C++ headers and link flags.
 
 from fp_arena.dtypes import (
     FP_ARENA_TYPECLASSES,
+    Float16sr,
     Float32sr,
     Float64sr,
+    float16sr,
     float32sr,
     float64sr,
     mpfr,
@@ -55,6 +57,7 @@ __all__ = [
     "INCLUDE_DIR",
     "MPFR",
     "FPArenaSR",
+    "Float16sr",
     "Float32sr",
     "Float64sr",
     "attach_environments",
@@ -63,6 +66,7 @@ __all__ = [
     "disable_fast_math",
     "enable_auto_extensions",
     "enable_fp_arena_extensions",
+    "float16sr",
     "float32sr",
     "float64sr",
     "mpfr",

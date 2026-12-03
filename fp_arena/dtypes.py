@@ -20,8 +20,31 @@ from dace import dtypes as _ddtypes
 from dace import typeclass
 
 #: C++ namespace-qualified type names emitted into generated code.
+_FLOAT16SR_CTYPE = "fp_arena::float16sr"
 _FLOAT32SR_CTYPE = "fp_arena::float32sr"
 _FLOAT64SR_CTYPE = "fp_arena::float64sr"
+
+
+class Float16sr(_ddtypes.typeclass):
+    """
+    16-bit (IEEE binary16) stochastically-rounded float. Storage and ABI match
+    ``numpy.float16``; arithmetic in generated code rounds stochastically.
+    """
+
+    def __init__(self):
+        super().__init__(numpy.float16, typename="float16sr")
+        self.ctype = _FLOAT16SR_CTYPE
+        self.ctype_unaligned = _FLOAT16SR_CTYPE
+
+    def to_json(self):
+        return "float16sr"
+
+    @staticmethod
+    def from_json(json_obj, context=None) -> "Float16sr":
+        return float16sr
+
+    def __repr__(self) -> str:
+        return "fp_arena.float16sr"
 
 
 class Float32sr(_ddtypes.typeclass):
@@ -69,11 +92,13 @@ class Float64sr(_ddtypes.typeclass):
 
 
 #: Singleton instances used everywhere (mirrors ``dace.float32`` being an instance).
+float16sr = Float16sr()
 float32sr = Float32sr()
 float64sr = Float64sr()
 
 #: All FP-Arena typeclasses, keyed by their serialization string.
 FP_ARENA_TYPECLASSES = {
+    "float16sr": float16sr,
     "float32sr": float32sr,
     "float64sr": float64sr,
 }
