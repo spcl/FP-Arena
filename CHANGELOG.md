@@ -4,18 +4,35 @@
 
 ## 0.1.2 (2026-12-03)
 
-- spcl's dace (`fp-arena[dace]`, dace>=2.0.0b2, and dace main) is the primary target; CI tests it, dace main and
-  DaCe extended.
-- GPU vectorization is optional: without DaCe extended's passes `gpu_vectorize` is a no-op with a warning, and
-  `fp_arena.search` imports on spcl's dace.
-- `ExperimentConfig(storage_only=True)`: precision points change only the storage type of the pinned arrays;
-  computation and scalars keep the program's precision (e.g. inputs stored at fp16/fp32/fp64, all arithmetic in fp64).
-- `change_and_propagate_fp_types` on spcl's dace: interstate float casts are written `float32(x)` (not
-  `dace.float32(x)`, which spcl's dace read as a free symbol `dace`); the interface rename drops the stale descriptor
-  spcl's dace `replace_dict` keeps for a renamed scalar argument.
-- Tests: GPU tests carry a `gpu` mark instead of runtime skips; conftest disables mpi4py's auto-init, which could
-  hang test runs.
-- Shorter documentation (README, extensions, dtypes); one base class for the SR typeclasses.
+FP-Arena now targets spcl's DaCe. `pip install "fp-arena[dace]"` (dace >= 2.0.0b2) runs everything, including
+`fp_arena.search` and the examples; DaCe extended (`fp-arena[extended]`) stays supported.
+
+### Added
+
+- Storage-only experiments: `ExperimentConfig(storage_only=True)` changes only the storage type of the pinned
+  arrays. Computation, scalars and every unpinned array keep the program's precision, so inputs can be stored at
+  fp16, fp32 and fp64 side by side while all arithmetic runs in fp64.
+
+### Changed
+
+- GPU vectorization is optional. With DaCe extended, `gpu_vectorize` runs its vectorization passes; without them it
+  does nothing and warns.
+- CI tests three DaCe builds: PyPI `dace` (the `[dace]` extra), spcl's `dace` main, and DaCe extended (reported,
+  not blocking).
+- The README is shorter and names the three ideas: types, retyping, experiments.
+
+### Fixed
+
+- `fp_arena.search` failed to import on spcl's DaCe (`No module named 'dace.transformation.passes.vectorization'`).
+- `change_and_propagate_fp_types` on spcl's DaCe: float casts on interstate edges are written `float32(x)`
+  (spcl's DaCe read `dace.float32(x)` as a use of a symbol `dace`), and lowering a scalar argument no longer fails
+  with `Data descriptor "s" already exists`.
+- Test runs no longer hang on hosts where mpi4py's automatic MPI initialization blocks.
+
+### Tests
+
+- GPU tests carry a `gpu` mark (`pytest -m "not gpu"` deselects them) instead of skipping at runtime.
+- New tests cover mixed-storage experiments and importing `fp_arena.search` without the vectorization passes.
 
 ## 0.1.1 (2026-12-02)
 
