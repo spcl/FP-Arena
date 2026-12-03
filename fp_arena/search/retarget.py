@@ -6,13 +6,22 @@ The bridge between an :class:`ExperimentConfig` and DaCe: build a fresh SDFG and
 from __future__ import annotations
 
 import copy
+import warnings
 from collections.abc import Callable
 
 import dace
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-from dace.transformation.passes.vectorization.config import VectorizeConfig
-from dace.transformation.passes.vectorization.enums import RemainderStrategy
-from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+
+# Vectorization is optional: DaCe extended has the passes, spcl's dace main
+# not yet. Without them ``gpu_vectorize`` is a no-op.
+try:
+    from dace.transformation.passes.vectorization.config import VectorizeConfig
+    from dace.transformation.passes.vectorization.enums import RemainderStrategy
+    from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+
+    HAS_VECTORIZATION = True
+except ModuleNotFoundError:
+    HAS_VECTORIZATION = False
 
 from fp_arena.search import registry
 from fp_arena.search.config import (
@@ -119,6 +128,7 @@ def apply_precision(
     sdfg: dace.SDFG,
     pin_map: PrecisionMap,
     promotion_rules,
+    storage_only: bool = False,
 ) -> None:
     """
     Retarget ``sdfg`` in place to the precisions in ``pin_map`` via :func:`change_and_propagate_fp_types`
@@ -139,6 +149,7 @@ def apply_precision(
         constant_type=(
             None if constants_key is None else registry.to_typeclass(constants_key)
         ),
+        storage_only=storage_only,
     )
 
 
@@ -186,10 +197,11 @@ def _transfer_direction(sdfg: dace.SDFG, state) -> str | None:
     return None
 
 
-#: The vectorization config used when ``gpu_vectorize`` is on but no config is given.
-DEFAULT_GPU_VECTORIZE_CONFIG = VectorizeConfig(
-    widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL
-)
+def default_gpu_vectorize_config() -> VectorizeConfig:
+    """:returns: the config used when ``gpu_vectorize`` is on but no config is given."""
+    return VectorizeConfig(
+        widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL
+    )
 
 
 def resolve_vectorize_config(
@@ -200,7 +212,12 @@ def resolve_vectorize_config(
     """:returns: the ``VectorizeConfig`` :func:`apply_target` applies, or ``None`` if nothing is vectorized."""
     if target != "gpu" or not gpu_vectorize:
         return None
-    return gpu_vectorize_config or DEFAULT_GPU_VECTORIZE_CONFIG
+    if not HAS_VECTORIZATION:
+        warnings.warn(
+            "gpu_vectorize ignored: this DaCe has no vectorization passes", stacklevel=2
+        )
+        return None
+    return gpu_vectorize_config or default_gpu_vectorize_config()
 
 
 def _set_gpu_block_size(sdfg: dace.SDFG, gpu_block_size: list[int]) -> None:

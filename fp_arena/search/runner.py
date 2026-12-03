@@ -275,7 +275,7 @@ def build_candidate_sdfg(experiment, pin_map: PrecisionMap) -> dace.SDFG:
     (:func:`fp_arena.search.timers.insert_timers`) before ``.compile()``.
     """
     sdfg = fresh_sdfg(experiment)
-    apply_precision(sdfg, pin_map, experiment.promotion_rules)
+    apply_precision(sdfg, pin_map, experiment.promotion_rules, experiment.storage_only)
     apply_target(
         sdfg,
         experiment.target,
@@ -406,7 +406,7 @@ def run_perturbation(
     for pin_map in points:
         points.set_postfix_str(_fmt_pin(pin_map))
         sdfg = fresh_sdfg(exp)
-        apply_precision(sdfg, pin_map, exp.promotion_rules)
+        apply_precision(sdfg, pin_map, exp.promotion_rules, exp.storage_only)
         apply_target(
             sdfg,
             exp.target,

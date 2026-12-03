@@ -1,3 +1,4 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 name: FP-Arena Tests
 
 on:
@@ -16,6 +17,12 @@ jobs:
   test:
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-ci') }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # dace: `fp-arena[dace]` (PyPI dace >= 2.0.0b2); main: spcl's dace main; extended: `fp-arena[extended]`.
+        dace: [dace, main, extended]
+    name: test (dace ${{ matrix.dace }})
     steps:
     - name: Checkout FP-Arena
       uses: actions/checkout@v4
@@ -33,12 +40,14 @@ jobs:
         # generated maps use OpenMP (libgomp).
         sudo apt-get install -y cmake ninja-build gcc g++ libgomp1 libmpfr-dev
 
-    - name: Install FP-Arena[extended] (DaCe extended from PyPI)
+    - name: Install FP-Arena with DaCe ${{ matrix.dace }}
       run: |
         rm -f ~/.dace.conf
         python -m pip install --upgrade pip
-        # CI tests what `pip install fp-arena[extended]` installs (dace-extended from PyPI).
-        pip install "./fp-arena[extended]"
+        case "${{ matrix.dace }}" in
+          main) pip install ./fp-arena "dace @ git+https://github.com/spcl/dace.git@main" ;;
+          *) pip install "./fp-arena[${{ matrix.dace }}]" ;;
+        esac
         pip install pytest
 
     - name: Run FP-Arena tests
@@ -47,4 +56,4 @@ jobs:
         rm -rf .dacecache tests/.dacecache
         # Serial run: the tests compile SDFGs and share .dacecache build folders,
         # which can race under xdist.
-        pytest -v tests/
+        pytest -v -m "not gpu" tests/

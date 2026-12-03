@@ -1,12 +1,10 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 import re
-import shutil
 
 import dace
 import numpy as np
 import pytest
 from dace.libraries.standard.nodes import FillLibraryNode
-from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
 from dace.transformation.dataflow import MapFusion
@@ -292,8 +290,10 @@ def test_reduce_node():
     sdfg.add_scalar("S", dace.float32, transient=True)
 
     s = sdfg.add_state("s")
-    reduce_node = Reduce("sum", "lambda a, b: a + b", axes=[0], identity=0)
-    s.add_node(reduce_node)
+    reduce_node = s.add_reduce("lambda a, b: a + b", axes=[0], identity=0)
+    # spcl's dace adds no connectors to a Reduce; DaCe extended does.
+    reduce_node.add_in_connector("_in")
+    reduce_node.add_out_connector("_out")
     s.add_edge(s.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:4]"))
     s.add_edge(reduce_node, "_out", s.add_write("S"), None, dace.Memlet("S"))
 
@@ -1309,10 +1309,7 @@ def test_nested_uniform_pin_no_boundary_casts():
 
     sdfg = prog.to_sdfg(simplify=False)
     nsdfg = next(
-        n
-        for st in sdfg.states()
-        for n in st.nodes()
-        if isinstance(n, nodes.NestedSDFG)
+        n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.NestedSDFG)
     )
 
     change_and_propagate_fp_types(sdfg, {"a": dace.float32, "b": dace.float32})
@@ -1365,10 +1362,7 @@ def test_nested_pin_propagates_through_boundary():
 
     sdfg = prog.to_sdfg(simplify=False)
     nsdfg = next(
-        n
-        for st in sdfg.states()
-        for n in st.nodes()
-        if isinstance(n, nodes.NestedSDFG)
+        n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.NestedSDFG)
     )
 
     change_and_propagate_fp_types(sdfg, {"a": dace.float16})
@@ -1400,10 +1394,7 @@ def test_nested_inout_connector():
 
     sdfg = prog.to_sdfg(simplify=False)
     nsdfg = next(
-        n
-        for st in sdfg.states()
-        for n in st.nodes()
-        if isinstance(n, nodes.NestedSDFG)
+        n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.NestedSDFG)
     )
     assert nsdfg.in_connectors.keys() & nsdfg.out_connectors.keys() == {"x"}
 
@@ -1433,10 +1424,7 @@ def test_nested_mixed_precision_promotes():
 
     sdfg = prog.to_sdfg(simplify=False)
     nsdfg = next(
-        n
-        for st in sdfg.states()
-        for n in st.nodes()
-        if isinstance(n, nodes.NestedSDFG)
+        n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.NestedSDFG)
     )
 
     change_and_propagate_fp_types(sdfg, {"a": dace.float16, "b": dace.float32})
@@ -1716,7 +1704,7 @@ def test_half_ternary_arms_are_cast():
     assert "dace.float64(0.5)" in body.code.as_string, body.code.as_string
 
 
-@pytest.mark.skipif(shutil.which("nvcc") is None, reason="nvcc not available")
+@pytest.mark.gpu
 def test_half_ternary_compiles_on_gpu():
     sdfg = _half_ternary_sdfg()
     apply_target(sdfg, "gpu", gpu_block_size=(256, 1, 1))
@@ -1914,8 +1902,10 @@ def test_storage_only_rejects_library_node_on_retyped_data():
     sdfg.add_array("A", [4], dace.float64)
     sdfg.add_scalar("S", dace.float64, transient=True)
     s = sdfg.add_state("s")
-    reduce_node = Reduce("sum", "lambda a, b: a + b", axes=[0], identity=0)
-    s.add_node(reduce_node)
+    reduce_node = s.add_reduce("lambda a, b: a + b", axes=[0], identity=0)
+    # spcl's dace adds no connectors to a Reduce; DaCe extended does.
+    reduce_node.add_in_connector("_in")
+    reduce_node.add_out_connector("_out")
     s.add_edge(s.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:4]"))
     s.add_edge(reduce_node, "_out", s.add_write("S"), None, dace.Memlet("S"))
 
@@ -1948,6 +1938,79 @@ def test_float16sr_end_to_end():
     exact = A * B
     np.testing.assert_array_equal(C, C.astype(np.float16).astype(np.float64))
     assert np.all(np.abs(C - exact) < np.spacing(exact.astype(np.float16)))
+
+
+_MN = 64
+
+
+def _mixed_storage_sdfg() -> dace.SDFG:
+    """T = A * B in its own tasklet (reads only A and B), then D = T + C * alpha; all fp64."""
+    sdfg = dace.SDFG("mixed_storage")
+    for name in ("A", "B", "C", "D"):
+        sdfg.add_array(name, [_MN], dace.float64)
+    sdfg.add_scalar("alpha", dace.float64)
+    sdfg.add_transient("T", [_MN], dace.float64)
+    first = sdfg.add_state("product")
+    first.add_mapped_tasklet(
+        "product",
+        {"i": f"0:{_MN}"},
+        {"a": dace.Memlet("A[i]"), "b": dace.Memlet("B[i]")},
+        "t = a * b",
+        {"t": dace.Memlet("T[i]")},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "axpy")
+    second.add_mapped_tasklet(
+        "axpy",
+        {"i": f"0:{_MN}"},
+        {
+            "t": dace.Memlet("T[i]"),
+            "c": dace.Memlet("C[i]"),
+            "s": dace.Memlet("alpha[0]"),
+        },
+        "d = t + c * s",
+        {"d": dace.Memlet("D[i]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def _mixed_storage_args() -> dict[str, np.ndarray | float]:
+    """fp16 A and fp32 B on [1, 2): A*B needs 35 bits, so it is exact in fp64 but not in fp32."""
+    rng = np.random.default_rng(3)
+    return {
+        "A": rng.uniform(1.0, 2.0, _MN).astype(np.float16),
+        "B": rng.uniform(1.0, 2.0, _MN).astype(np.float32),
+        "C": rng.integers(0, 8, _MN).astype(np.float64),
+        "alpha": 2.0,
+        "D": np.zeros(_MN),
+    }
+
+
+def test_mixed_storage_inputs_compute_in_fp64():
+    """A stored as fp16, B as fp32, C as fp64; scalars and every operation stay fp64."""
+    sdfg = _mixed_storage_sdfg()
+    change_and_propagate_fp_types(
+        sdfg,
+        {"A": dace.float16, "B": dace.float32},
+        storage_only=True,
+        preserve_interface=False,
+    )
+    sdfg.validate()
+    assert sdfg.arrays["A"].dtype == dace.float16
+    assert sdfg.arrays["B"].dtype == dace.float32
+    for name, desc in sdfg.arrays.items():
+        if name not in ("A", "B"):
+            assert desc.dtype == dace.float64, (name, desc.dtype)
+
+    args = _mixed_storage_args()
+    sdfg(**args)
+    A64 = args["A"].astype(np.float64)
+    B64 = args["B"].astype(np.float64)
+    # Every intermediate is exact in fp64, so the result is too.
+    np.testing.assert_array_equal(args["D"], A64 * B64 + args["C"] * 2.0)
+    fp32_product = (args["A"].astype(np.float32) * args["B"]).astype(np.float64)
+    assert not np.array_equal(args["D"], fp32_product + args["C"] * 2.0)
 
 
 if __name__ == "__main__":
@@ -2013,4 +2076,5 @@ if __name__ == "__main__":
     test_storage_only_rejects_library_node_on_retyped_data()
     test_float16sr_widens_with_double()
     test_float16sr_end_to_end()
+    test_mixed_storage_inputs_compute_in_fp64()
     print("All tests passed.")

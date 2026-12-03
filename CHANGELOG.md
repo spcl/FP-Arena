@@ -2,6 +2,21 @@
 
 # Changelog
 
+## 0.1.2 (2026-12-03)
+
+- spcl's dace (`fp-arena[dace]`, dace>=2.0.0b2, and dace main) is the primary target; CI tests it, dace main and
+  DaCe extended.
+- GPU vectorization is optional: without DaCe extended's passes `gpu_vectorize` is a no-op with a warning, and
+  `fp_arena.search` imports on spcl's dace.
+- `ExperimentConfig(storage_only=True)`: precision points change only the storage type of the pinned arrays;
+  computation and scalars keep the program's precision (e.g. inputs stored at fp16/fp32/fp64, all arithmetic in fp64).
+- `change_and_propagate_fp_types` on spcl's dace: interstate float casts are written `float32(x)` (not
+  `dace.float32(x)`, which spcl's dace read as a free symbol `dace`); the interface rename drops the stale descriptor
+  spcl's dace `replace_dict` keeps for a renamed scalar argument.
+- Tests: GPU tests carry a `gpu` mark instead of runtime skips; conftest disables mpi4py's auto-init, which could
+  hang test runs.
+- Shorter documentation (README, extensions, dtypes); one base class for the SR typeclasses.
+
 ## 0.1.1 (2026-12-02)
 
 - `float16sr`: a stochastically-rounded IEEE binary16 type (`fp_arena.float16sr`, search key `fp16sr`), with

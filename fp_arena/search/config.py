@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import dace
-from dace.transformation.passes.vectorization.config import VectorizeConfig
 
 from fp_arena.search.inputs import DistributionLike, Noise
 
 if TYPE_CHECKING:
+    # Optional: spcl's dace main has no vectorization passes yet.
+    from dace.transformation.passes.vectorization.config import VectorizeConfig
+
     from fp_arena.search.results import ErrorStats
 
 #: ``{array_name: precision_key}`` -- pins a subset of arrays to a target format.
@@ -43,9 +45,11 @@ class ExperimentConfig:
     :param seed: base RNG seed for inputs and noise, shared across analyses.
     :param gpu_block_size: GPU thread-block size ``[x, y, z]`` (x = contiguous dim) set on every GPU_Device map; ``None`` uses DaCe's default.
     :param gpu_vectorize: if True, runs VectorizeGPU()
-    :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses ``DEFAULT_GPU_VECTORIZE_CONFIG``.
+    :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`. A no-op on a DaCe without vectorization passes.
     :param gpu_offload: program-specific GPU offload ``(sdfg) -> None`` run in place of ``apply_gpu_transformations`` when ``target="gpu"``; ``None`` uses the generic offload. Must be a module-level function: the config is pickled to the search's workers.
     :param derived_outputs: extra outputs computed from a run's arguments after the call, ``{name: fn(args) -> ndarray}``.
+    :param storage_only: if True, a precision point changes only the storage type of the pinned arrays; every
+        computation and every unpinned array (scalars included) keeps the program's own precision.
     """
 
     name: str
@@ -65,6 +69,7 @@ class ExperimentConfig:
     derived_outputs: dict[str, Callable[[dict[str, Any]], Any]] = field(
         default_factory=dict
     )
+    storage_only: bool = False
 
 
 @dataclass
@@ -114,31 +119,21 @@ class PerturbationAnalysisConfig:
 @dataclass
 class ErrorBudget:
     """
-    How accurate a precision point has to be to count as feasible.
+    How accurate a precision point must be to count as feasible: every
+    constraint must hold on every checked output array.
 
-    Every constraint has to hold on every checked output array; one violation
-    is enough to reject the point. There are two ways to state a constraint and
-    both can be used at once -- if they cover the same metric and array, the
-    tighter one wins.
+    Constraints are absolute (``limits``) or relative to the measured noise
+    floor, the error input uncertainty alone already causes
+    (``from_perturbation``: factor 1.0 accepts any point no worse than that).
+    When both cover the same metric and array, the tighter one wins::
 
-    ``limits`` gives thresholds directly, per metric, either as one number for
-    all arrays or as a ``{array: limit}`` map::
-
-        ErrorBudget(limits={"rel_max": 1e-5, "l2_norm": {"A": 1e-7, "B": 1e-6}})
-
-    ``from_perturbation`` takes them from the measured noise floor, i.e. how far
-    input uncertainty alone already moves each output at the baseline point. The
-    factor says how many times that error to allow, so 1.0 accepts every point
-    whose numerical error stays under the error the inputs cause anyway::
-
-        ErrorBudget(from_perturbation={"rel_max": 1.0})
+        ErrorBudget(limits={"rel_max": 1e-5}, from_perturbation={"l2_norm": 1.0})
 
     :param limits: ``{metric: limit}`` or ``{metric: {array: limit}}``; metrics
         are :class:`~fp_arena.search.results.ErrorStats` field names.
     :param from_perturbation: ``{metric: factor}`` scaling the noise floor.
     :param arrays: restrict the checked output arrays; ``None`` checks all.
-    :param predicate: extra feasibility test on the point's per-array stats,
-        run after the numeric constraints pass.
+    :param predicate: extra test on the per-array stats, run after the limits pass.
     """
 
     limits: dict[str, float | dict[str, float]] = field(default_factory=dict)
@@ -170,4 +165,3 @@ class ErrorBudget:
 
 #: The ``PerfResult`` timing phases usable as a selection objective.
 OBJECTIVES = ("total", "kernel", "h2d", "d2h", "cast_in", "cast_out")
-

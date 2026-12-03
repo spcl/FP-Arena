@@ -1,14 +1,12 @@
 # Copyright 2024-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-FP-Arena: a rapid-prototyping environment for testing custom floating-point
-types in DaCe.
+FP-Arena: prototype custom floating-point types in DaCe.
 
-Importing this package registers the FP-Arena types (e.g. ``float16sr``,
-``float32sr``, ``float64sr``) into DaCe without modifying DaCe itself, so they can be used like
-any built-in DaCe scalar type. Call :func:`enable_fp_arena_extensions` on an
-SDFG before compiling it to attach the DaCe environments that pull in the
-matching C++ headers and link flags.
+Importing the package registers the types into DaCe and makes every SDFG that
+uses them compile with the FP-Arena runtime; DaCe itself is not changed.
 """
+
+import dace
 
 from fp_arena.dtypes import (
     FP_ARENA_TYPECLASSES,
@@ -37,18 +35,10 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
     change_and_propagate_fp_types,
 )
 
-# Register the types and the SDFG convenience method on import (idempotent).
+# Register the types, add SDFG.enable_fp_arena_extensions, and enable SDFGs
+# that use the types automatically (undo with disable_auto_extensions()).
 register()
-
-import dace as _dace
-
-if not hasattr(_dace.SDFG, "enable_fp_arena_extensions"):
-    _dace.SDFG.enable_fp_arena_extensions = lambda self: enable_fp_arena_extensions(
-        self
-    )
-
-# Automatically enable FP-Arena for any SDFG that uses its types, so the
-# explicit call above becomes optional. Disable with disable_auto_extensions().
+dace.SDFG.enable_fp_arena_extensions = enable_fp_arena_extensions
 enable_auto_extensions()
 
 __all__ = [

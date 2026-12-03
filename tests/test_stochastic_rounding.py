@@ -19,8 +19,13 @@ def _cast_sdfg(name: str, in_dtype, out_dtype, n: int) -> dace.SDFG:
     a = state.add_read("A")
     c = state.add_write("C")
     me, mx = state.add_map("cast", dict(i=f"0:{n}"))
-    tasklet = state.add_tasklet("cast", {"inp"}, {"out"}, f"out = static_cast<{out_dtype.ctype}>(inp);",
-                                dace.Language.CPP)
+    tasklet = state.add_tasklet(
+        "cast",
+        {"inp"},
+        {"out"},
+        f"out = static_cast<{out_dtype.ctype}>(inp);",
+        dace.Language.CPP,
+    )
     state.add_memlet_path(a, me, tasklet, dst_conn="inp", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(tasklet, mx, c, src_conn="out", memlet=dace.Memlet("C[i]"))
     fp_arena.enable_fp_arena_extensions(sdfg)
@@ -37,7 +42,9 @@ def _add_sdfg(name: str, dtype, n: int) -> dace.SDFG:
     b = state.add_read("B")
     c = state.add_write("C")
     me, mx = state.add_map("add", dict(i=f"0:{n}"))
-    tasklet = state.add_tasklet("add", {"x", "y"}, {"z"}, "z = x + y;", dace.Language.CPP)
+    tasklet = state.add_tasklet(
+        "add", {"x", "y"}, {"z"}, "z = x + y;", dace.Language.CPP
+    )
     state.add_memlet_path(a, me, tasklet, dst_conn="x", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(b, me, tasklet, dst_conn="y", memlet=dace.Memlet("B[i]"))
     state.add_memlet_path(tasklet, mx, c, src_conn="z", memlet=dace.Memlet("C[i]"))

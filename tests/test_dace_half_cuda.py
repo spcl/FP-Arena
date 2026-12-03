@@ -7,8 +7,6 @@ had no __half overload. These are the patterns behind the failed CloudSC fp16
 builds. Fixed upstream in DaCe 2.0.0a10; this test guards against a regression.
 """
 
-import shutil
-
 import dace
 import pytest
 from dace.codegen.exceptions import CompilationError
@@ -25,7 +23,7 @@ CASES = [
 ]
 
 
-@pytest.mark.skipif(shutil.which("nvcc") is None, reason="nvcc not available")
+@pytest.mark.gpu
 @pytest.mark.parametrize(
     "index,name,inputs,out_dtype,code",
     [(i, *case) for i, case in enumerate(CASES)],

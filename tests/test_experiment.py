@@ -1,9 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 
 import dataclasses
-import logging
-import shutil
-import subprocess
 
 import dace
 import numpy as np
@@ -73,28 +70,6 @@ def _exp(**kw):
     base.update(kw)
     return ExperimentConfig(**base)
 
-
-def _has_gpu() -> bool:
-    """Whether a runnable GPU device is present."""
-
-    logger = logging.getLogger(__name__)
-
-    for smi, args in (("nvidia-smi", ["-L"]), ("rocm-smi", ["--showid"])):
-        if shutil.which(smi) is None:
-            continue
-        try:
-            out = subprocess.run(
-                [smi, *args], capture_output=True, text=True, timeout=15, check=False
-            )
-        except Exception:
-            logger.exception("GPU detection failed for %s", smi)
-            continue
-        if out.returncode == 0 and out.stdout.strip():
-            return True
-    return False
-
-
-requires_gpu = pytest.mark.skipif(not _has_gpu(), reason="no GPU device available")
 
 #: Time-stepped axpy: the kernel runs T times per invocation (tests loop grouping).
 T = dace.symbol("T")
@@ -220,7 +195,7 @@ def test_performance_phase_breakdown():
     assert all(t > 0 for t in baseline.total_times)
 
 
-@requires_gpu
+@pytest.mark.gpu
 def test_performance_gpu_runs():
     perfs = run_performance(
         PerformanceAnalysisConfig(
@@ -235,7 +210,7 @@ def test_performance_gpu_runs():
     assert all(t > 0 for t in perfs[0].total_times)
 
 
-@requires_gpu
+@pytest.mark.gpu
 def test_performance_gpu_phase_breakdown():
     perfs = run_performance(
         PerformanceAnalysisConfig(
@@ -286,7 +261,7 @@ def test_performance_gpu_phase_breakdown():
         assert baseline.total_times[i] == pytest.approx(expected)
 
 
-@requires_gpu
+@pytest.mark.gpu
 def test_performance_gpu_loop_kernel_grouped_per_invocation():
     # Kernel fires T times per invocation; must collapse to one value per rep.
     perfs = run_performance(
@@ -313,7 +288,7 @@ def test_performance_gpu_loop_kernel_grouped_per_invocation():
     assert all(t > 0 for t in r.kernel_times)
 
 
-@requires_gpu
+@pytest.mark.gpu
 def test_error_gpu_zero_when_candidate_equals_reference():
     errs = run_error(
         ErrorAnalysisConfig(

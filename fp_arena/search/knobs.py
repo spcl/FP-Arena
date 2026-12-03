@@ -237,7 +237,7 @@ def canonical_typing(
     The canonical key of ``pin_map``: the inferred typing it produces.
     """
     sdfg = fresh_sdfg(experiment)
-    apply_precision(sdfg, pin_map, experiment.promotion_rules)
+    apply_precision(sdfg, pin_map, experiment.promotion_rules, experiment.storage_only)
     typing = sorted(precision_typing(sdfg).items())
     return (tuple(typing), pin_map.get(CONSTANTS_KEY))
 

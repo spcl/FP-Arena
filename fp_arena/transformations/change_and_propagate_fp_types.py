@@ -1167,7 +1167,7 @@ def _cast_symbol_definitions(sdfgs: list[dace.SDFG]) -> None:
                 declared = sd.symbols.get(name)
                 if declared not in native or _types_equal(inferred.get(name), declared):
                     continue
-                assignments[name] = f"dace.{declared.to_string()}({expr})"
+                assignments[name] = f"{declared.to_string()}({expr})"
             e.data.assignments = assignments
 
 
@@ -1470,6 +1470,9 @@ def change_and_propagate_fp_types(
         orig_desc.dtype = original_nontransients[orig_name]
         orig_descs[orig_name] = orig_desc
 
+        # spcl's dace keeps a renamed scalar's old descriptor; drop it.
+        if orig_name in sdfg.arrays:
+            sdfg.remove_data(orig_name, validate=False)
         sdfg.add_datadesc(name=orig_name, datadesc=orig_desc)
 
     for sink in sdfg.sink_nodes():

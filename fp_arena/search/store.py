@@ -10,9 +10,10 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from dace.transformation.passes.vectorization.config import VectorizeConfig
+if TYPE_CHECKING:
+    from dace.transformation.passes.vectorization.config import VectorizeConfig
 
 from fp_arena.search.results import (
     ErrorResult,

@@ -3,6 +3,8 @@
 
 import concurrent.futures as cf
 import os
+import subprocess
+import sys
 
 import dace
 import pytest
@@ -183,7 +185,9 @@ def test_unpinned_in_place_input_follows_a_lowered_one():
     assert canonical_typing(exp, {"b": "fp32"}) == both
     assert canonical_typing(exp, {"a": "fp64", "b": "fp32"}) != both
     # Every knob pinned at its highest rung is still the unmodified program.
-    assert canonical_typing(exp, {"a": "fp64", "b": "fp64"}) == canonical_typing(exp, {})
+    assert canonical_typing(exp, {"a": "fp64", "b": "fp64"}) == canonical_typing(
+        exp, {}
+    )
 
 
 # --------------------------------------------------------------------- run_search
@@ -405,7 +409,6 @@ def test_search_no_knobs_raises():
         )
 
 
-
 def test_search_pins_every_knob(monkeypatch):
     """Every config is built with all knobs pinned, so lowering b alone is its
     own program, not a dedup hit on lowering a and b."""
@@ -436,3 +439,22 @@ def test_search_pins_every_knob(monkeypatch):
     both = by_pins[(("a", "fp32"), ("b", "fp32"))]
     assert not alone.cached and not both.cached
     assert alone.errors["a"] != both.errors["a"]
+
+
+def test_search_imports_without_vectorization_passes():
+    """spcl's dace main has no vectorization passes: fp_arena.search still imports
+    and gpu_vectorize is a no-op with a warning."""
+    code = """
+import sys, warnings
+import fp_arena
+# After DaCe's own imports, before fp_arena.search's: as on a DaCe without the passes.
+sys.modules["dace.transformation.passes.vectorization"] = None
+from fp_arena.search import retarget
+assert not retarget.HAS_VECTORIZATION
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    assert retarget.resolve_vectorize_config("gpu", True) is None
+assert caught
+"""
+    env = {**os.environ, "MPI4PY_RC_INITIALIZE": "0"}
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)

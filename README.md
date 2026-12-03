@@ -2,79 +2,48 @@
 
 # FP-Arena
 
-A rapid-prototyping environment for testing custom floating-point types in
-[DaCe](https://github.com/spcl/dace). FP-Arena adds new FP types (and the C++
-that implements them) as a **plugin** that registers itself into DaCe at import
-time — no fork, no DaCe source changes.
-
+Prototype custom floating-point formats in [DaCe](https://github.com/spcl/dace). FP-Arena registers new float types
+(stochastic rounding, MPFR) into DaCe at import time, retypes existing programs to them, and measures the error and
+runtime of each precision choice. DaCe itself is not changed.
 
 ## Install
 
-Pick the DaCe FP-Arena runs on with an extra; both install the `dace` package, so take exactly one:
-
 ```bash
-pip install "fp-arena[extended]"   # DaCe extended (PyPI dace-extended): all of FP-Arena
-pip install "fp-arena[dace]"       # spcl's dace: the types and change_and_propagate_fp_types; not fp_arena.search
+pip install "fp-arena[dace]"       # spcl's dace >= 2.0.0b2
+pip install "fp-arena[extended]"   # DaCe extended (dace-extended), adds GPU vectorization
 ```
 
-`fp_arena.search` uses DaCe extended's vectorization passes.
+Both extras install the `dace` package; take one. With your own DaCe checkout, `pip install fp-arena` pulls no DaCe.
 
-The benchmark kernels the examples and tests use (heat3d, hdiff, vadv, CLOUDSC) live in `fp_arena.corpus`; their
-reference data (`.h5`, `.sdfg`) ships only with a checkout.
+## Ideas
 
-Already have a DaCe checkout (any `extended`-based branch) you want to use? Install without an extra, which pulls no
-DaCe:
-
-```bash
-pip install fp-arena   # or, from a checkout: pip install -e .
-```
+- **Types.** `float16sr`, `float32sr`, `float64sr` store like IEEE fp16/32/64 but round every operation
+  stochastically: the result is computed exactly (in `double`, or with error-free transforms for fp64) and rounded
+  up with probability equal to its distance from the lower neighbour. `dace.mpfr(bits)` gives arbitrary precision.
+- **Retyping.** `change_and_propagate_fp_types(sdfg, {"A": dace.float16})` pins arrays to a type and propagates it
+  through the dataflow with promotion rules, inserting explicit casts. With `storage_only=True` only the pinned
+  arrays change: computation and every other array keep the program's precision, values are rounded on store and
+  widened on load.
+- **Experiments.** `fp_arena.search` measures error against a reference, runtime, and input sensitivity per
+  precision point, and searches for the cheapest point within an error budget.
 
 ## Quick start
-
-Importing `fp_arena` registers the types *and* auto-enables any SDFG that uses
-them, so there is nothing else to call:
 
 ```python
 import numpy as np
 import dace
-import fp_arena                       # registers types + auto-enables on compile
+import fp_arena  # registers the types; SDFGs using them get headers and precise math
 
 @dace.program
-def axpy(a: fp_arena.float32sr[1024], b: fp_arena.float32sr[1024],
-         c: fp_arena.float32sr[1024]):
+def axpy(a: fp_arena.float32sr[1024], b: fp_arena.float32sr[1024], c: fp_arena.float32sr[1024]):
     for i in dace.map[0:1024]:
-        c[i] = a[i] * b[i] + c[i]     # arithmetic rounds stochastically
+        c[i] = a[i] * b[i] + c[i]
 
-sdfg = axpy.to_sdfg()
-a = np.full(1024, 1.0, np.float32)
-b = np.full(1024, 1.0, np.float32)
-c = np.zeros(1024, np.float32)
-sdfg(a=a, b=b, c=c)                    # headers injected + fast-math stripped automatically
+a = np.ones(1024, np.float32)
+b = np.ones(1024, np.float32)
+c = np.ones(1024, np.float32)
+axpy(a=a, b=b, c=c)
 ```
 
-
-## Notes
-
-- Auto-enable wraps `SDFG.compile` (installed on import) and only touches SDFGs
-  that actually use an FP-Arena type. Turn it off with
-  `fp_arena.disable_auto_extensions()`; enable a single SDFG explicitly with
-  `sdfg.enable_fp_arena_extensions()`.
-- The SR types are header-only, allocation-free, and `__host__`/`__device__`
-  capable (GPU codegen works; the device RNG is clock-seeded).
-- Stochastic rounding needs exact IEEE rounding, so enabling removes
-  `-ffast-math` / `/fp:fast` / `--use_fast_math` from DaCe's compiler flags
-  (otherwise on by default). Auto-enable scopes this to the SR compile; the
-  explicit `enable_fp_arena_extensions` makes it a persistent default.
-- The SR types capture each operation's result exactly (error-free), which is what
-  matters for error analysis. `float16sr` (IEEE binary16 storage) evaluates each
-  op in `double` (exact for +/−/×) and rounds the scaled value's fraction against
-  a uniform draw, subnormals included; `float32sr` evaluates each op in `double`
-  (exact for +/−/×) and rounds by perturbing the dropped mantissa bits; `float64sr`
-  uses error-free transforms (TwoSum, FMA TwoProd) since there is no wider native
-  type, then rounds against the exact residual (`ulp` is a power of two, so the
-  probability compare is exact too).
-- `change_and_propagate_fp_types(sdfg, {"A": dace.float16}, storage_only=True)`
-  lowers only the storage of the pinned containers: nothing propagates, every
-  tasklet computes at the type its inputs had before, and values are rounded on
-  store and widened on load. Library nodes and whole-subset tasklets on a pinned
-  container raise `NotImplementedError`; expand them first.
+Stochastic rounding needs exact IEEE rounding, so SDFGs that use an FP-Arena type compile without fast-math.
+`gpu_vectorize` needs DaCe extended; on spcl's dace it is a no-op with a warning.

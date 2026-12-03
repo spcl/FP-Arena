@@ -24,8 +24,8 @@ classifiers = [
 keywords = ["dace", "floating-point", "stochastic-rounding", "reduced-precision", "prototyping"]
 
 # DaCe comes through one of two extras, never both (each installs the `dace` package): `extended` (dace-extended, the
-# whole of FP-Arena) or `dace` (spcl's dace; the types and change_and_propagate_fp_types, not fp_arena.search, which
-# needs extended's vectorization passes). With your own DaCe checkout, install FP-Arena without an extra.
+# whole of FP-Arena) or `dace` (spcl's dace; everything except GPU vectorization, which is a no-op without extended's
+# vectorization passes). With your own DaCe checkout, install FP-Arena without an extra.
 dependencies = [
     "numpy",
     "ordered-set",
@@ -63,3 +63,5 @@ fp_arena = ["runtime/include/**/*.h"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--color=yes"
+# Needs a CUDA toolchain and device; deselect with -m "not gpu".
+markers = ["gpu"]
