@@ -60,10 +60,6 @@ PROBLEMS = {
     "vadv": experiment_search_vadv,
 }
 
-#: Problems whose compiled programs do not all fit on the GPU at once: run_error
-#: loads every point of a batch up front, each with its own device state.
-ONE_POINT_PER_BATCH = {"cloudsc"}
-
 #: (label, precision key, native counterpart of the same layout or None)
 FORMATS = [
     ("fp32", "fp32", None),
@@ -128,17 +124,13 @@ def _perf_rows(problem, experiment, points, args):
     return rows
 
 
-def _error_results(experiment, points, args, batch=True):
+def _error_results(experiment, points, args):
     """
-    All points in one batch (one reference build); per point if any fails to build,
-    or with ``batch=False``.
+    One ``run_error`` per point (and so one reference build each): ``run_error`` loads
+    every point of a batch up front, each with its own device state, and at these sizes
+    seven of them do not fit on the GPU together.
     """
     cfg = dict(reference="fp64", n_samples=args.n_samples)
-    if batch:
-        try:
-            return run_error(ErrorAnalysisConfig(experiment, precisions=points, **cfg), store=args.store), {}
-        except Exception:
-            traceback.print_exc()
     results, failures = [], {}
     for pin_map in points:
         try:
@@ -162,7 +154,7 @@ def _noise_floor(problem, experiment) -> dict[str, float]:
 
 def _accuracy_rows(problem, experiment, points, args):
     floor = _noise_floor(problem, experiment)
-    results, failures = _error_results(experiment, points, args, batch=problem not in ONE_POINT_PER_BATCH)
+    results, failures = _error_results(experiment, points, args)
     rows = [{"problem": problem, "format": label, "status": msg} for label, msg in failures.items()]
     for r in results:
         for array, e in sorted(r.errors.items()):
