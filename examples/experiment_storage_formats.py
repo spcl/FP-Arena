@@ -37,10 +37,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import experiment_search_cloudsc  # noqa: E402
 import experiment_search_hdiff  # noqa: E402
 import experiment_search_heat3d  # noqa: E402
 import experiment_search_vadv  # noqa: E402
 
+import dace  # noqa: E402
+
+from fp_arena.corpus.cloudsc.cloudsc_noise_floor import timestep_snr_floor  # noqa: E402
 from fp_arena.search import (  # noqa: E402
     ErrorAnalysisConfig,
     PerformanceAnalysisConfig,
@@ -50,10 +54,15 @@ from fp_arena.search import (  # noqa: E402
 )
 
 PROBLEMS = {
+    "cloudsc": experiment_search_cloudsc,
     "heat3d": experiment_search_heat3d,
     "hdiff": experiment_search_hdiff,
     "vadv": experiment_search_vadv,
 }
+
+#: Problems whose compiled programs do not all fit on the GPU at once: run_error
+#: loads every point of a batch up front, each with its own device state.
+ONE_POINT_PER_BATCH = {"cloudsc"}
 
 #: (label, precision key, native counterpart of the same layout or None)
 FORMATS = [
@@ -119,13 +128,17 @@ def _perf_rows(problem, experiment, points, args):
     return rows
 
 
-def _error_results(experiment, points, args):
-    """All points in one batch (one reference build); per point if any fails to build."""
+def _error_results(experiment, points, args, batch=True):
+    """
+    All points in one batch (one reference build); per point if any fails to build,
+    or with ``batch=False``.
+    """
     cfg = dict(reference="fp64", n_samples=args.n_samples)
-    try:
-        return run_error(ErrorAnalysisConfig(experiment, precisions=points, **cfg), store=args.store), {}
-    except Exception:
-        traceback.print_exc()
+    if batch:
+        try:
+            return run_error(ErrorAnalysisConfig(experiment, precisions=points, **cfg), store=args.store), {}
+        except Exception:
+            traceback.print_exc()
     results, failures = [], {}
     for pin_map in points:
         try:
@@ -136,8 +149,20 @@ def _error_results(experiment, points, args):
     return results, failures
 
 
+def _noise_floor(problem, experiment) -> dict[str, float]:
+    """CloudSC: ``{array: snr_var dB}`` between one time step and two half steps (fp64, CPU, klon=100)."""
+    if problem != "cloudsc":
+        return {}
+    try:
+        return timestep_snr_floor(experiment.program, nsub=2, outputs=True)
+    except Exception:
+        traceback.print_exc()
+        return {}
+
+
 def _accuracy_rows(problem, experiment, points, args):
-    results, failures = _error_results(experiment, points, args)
+    floor = _noise_floor(problem, experiment)
+    results, failures = _error_results(experiment, points, args, batch=problem not in ONE_POINT_PER_BATCH)
     rows = [{"problem": problem, "format": label, "status": msg} for label, msg in failures.items()]
     for r in results:
         for array, e in sorted(r.errors.items()):
@@ -151,6 +176,7 @@ def _accuracy_rows(problem, experiment, points, args):
                     "rel_max": e.rel_max,
                     "linf": e.linf,
                     "snr_var_db": e.snr_var,
+                    **({"noise_floor_db": floor[array]} if array in floor else {}),
                     "n_samples": r.n_samples,
                 }
             )
@@ -182,13 +208,15 @@ def _print_perf(rows: list[dict]) -> None:
 
 
 def _print_accuracy(rows: list[dict]) -> None:
-    print(f"\n{'problem':8} {'format':7} {'array':14} {'rel_mean':>10} {'rel_max':>10} {'snr_var dB':>10}")
+    print(f"\n{'problem':8} {'format':7} {'array':18} {'rel_mean':>10} {'rel_max':>10} {'snr_var dB':>10} "
+          f"{'floor dB':>9}")
     for r in rows:
         if r["status"] != "ok":
             print(f"{r['problem']:8} {r['format']:7} {r['status']}")
             continue
-        print(f"{r['problem']:8} {r['format']:7} {r['array']:14} {r['rel_mean']:10.3e} "
-              f"{r['rel_max']:10.3e} {r['snr_var_db']:10.2f}")
+        floor = f"{r['noise_floor_db']:9.2f}" if "noise_floor_db" in r else ""
+        print(f"{r['problem']:8} {r['format']:7} {r['array']:18} {r['rel_mean']:10.3e} "
+              f"{r['rel_max']:10.3e} {r['snr_var_db']:10.2f} {floor}")
 
 
 def main() -> None:
@@ -201,6 +229,8 @@ def main() -> None:
     parser.add_argument("--n-warmup", type=int, default=3)
     parser.add_argument("--n-reps", type=int, default=10)
     parser.add_argument("--n-samples", type=int, default=3, help="input realisations for the error")
+    parser.add_argument("--vectorize", action="store_true",
+                        help="keep each problem's gpu_vectorize setting (default: no vectorization)")
     parser.add_argument("--out", type=Path, default=None,
                         help="output directory (default storage_formats-<job id>)")
     args = parser.parse_args()
@@ -214,9 +244,14 @@ def main() -> None:
     for problem in args.problems:
         experiment = PROBLEMS[problem].build_experiment(f"{problem}_storage_formats")
         experiment.storage_only = True
-        sources = sorted(experiment.inputs)
+        if not args.vectorize:
+            experiment.gpu_vectorize = False
+        # The floating-point arguments only (CloudSC also has integer/flag arrays).
+        arrays = experiment.program.arrays
+        sources = sorted(n for n in experiment.inputs if arrays[n].dtype in (dace.float64, dace.float32))
         points = [{name: keys[lbl] for name in sources} for lbl in args.formats]
-        print(f"== {problem}: storing {sources}; formats {args.formats}", flush=True)
+        print(f"== {problem}: storing {len(sources)} arrays {sources}; formats {args.formats}; "
+              f"vectorize {experiment.gpu_vectorize}", flush=True)
         args.store = ResultStore(str(out / f"{problem}.db"))
         try:
             if "performance" in args.analyses:

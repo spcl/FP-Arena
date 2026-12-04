@@ -13,9 +13,10 @@
 
 ## Storage formats: overhead and accuracy
 
-`experiment_storage_formats.py` runs heat3d, hdiff and vadv, using each problem's `build_experiment` from its search
-example (same sizes, inputs, GPU target and block size). For every problem it stores **all input arrays** in one
-format and keeps **all computation in fp64** (`storage_only=True`):
+`experiment_storage_formats.py` runs heat3d, hdiff, vadv and CloudSC, using each problem's `build_experiment` from its
+search example (same sizes, inputs, GPU target and block size). For every problem it stores **all floating-point
+argument arrays** (inputs, in-out state and outputs; CloudSC's integer flag arrays stay as they are) in one format and
+keeps **all computation in fp64** (`storage_only=True`). GPU vectorization is off unless `--vectorize` is given:
 
 | Format | Storage | Purpose |
 |---|---|---|
@@ -53,6 +54,10 @@ distributions, seeded) and compares every written array with the fp64 result:
 - `snr_var_db`: variance signal-to-noise ratio in dB, `10 log10(var(ref) / var(err))` (higher is better; the search
   examples' default budget is 60 dB).
 
+For CloudSC each array is also given its time-step noise floor (`noise_floor_db`): the variance SNR between one
+fp64 step and two half steps (`fp_arena.corpus.cloudsc.cloudsc_noise_floor`, CPU, `klon = 100`). This is the budget the
+CloudSC search uses: a format is acceptable for an array when its `snr_var_db` stays above the floor.
+
 `e5m10` against `fp16` and `e8m23` against `fp32` should agree except where values fall outside fp16's or fp32's
 normal range; the other formats show how much accuracy each layout loses.
 
@@ -79,5 +84,7 @@ Results go to `storage_formats-<job id>/` (not committed): `performance.csv`, `a
 `ResultStore` database per problem (`<problem>.db`, queryable with `fp_arena.search.ResultStore`). A point that fails
 to build is reported as `failed: ...` in the CSV, and the others still run.
 
-CloudSC is not included: its SDFG builder (`fp_arena/corpus/build_cloudsc.py`) needs a canonicalization pass that
-spcl's DaCe does not have.
+CloudSC needs DaCe extended (its SDFG builder, `fp_arena/corpus/build_cloudsc.py`, uses the canonicalization pass)
+and `h5py` (the `corpus` extra) for its reference inputs. Run the script with the repository on `PYTHONPATH` (or from
+an editable install): `python examples/...` puts only `examples/` on the path, so an older installed `fp_arena` would
+be picked up instead.
