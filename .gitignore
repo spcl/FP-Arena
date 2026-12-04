@@ -31,3 +31,8 @@ out.sdfg
 *.out
 *.err
 *.sbatch
+# Logs
+*.log
+
+# Storage-format experiment results
+storage_formats-*/

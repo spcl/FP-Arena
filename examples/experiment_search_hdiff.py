@@ -51,6 +51,33 @@ INPUTS = {
 }
 
 
+def build_experiment(name: str) -> ExperimentConfig:
+    """The hdiff program (optimized), its sizes, inputs and GPU settings, as an experiment."""
+    sdfg = hdiff.to_sdfg(simplify=True)
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(MapCollapse)
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.apply_transformations_repeated(TrivialMapElimination)
+    sdfg.apply_transformations_repeated(OTFMapFusion)
+    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(PruneConnectors)
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(RedundantArray)
+    sdfg.apply_transformations_repeated(RedundantSecondArray)
+
+    return ExperimentConfig(
+        name=name,
+        program=sdfg,
+        symbols={"I": I, "J": J, "K": K},
+        inputs=INPUTS,
+        target="gpu",
+        gpu_vectorize=True,
+        gpu_block_size=(256, 1, 1),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="hdiff precision selection search")
     parser.add_argument(
@@ -90,29 +117,7 @@ def main() -> None:
     scopes = set(args.knobs)
     tag = "_".join(s for s in ("overrides", "constants") if s in scopes) or "sources"
 
-    sdfg = hdiff.to_sdfg(simplify=True)
-    sdfg.simplify()
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.simplify()
-    sdfg.apply_transformations_repeated(MapCollapse)
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(TrivialMapElimination)
-    sdfg.apply_transformations_repeated(OTFMapFusion)
-    sdfg.apply_transformations_repeated(MapFusion)
-    sdfg.apply_transformations_repeated(PruneConnectors)
-    sdfg.simplify()
-    sdfg.apply_transformations_repeated(RedundantArray)
-    sdfg.apply_transformations_repeated(RedundantSecondArray)
-
-    experiment = ExperimentConfig(
-        name=f"hdiff_{tag}",
-        program=sdfg,
-        symbols={"I": I, "J": J, "K": K},
-        inputs=INPUTS,
-        target="gpu",
-        gpu_vectorize=True,
-        gpu_block_size=(256, 1, 1),
-    )
+    experiment = build_experiment(f"hdiff_{tag}")
 
     budget = ErrorBudget(limits={"snr_var": args.snr_db})
 

@@ -8,11 +8,14 @@ at import time; DaCe itself is not changed.
 """
 
 import ctypes
+import functools
 
 import dace
 import numpy
 from dace import dtypes as _ddtypes
 from dace import typeclass
+
+from fp_arena.storage import StorageFormat, encode, quantize
 
 
 class SRFloat(_ddtypes.typeclass):
@@ -120,6 +123,95 @@ class mpfr(typeclass):
         return self
 
 
+_CTYPES_UINT = {1: ctypes.c_uint8, 2: ctypes.c_uint16, 4: ctypes.c_uint32, 8: ctypes.c_uint64}
+
+
+class StorageFloat(typeclass):
+    """
+    A storage-only float with ``e`` exponent and ``m`` mantissa bits (``fp_arena::storage_float<E, M, Signed>``).
+
+    It is held in the smallest unsigned integer that fits, so its arrays are
+    unsigned-integer arrays of the bits (see :mod:`fp_arena.storage`). It cannot
+    compute: a value is decoded to a native float before every use. Create one
+    with :func:`storage_float`; equal formats give the same object.
+    """
+
+    def __init__(self, fmt: StorageFormat):
+        self.format = fmt
+        self.type = fmt.storage_dtype.type
+        self.bytes = fmt.storage_dtype.itemsize
+        self.dtype = self
+        self.typename = fmt.name
+        self.ctype = fmt.ctype
+        self.ctype_unaligned = fmt.ctype
+        setattr(_ddtypes, self.typename, self)
+        setattr(dace, self.typename, self)
+
+    @property
+    def compute_typeclass(self) -> typeclass:
+        """The native type a value decodes to exactly (float32 if it fits, else float64)."""
+        return dace.float32 if self.format.compute_dtype == numpy.float32 else dace.float64
+
+    def to_string(self):
+        return self.typename
+
+    def to_json(self):
+        fmt = self.format
+        return {"type": "StorageFloat", "e": fmt.e, "m": fmt.m, "signed": fmt.signed}
+
+    @staticmethod
+    def from_json(json_obj, context=None):
+        if json_obj["type"] != "StorageFloat":
+            raise TypeError("Invalid type for StorageFloat")
+        return storage_float(json_obj["e"], json_obj["m"], json_obj.get("signed", True))
+
+    def __reduce__(self):
+        fmt = self.format
+        return (storage_float, (fmt.e, fmt.m, fmt.signed))
+
+    def __call__(self, value=0):
+        """``value`` encoded: the storage bits as a numpy unsigned scalar."""
+        return encode(value, self.format)[()]
+
+    def as_ctypes(self):
+        return _CTYPES_UINT[self.bytes]
+
+    def as_numpy_dtype(self):
+        return self.format.storage_dtype
+
+    def __repr__(self) -> str:
+        return f"fp_arena.{self.typename}"
+
+    @property
+    def base_type(self):
+        return self
+
+
+@functools.cache
+def _storage_float(e: int, m: int, signed: bool) -> StorageFloat:
+    return StorageFloat(StorageFormat(e, m, signed))
+
+
+def storage_float(e: int, m: int, signed: bool = True) -> StorageFloat:
+    """The storage float typeclass with ``e`` exponent and ``m`` mantissa bits, e.g. ``storage_float(5, 2)``."""
+    return _storage_float(int(e), int(m), bool(signed))
+
+
+# Presets; any other format comes from storage_float(e, m).
+sfloat_e5m2 = storage_float(5, 2)
+sfloat_e4m3 = storage_float(4, 3)
+sfloat_e3m4 = storage_float(3, 4)
+sfloat_e5m10 = storage_float(5, 10)
+sfloat_e8m7 = storage_float(8, 7)
+sfloat_e8m10 = storage_float(8, 10)
+sfloat_e8m23 = storage_float(8, 23)
+
+STORAGE_FLOAT_PRESETS = {
+    tc.typename: tc
+    for tc in (sfloat_e5m2, sfloat_e4m3, sfloat_e3m4, sfloat_e5m10, sfloat_e8m7, sfloat_e8m10, sfloat_e8m23)
+}
+
+
 def register():
     """Register the FP-Arena types as ``dace.<name>``; idempotent. Returns the registered types."""
     import dace.serialize as _serialize
@@ -135,7 +227,13 @@ def register():
     _ddtypes.mpfr = mpfr
     dace.mpfr = mpfr
 
+    _serialize._DACE_SERIALIZE_TYPES.setdefault("StorageFloat", StorageFloat)
+    for name, tc in STORAGE_FLOAT_PRESETS.items():
+        setattr(_ddtypes, name, tc)
+        setattr(dace, name, tc)
+
     _teach_dace_mpfr()
+    _teach_dace_storage()
 
     return FP_ARENA_TYPECLASSES
 
@@ -181,6 +279,45 @@ def _teach_dace_mpfr() -> None:
             # sizeof(mpfr_t), so a fill of an mpfr array is never a memset
             # (which would clobber the limb pointer inside mpfr_t).
             return numpy.float64(value)
+        return original_numpy_scalar(value, dtype)
+
+    fill_common.numpy_scalar = numpy_scalar
+
+
+# Whether DaCe's type inference and Fill literals already handle storage floats.
+storage_taught = False
+
+
+def _teach_dace_storage() -> None:
+    """
+    A storage float is backed by an unsigned integer, so DaCe would infer integer
+    arithmetic for it. Make type inference see its compute type, and Fill render
+    its value as a double that the C++ constructor encodes; idempotent.
+    """
+    global storage_taught
+    if storage_taught:
+        return
+    storage_taught = True
+
+    original_result_type_of = _ddtypes.result_type_of
+
+    def as_compute(t):
+        return t.compute_typeclass if isinstance(t, StorageFloat) else t
+
+    def result_type_of(lhs, *rhs):
+        return original_result_type_of(as_compute(lhs), *(as_compute(r) for r in rhs))
+
+    _ddtypes.result_type_of = result_type_of
+
+    from dace.libraries.standard.nodes.fill import common as fill_common
+
+    original_numpy_scalar = fill_common.numpy_scalar
+
+    def numpy_scalar(value, dtype):
+        if isinstance(dtype, StorageFloat):
+            # The quantized value as a double: the literals render from it and
+            # the constructor encodes it; zero stays a memset(0).
+            return numpy.float64(quantize(value, dtype.format))
         return original_numpy_scalar(value, dtype)
 
     fill_common.numpy_scalar = numpy_scalar
