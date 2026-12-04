@@ -12,11 +12,16 @@ from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, type_inference
 from dace.sdfg import utils as sdfg_utils
-from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    LoopRegion,
+    SDFGState,
+)
 from dace.transformation.transformation import ExpandTransformation
 from tqdm.auto import tqdm
 
-from fp_arena.dtypes import float16sr, float32sr, float64sr, mpfr
+from fp_arena.dtypes import StorageFloat, float16sr, float32sr, float64sr, mpfr
 
 # Default promotion rules for the standard float/SR types.
 DEFAULT_PROMOTION_RULES: dict[frozenset, dace.dtypes.typeclass] = {
@@ -50,7 +55,7 @@ QKey = tuple[int, str]
 def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
     if tc is None:
         return False
-    if isinstance(tc, dace.mpfr):
+    if isinstance(tc, (dace.mpfr, StorageFloat)):
         return True
     return tc in (
         dace.float16,
@@ -72,6 +77,13 @@ def _promote(
         return t2
     if t2 is None:
         return t1
+    # A storage float never computes: it takes part in a join as the native type
+    # it decodes to. The rule is general (code, not a table entry), so it also
+    # holds for user-supplied rules.
+    if isinstance(t1, StorageFloat):
+        t1 = t1.compute_typeclass
+    if isinstance(t2, StorageFloat):
+        t2 = t2.compute_typeclass
     if t1 == t2:
         return t1
     key = frozenset({t1, t2})
@@ -445,13 +457,24 @@ def _cast_tasklet(
     in_dtype: dace.dtypes.typeclass,
     out_dtype: dace.dtypes.typeclass,
 ) -> nodes.Tasklet:
-    """A scalar ``_out = out_dtype(_in)`` cast tasklet."""
+    """A scalar ``_out = out_dtype(_in)`` cast tasklet.
 
+    A storage float converts only to and from ``float``/``double`` directly (its
+    decode is explicit, and e.g. ``dace::half`` takes a float parameter); any
+    other pairing goes through ``double``, which holds both sides exactly, so
+    the value is still rounded once.
+    """
+
+    expr = "_in"
+    native = (dace.float32, dace.float64)
+    storage = isinstance(in_dtype, StorageFloat) or isinstance(out_dtype, StorageFloat)
+    if storage and not (in_dtype in native or out_dtype in native):
+        expr = f"dace.float64({expr})"
     t = state.add_tasklet(
         name=name,
         inputs={"_in": in_dtype},
         outputs={"_out": out_dtype},
-        code=f"_out = dace.{out_dtype.to_string()}(_in)",
+        code=f"_out = dace.{out_dtype.to_string()}({expr})",
         language=dace.Language.Python,
     )
     t.in_connectors["_in"] = in_dtype
@@ -466,7 +489,9 @@ def _input_join(
     sdfg: dace.SDFG,
     rules: dict[frozenset, dace.dtypes.typeclass],
     compute_types: dict[str, dace.dtypes.typeclass],
+    strict: bool = False,
 ) -> dace.dtypes.typeclass | None:
+    """With ``strict`` a missing promotion rule raises instead of giving ``None``."""
     in_types = [
         compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype)
         for e in state.in_edges(node)
@@ -480,6 +505,8 @@ def _input_join(
         try:
             join = _promote(join, dtype, rules)
         except ValueError:
+            if strict:
+                raise
             return None
     return join
 
@@ -522,6 +549,87 @@ def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
                     f"storage_only: {node.label!r} reads or writes {sorted(touched)} "
                     "as a whole subset; expand library nodes or split the tasklet first"
                 )
+        for e in state.edges():
+            if e.data is not None and e.data.wcr is not None and e.data.data in retyped:
+                raise NotImplementedError(
+                    f"storage_only: a write-conflict resolution into {e.data.data!r} would "
+                    "compute at the storage type"
+                )
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                for name, expr in node.symbol_mapping.items():
+                    read = _expr_names(str(expr)) & retyped
+                    if read:
+                        raise NotImplementedError(
+                            f"storage_only: symbol {name!r} of {node.label!r} is defined from "
+                            f"{sorted(read)}"
+                        )
+
+
+# Wraps each read of a retyped container in *expr* (Python source) in a cast to
+# its original type: ``A[i] > 0.5`` becomes ``float64(A[i]) > 0.5``.
+def _cast_reads_in_expr(
+    expr: str, retyped: set[str], original: dict[str, dace.dtypes.typeclass]
+) -> str:
+    tree = ast.parse(expr)
+    if not {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & retyped:
+        return expr
+
+    class _Wrap(ast.NodeTransformer):
+        def _cast(self, node, name):
+            call = ast.Call(
+                func=ast.Name(id=original[name].to_string(), ctx=ast.Load()),
+                args=[node],
+                keywords=[],
+            )
+            return ast.copy_location(call, node)
+
+        def visit_Subscript(self, node):
+            if isinstance(node.value, ast.Name) and node.value.id in retyped:
+                node.slice = self.visit(node.slice)
+                return self._cast(node, node.value.id)
+            return self.generic_visit(node)
+
+        def visit_Name(self, node):
+            if node.id in retyped and isinstance(node.ctx, ast.Load):
+                return self._cast(node, node.id)
+            return node
+
+    tree = _Wrap().visit(tree)
+    ast.fix_missing_locations(tree)
+    return ast.unparse(tree)
+
+
+# Storage-only: interstate assignments and conditions, loop statements and branch
+# conditions that read a retyped container decode it first (to its original type).
+def _cast_control_flow_reads(
+    sd: dace.SDFG, retyped: set[str], original: dict[str, dace.dtypes.typeclass]
+) -> None:
+    if not retyped:
+        return
+
+    def cast_code(code: CodeBlock | None) -> CodeBlock | None:
+        if code is None or code.language != dace.Language.Python:
+            return code
+        new = _cast_reads_in_expr(code.as_string, retyped, original)
+        return code if new == code.as_string else CodeBlock(new)
+
+    for e in sd.all_interstate_edges():
+        if e.data.assignments:
+            e.data.assignments = {
+                name: _cast_reads_in_expr(str(expr), retyped, original)
+                for name, expr in e.data.assignments.items()
+            }
+        e.data.condition = cast_code(e.data.condition)
+    for region in sd.all_control_flow_regions():
+        if isinstance(region, LoopRegion):
+            region.loop_condition = cast_code(region.loop_condition)
+            region.init_statement = cast_code(region.init_statement)
+            region.update_statement = cast_code(region.update_statement)
+        elif isinstance(region, ConditionalBlock):
+            region._branches = [
+                (cast_code(cond), body) for cond, body in region.branches
+            ]
 
 
 # Reads edge *e*'s array, converts it to *dtype*, and feeds that to the tasklet.
@@ -578,13 +686,26 @@ def _homogenize_tasklet_dtypes(
     constant_tasklets: set[int] = frozenset(),
     constant_type: dace.dtypes.typeclass | None = None,
     compute_types: dict[str, dace.dtypes.typeclass] | None = None,
+    retyped: set[str] = frozenset(),
 ) -> None:
     compute_types = compute_types or {}
     for state in _states_in_order(sdfg):
         for node in list(state.nodes()):
             if not isinstance(node, nodes.Tasklet):
                 continue
-            join = _input_join(state, node, sdfg, rules, compute_types)
+            touched = {
+                e.data.data for e in state.all_edges(node) if e.data.data is not None
+            } & set(retyped)
+            try:
+                join = _input_join(
+                    state, node, sdfg, rules, compute_types, strict=bool(touched)
+                )
+            except ValueError as err:
+                # Skipping the tasklet would leave it computing on storage floats.
+                raise ValueError(
+                    f"storage_only: {node.label!r} reads or writes {sorted(touched)} but its "
+                    f"compute type cannot be determined: {err}"
+                ) from err
             # The tasklet's literals take part in the operation at the
             # constant type too (see _add_constant_sources).
             if join is not None and id(node) in constant_tasklets:
@@ -1289,6 +1410,11 @@ def change_and_propagate_fp_types(
     # Use default promotion rules if none are provided.
     rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
 
+    if isinstance(constant_type, StorageFloat):
+        raise ValueError(
+            f"constant_type {constant_type} is a storage-only type; constants must compute"
+        )
+
     sdfgs = _collect_sdfgs(sdfg)
 
     _declare_interstate_symbols(sdfgs)
@@ -1328,6 +1454,11 @@ def change_and_propagate_fp_types(
         if not _is_fp(dtype):
             raise ValueError(
                 f"Pinned type {dtype} for array {name!r} is not a floating-point type"
+            )
+        if isinstance(dtype, StorageFloat) and not storage_only:
+            raise ValueError(
+                f"Pinned type {dtype} for array {name!r} is a storage-only type; "
+                "pass storage_only=True"
             )
         rep = uf.find((id(sdfg), name))
         if rep in pins and not _types_equal(pins[rep], dtype):
@@ -1414,15 +1545,14 @@ def change_and_propagate_fp_types(
                 sd.arrays[name].dtype = dtype
 
         _apply_connector_types(sd, level_inferred)
+        retyped = {
+            name
+            for name, dtype in level_inferred.items()
+            if not _types_equal(dtype, level_original[name])
+        }
         if storage_only:
-            _check_storage_only(
-                sd,
-                {
-                    name
-                    for name, dtype in level_inferred.items()
-                    if not _types_equal(dtype, level_original[name])
-                },
-            )
+            _check_storage_only(sd, retyped)
+            _cast_control_flow_reads(sd, retyped, level_original)
 
         # Give every conversion a node of its own: first the ones a tasklet body
         # would otherwise hide, then those on edges between differently-typed
@@ -1433,6 +1563,7 @@ def change_and_propagate_fp_types(
             literal_tasklets,
             constant_type,
             level_original if storage_only else None,
+            retyped if storage_only else frozenset(),
         )
         _insert_edge_casts(sd)
         _cast_mixed_half_ternaries(sd)

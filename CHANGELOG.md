@@ -2,6 +2,29 @@
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Storage floats: `fp_arena.storage_float(e, m)` is a storage-only float with `e` exponent and `m` mantissa bits
+  (C++ `fp_arena::storage_float<E, M, Signed>`, held in the smallest unsigned integer that fits). Values round to
+  nearest-even on store and decode exactly on load; there are no subnormals, infinities or NaNs, and out-of-range
+  values saturate. Presets: `sfloat_e5m2`, `sfloat_e4m3`, `sfloat_e3m4`, `sfloat_e5m10`, `sfloat_e8m7`,
+  `sfloat_e8m10`, `sfloat_e8m23`. They are separate from DaCe's own `bfloat16`/`float8_*` types, so both can be
+  compared.
+- `fp_arena.storage`: `StorageFormat`, and numpy `encode` / `decode` / `quantize` for storage float bits.
+- Search keys `e<E>m<M>` (and `e<E>m<M>u` without a sign bit) for storage-only experiments.
+
+### Changed
+
+- Pinning a storage float requires `storage_only=True`; so does a storage key in an experiment. A storage float
+  cannot be the constants type.
+- Storage-only retyping also decodes retyped data read on interstate edges, loop statements and branch conditions,
+  and rejects write-conflict resolution into retyped data and nested symbol mappings that read it. A tasklet whose
+  compute type cannot be determined now raises instead of being left uncast.
+- Only the stochastic-rounding and MPFR types disable fast-math; SDFGs that use only storage floats (or only the
+  timers) keep DaCe's default compiler flags.
+
 ## 0.1.2 (2026-12-03)
 
 FP-Arena now targets spcl's DaCe. `pip install "fp-arena[dace]"` (dace >= 2.0.0b2) runs everything, including
