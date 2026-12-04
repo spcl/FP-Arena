@@ -110,6 +110,11 @@ def _types_equal(
 
 # Returns states using topological_sort, visiting nested regions recursively
 def _states_in_order(cfg: AbstractControlFlowRegion):
+    if isinstance(cfg, ConditionalBlock):
+        # Its branches are not graph nodes (no edges): visit them in branch order.
+        for _, branch in cfg.branches:
+            yield from _states_in_order(branch)
+        return
     for block in sdfg_utils.dfs_topological_sort(cfg):
         if isinstance(block, SDFGState):
             yield block
