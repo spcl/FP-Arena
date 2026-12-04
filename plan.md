@@ -53,7 +53,8 @@ struct storage_float {
     storage_float() = default;                                  // trivial
     FP_ARENA_HD storage_float(double v);                        // one correct RNE rounding
     FP_ARENA_HD storage_float(float v);                         // float path if compute_type is float, else via double (exact)
-    FP_ARENA_HD storage_float(int v);  FP_ARENA_HD storage_float(long long v);   // via double
+    template <class I, std::enable_if_t<std::is_integral_v<I>, int> = 0>
+    FP_ARENA_HD storage_float(I v);                             // any integer type, via double (no int/long/size_t ambiguity)
 
     FP_ARENA_HD explicit operator float() const;                // exact if compute_type is float, else (float)to_double()
     FP_ARENA_HD explicit operator double() const;               // always exact
@@ -67,7 +68,13 @@ struct storage_float {
   where a `double` is expected, then fails to compile. This enforces "convert before computing" in C++ too.
   `double(x)` / `static_cast<float>(x)`, which the cast tasklets generate, still work. Fallback if DaCe codegen turns
   out to need an implicit conversion somewhere: make `operator compute_type()` implicit and keep the other one
-  explicit (still no ambiguity with types like `__half` that construct from both float and double).
+  explicit (never both implicit: `__half(x)` and ternaries would become ambiguous).
+- Explicit-only conversions cover the pass's casts **only for `float`/`double` targets**. The casts lower to C++
+  functional casts (`dace.float64(_in)` → `double(_in)`), which consider explicit operators. Non-builtin types such
+  as `dace::half` / `__half` / `fp_arena::float16sr` take `float`/`double` *constructor parameters*; those are
+  copy-initialised and ignore explicit operators. For them the pass emits a two-step cast through the compute type
+  (§4). Decoding to the compute type is exact, so there is still only one rounding.
+- A missed cast anywhere is therefore a compile error, not silent computation in the storage type.
 - `static_assert`s:
   - `1 <= E <= 10` (E = 11 without inf/NaN has a top binade beyond `DBL_MAX`);
   - `0 <= M <= 52`;
@@ -112,7 +119,8 @@ device.
 
 ### 2.4 Compute type rule
 
-`float` iff `M <= 23` and `max exponent <= 127` and `1 - bias >= -126`, else `double`. Note: without inf/NaN, `E = 8`
+`float` iff `M <= 23` and `max exponent <= 127` and `1 - bias >= -126`, else `double`. The same rule gives
+`StorageFloat.compute_typeclass` on the Python side (§3.2), so C++ and DaCe agree. Note: without inf/NaN, `E = 8`
 reaches `2^128`, so e.g. `sfloat_e8m7` decodes through `double`. This matters little for storage-only, because the
 cast goes straight to the original compute type (`double(x)` / `static_cast<float>(x)`).
 
@@ -146,16 +154,26 @@ cast goes straight to the original compute type (`double(x)` / `static_cast<floa
      `dace.serialize._DACE_SERIALIZE_TYPES`;
    - `__reduce__` → factory (pickling to search workers);
    - `__call__` → encoded numpy uint scalar;
-   - `format` (the `StorageFormat`) and `compute_typeclass` properties;
+   - `format` (the `StorageFormat`) and `compute_typeclass` properties. `compute_typeclass` is **derived** from
+     (E, M) by the rule in §2.4, not set by the user. A user-set compute dtype would have to become part of the type's
+     identity: equality, hashing, the `dace.<name>` attribute, JSON and the factory cache are all keyed on the ctype
+     and name, so it would need an extra template parameter and a name suffix (e.g. `sfloat_e5m2_f64`).
+     `compute_typeclass` is the single answer to "what does this become when used"; it serves `result_type_of`, the
+     general rule in `_promote`, and the intermediate type of the two-step casts. It does **not** override
+     storage-only semantics: a float32 program still computes in float32 (`float(x)`), as the pass docstring and
+     `test_storage_only_computes_at_the_original_type` require;
    - a cached factory `fp_arena.storage_float(e, m, signed=True)`, so equal formats are the same object;
    - presets exported from `fp_arena`: `sfloat_e5m2`, `sfloat_e4m3`, `sfloat_e3m4`, `sfloat_e5m10`, `sfloat_e8m7`,
      `sfloat_e8m10`, `sfloat_e8m23`. Any other format comes from the factory.
 3. **`_teach_dace_storage()`** next to `_teach_dace_mpfr`:
-   - `result_type_of` treats a `StorageFloat` as its compute typeclass;
+   - `result_type_of` treats a `StorageFloat` as its compute typeclass. **Required, not optional**: unpatched, the uint
+     backing makes DaCe infer integer arithmetic (`sfloat_e5m2` with int32 → int32), which feeds interstate symbol
+     inference and tasklet type inference. It must compose with the existing mpfr wrapper;
    - `fill.common.numpy_scalar` returns the **quantized value as float64**, so `cpp_literal` / `python_literal` emit a
      double literal (the constructor encodes it) and a zero fill stays a `memset(0)`. Known edge case:
      `byte_pattern` sees the double's bytes, so a non-zero quantized value whose 8 bytes are all equal would be
-     memset wrongly. This needs `M >= ~50`; document it.
+     memset wrongly. This needs `M >= ~50`; document it. The pass rejects library nodes on retyped data
+     (`_check_storage_only`), so this path is only reached on SDFGs whose Fill nodes are expanded first.
 
 ## 4. Integration
 
@@ -170,10 +188,26 @@ cast goes straight to the original compute type (`double(x)` / `static_cast<floa
   - `_is_fp` accepts `StorageFloat`;
   - in the pin validation, a `StorageFloat` pin with `storage_only=False` raises
     `ValueError("... is a storage-only type; pass storage_only=True")`;
-  - `_promote`: a `StorageFloat` never takes part in a join (in storage-only mode, joins use the original types).
-    Defensively, it behaves as its compute type;
-  - `_check_storage_only` also rejects WCR memlets writing a retyped container (a WCR would compute in the storage
-    type).
+  - `_promote`: a **general rule before the table lookup**: a `StorageFloat` operand is replaced by its
+    `compute_typeclass` (both operands). It lives in code, not in `DEFAULT_PROMOTION_RULES` (a table cannot hold a
+    parametric type), so it also works with a user-supplied `promotion_rules` dict. In the normal storage-only flow
+    `_promote` never sees a storage float (joins use the original types, `_infer_types` is skipped); the rule covers
+    the side doors below;
+  - `_input_join` / `_homogenize_tasklet_dtypes`: today a failed join is swallowed and the tasklet is skipped with no
+    casts. In storage-only mode, if the tasklet touches a retyped container, **raise** instead (e.g. a user rules
+    dict missing a pair);
+  - `_cast_tasklet`: when one side is a `StorageFloat` and the other is not `float`/`double` (fp16, SR types), emit a
+    two-step cast through the compute type: `dace.float16(dace.float64(_in))`, `dace.sfloat_e5m2(dace.float64(_in))`;
+  - `_cast_symbol_definitions`: it runs before the arrays are retyped, so `s = A[i]` on an interstate edge gets no
+    cast. Run it after the retype, or always wrap definitions that read a `StorageFloat` array in the declared type;
+  - `_check_storage_only` also rejects, when they read or write a retyped container: interstate conditions (incl.
+    loop conditions), NestedSDFG symbol mappings, and WCR memlets (a WCR would compute in the storage type). Fill and
+    other library nodes are already rejected;
+  - reject a `StorageFloat` as `constant_type` with a clear message (constants and symbols would otherwise become
+    storage floats used in arithmetic).
+- **`search/knobs.py`**: `_BITS` only knows `fp16/fp32/fp64` and raises `KeyError` for other ladder rungs. Give
+  storage keys an ordering (by total bits), and keep storage keys out of the constants-knob domain. The `__scalars__`
+  knob may still use them (pinned scalar temporaries are valid storage-only pins).
 - **`search/registry.py`**: keys `e<E>m<M>[u]` via `StorageFormat.parse`, and the inverse in `key_of`. An experiment
   using such a key without `storage_only=True` fails early with the same message (checked in `retarget` /
   `ExperimentConfig` validation).
@@ -202,8 +236,13 @@ cast goes straight to the original compute type (`double(x)` / `static_cast<floa
      comma-free alias;
    - storage-only end to end (copy of `test_storage_only_computes_at_the_original_type` with `sfloat_e5m2`):
      `C == decode(encode(A)) * decode(encode(B))` exactly, computed in fp64;
+   - more storage-only cases: a tasklet mixing a storage float with fp64 scalars, symbols and literals (copy of
+     `test_mixed_storage_inputs_compute_in_fp64`); an fp16 original pinned to a storage float (two-step cast); a
+     nested SDFG plus a view; an interstate `s = A[i]`; an interstate condition reading a retyped array (rejected); a
+     custom `promotion_rules` dict missing pairs (raises, not a compile error); `constant_type=sfloat` (rejected); an
+     integer → storage tasklet `out = i` with an int64 source;
    - `storage_only=False` raises; SDFG JSON round-trip; pickling; registry key round-trip; `ExperimentConfig` with
-     `"e4m3"` keys; Fill with a non-zero value; fast-math not stripped for storage-only SDFGs;
+     `"e4m3"` keys; Fill with a non-zero value (library nodes expanded first); fast-math not stripped for storage-only SDFGs;
    - a tiny C++ check that `a + b` on two storage floats does not compile (via a `requires`/SFINAE `static_assert` in
      the header test, not a failing build).
 3. **GPU** (`gpu` marker): the cast SDFG on `GPU_Global`, matching the host.
@@ -215,8 +254,8 @@ cast goes straight to the original compute type (`double(x)` / `static_cast<floa
 2. `fp_arena/storage.py` and its tests (the reference).
 3. `storage_float.h` in full.
 4. `dtypes.py` (typeclass, factory, presets, registration, DaCe patches), `environments.py`, `extensions.py`.
-5. `change_and_propagate_fp_types.py` (storage-only requirement, WCR check), `search/registry.py`, experiment
-   validation.
+5. `change_and_propagate_fp_types.py` (storage-only requirement, `_promote` rule, raise on failed joins, two-step
+   casts, symbol definitions, extra rejections), `search/registry.py`, `search/knobs.py`, experiment validation.
 6. DaCe tests, GPU test, `pyproject.toml`.
 7. README "Types" entry, CHANGELOG "Added", `examples/storage_formats.py` (an (E, M) sweep with
    `storage_only=True`).
@@ -230,3 +269,6 @@ cast goes straight to the original compute type (`double(x)` / `static_cast<floa
 4. Storage-only SDFGs keep DaCe's default (fast-math) flags [yes].
 5. Unsigned suffix: `sfloat_e5m2u` / key `e5m2u` [yes].
 6. Preset list (§3.2) [as listed].
+7. Promotion target of a storage-float operand: its derived compute dtype [yes], or always fp64 (reviewer's
+   wording). In storage-only mode the original types decide the compute type anyway, so this mainly affects DaCe type
+   inference and the intermediate type of the two-step casts.
