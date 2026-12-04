@@ -62,6 +62,34 @@ def _field(shape, rng):
 INPUTS = {"A": _field, "B": _field}
 
 
+def build_experiment(name: str) -> ExperimentConfig:
+    """The heat3d program (optimized), its sizes, inputs and GPU settings, as an experiment."""
+    sdfg = heat3d_kernel.to_sdfg(simplify=True)
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(MapCollapse)
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.apply_transformations_repeated(TrivialMapElimination)
+    sdfg.apply_transformations_repeated(OTFMapFusion)
+    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(PruneConnectors)
+    sdfg.simplify()
+    sdfg.apply_transformations_repeated(RedundantArray)
+    sdfg.apply_transformations_repeated(RedundantSecondArray)
+
+    return ExperimentConfig(
+        name=name,
+        program=sdfg,
+        symbols={"N": GRID_N},
+        scalar_args={"TSTEPS": TSTEPS},
+        inputs=INPUTS,
+        target="gpu",
+        gpu_vectorize=True,
+        gpu_block_size=(256, 1, 1),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="heat3d precision selection search")
     parser.add_argument(
@@ -101,30 +129,7 @@ def main() -> None:
     scopes = set(args.knobs)
     tag = "_".join(s for s in ("overrides", "constants") if s in scopes) or "sources"
 
-    sdfg = heat3d_kernel.to_sdfg(simplify=True)
-    sdfg.simplify()
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.simplify()
-    sdfg.apply_transformations_repeated(MapCollapse)
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(TrivialMapElimination)
-    sdfg.apply_transformations_repeated(OTFMapFusion)
-    sdfg.apply_transformations_repeated(MapFusion)
-    sdfg.apply_transformations_repeated(PruneConnectors)
-    sdfg.simplify()
-    sdfg.apply_transformations_repeated(RedundantArray)
-    sdfg.apply_transformations_repeated(RedundantSecondArray)
-
-    experiment = ExperimentConfig(
-        name=f"heat3d_{tag}",
-        program=sdfg,
-        symbols={"N": GRID_N},
-        scalar_args={"TSTEPS": TSTEPS},
-        inputs=INPUTS,
-        target="gpu",
-        gpu_vectorize=True,
-        gpu_block_size=(256, 1, 1),
-    )
+    experiment = build_experiment(f"heat3d_{tag}")
 
     budget = ErrorBudget(limits={"snr_var": args.snr_db})
 
