@@ -20,6 +20,7 @@ from fp_arena.corpus.cloudsc.cloudsc_reference_data import (
     reference_input_distributions,
     reference_scalar_args,
 )
+from fp_arena.corpus.build_cloudsc import build_cloudsc_sdfg
 from fp_arena.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gpu
 from fp_arena.search import (
     ErrorBudget,
@@ -36,14 +37,26 @@ KLEV = REFERENCE_KLEV
 # Physics step in seconds; None keeps input.h5's ptsphy (3600 s).
 PTSPHY: float | None = None
 
-# canon_cpu from the dace extended branch (tests/corpus/cloudsc/reproduce.py).
-SDFG_PATH = (
-    Path(__file__).resolve().parent.parent
-    / "fp_arena"
-    / "corpus"
-    / "cloudsc"
-    / "CLOUDSC-CPU.sdfg"
-)
+
+
+def build_experiment(name: str, sdfg=None) -> ExperimentConfig:
+    """The canonicalized CloudSC program, its sizes, reference inputs and GPU settings, as an experiment."""
+    sdfg = build_cloudsc_sdfg() if sdfg is None else sdfg
+    scalar_args = reference_scalar_args(sdfg)
+    if PTSPHY is not None:
+        scalar_args["ptsphy"] = PTSPHY
+    return ExperimentConfig(
+        name=name,
+        program=sdfg,
+        symbols=reference_free_symbols(sdfg, klon=KLON, klev=KLEV),
+        scalar_args=scalar_args,
+        inputs=reference_input_distributions(sdfg, klon=KLON),
+        target="gpu",
+        gpu_offload=offload_cloudsc_to_gpu,
+        gpu_vectorize=False,
+        gpu_block_size=(256, 1, 1),
+        derived_outputs=CLOUDSC_STATES,
+    )
 
 
 def main() -> None:
@@ -83,24 +96,8 @@ def main() -> None:
     if args.all_outputs:
         tag += "_all_outputs"
 
-    sdfg = build_cloudsc_sdfg()
-
-    scalar_args = reference_scalar_args(sdfg)
-    if PTSPHY is not None:
-        scalar_args["ptsphy"] = PTSPHY
-
-    experiment = ExperimentConfig(
-        name=f"cloudsc_{tag}",
-        program=sdfg,
-        symbols=reference_free_symbols(sdfg, klon=KLON, klev=KLEV),
-        scalar_args=scalar_args,
-        inputs=reference_input_distributions(sdfg, klon=KLON),
-        target="gpu",
-        gpu_offload=offload_cloudsc_to_gpu,
-        gpu_vectorize=False,
-        gpu_block_size=(256, 1, 1),
-        derived_outputs=CLOUDSC_STATES,
-    )
+    experiment = build_experiment(f"cloudsc_{tag}")
+    sdfg = experiment.program
 
     # A point is feasible when its end-of-step state (and with --all-outputs
     # every written array) stays at least as close to fp64 as one step and two
