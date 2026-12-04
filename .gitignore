@@ -31,3 +31,5 @@ out.sdfg
 *.out
 *.err
 *.sbatch
+# Logs
+*.log
