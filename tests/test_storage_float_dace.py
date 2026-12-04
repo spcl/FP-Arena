@@ -24,10 +24,11 @@ FORMATS = [
 ]
 
 
-def _codec_sdfg(fmt: StorageFormat, src, n: int) -> dace.SDFG:
+def _codec_sdfg(fmt: StorageFormat, src, n: int, suffix: str = "") -> dace.SDFG:
     """``S[i] = sfloat(X[i])`` (raw bits out) and ``D[i] = double(B[i])`` (raw bits in)."""
     tc = storage_float(fmt.e, fmt.m, fmt.signed)
-    sdfg = dace.SDFG(f"codec_{fmt.key}_{src.to_string()}")
+    # Every SDFG gets its own name: same-named SDFGs share a build folder.
+    sdfg = dace.SDFG(f"codec_{fmt.key}_{src.to_string()}{suffix}")
     sdfg.add_array("X", [n], src)
     sdfg.add_array("S", [n], tc)
     sdfg.add_array("B", [n], tc)
@@ -103,19 +104,21 @@ def test_cpp_float_input(fmt):
     np.testing.assert_array_equal(S, encode(xs, fmt))
 
 
-def _product_sdfg(n: int) -> dace.SDFG:
+def _product_sdfg(n: int, name: str) -> dace.SDFG:
     @dace.program
     def product(A: dace.float64[n], B: dace.float64[n], C: dace.float64[n]):
         T = np.ndarray([n], dace.float64)
         T[:] = A * B
         C[:] = T
 
-    return product.to_sdfg(simplify=True)
+    sdfg = product.to_sdfg(simplify=True)
+    sdfg.name = name  # unique per test: same-named SDFGs share a build folder
+    return sdfg
 
 
 def test_storage_only_computes_at_the_original_type():
     n = 64
-    sdfg = _product_sdfg(n)
+    sdfg = _product_sdfg(n, "product_storage_only")
     e5m2 = fp_arena.sfloat_e5m2
     change_and_propagate_fp_types(sdfg, {"A": e5m2, "B": e5m2}, storage_only=True)
     sdfg.validate()
@@ -132,7 +135,7 @@ def test_storage_only_computes_at_the_original_type():
 
 def test_storage_only_rounds_stores_without_preserving_the_interface():
     n = 64
-    sdfg = _product_sdfg(n)
+    sdfg = _product_sdfg(n, "product_raw_bits")
     tc = storage_float(4, 3)
     change_and_propagate_fp_types(sdfg, {"C": tc}, storage_only=True, preserve_interface=False)
     rng = np.random.default_rng(1)
@@ -215,11 +218,11 @@ def test_storage_only_interstate_read_is_decoded():
 
 
 def test_storage_float_requires_storage_only():
-    sdfg = _product_sdfg(8)
+    sdfg = _product_sdfg(8, "product_requires_storage_only")
     with pytest.raises(ValueError, match="storage-only"):
         change_and_propagate_fp_types(sdfg, {"A": fp_arena.sfloat_e5m2})
     with pytest.raises(ValueError, match="storage-only"):
-        change_and_propagate_fp_types(_product_sdfg(8), {}, constant_type=fp_arena.sfloat_e5m2)
+        change_and_propagate_fp_types(_product_sdfg(8, "product_constant_type"), {}, constant_type=fp_arena.sfloat_e5m2)
 
 
 def test_storage_only_missing_promotion_rule_raises():
@@ -262,7 +265,7 @@ def test_typeclass_identity_serialization_and_pickle():
     assert int(tc(1.0)) == 0x3C
     assert dace.dtypes.result_type_of(tc, dace.int32) == dace.float32
 
-    sdfg = _product_sdfg(8)
+    sdfg = _product_sdfg(8, "product_serialization")
     change_and_propagate_fp_types(sdfg, {"A": tc}, storage_only=True)
     clone = dace.SDFG.from_json(sdfg.to_json())
     assert clone.arrays["fp_casted_A_sfloat_e5m2"].dtype is tc
@@ -278,7 +281,7 @@ def test_registry_keys():
 
 
 def test_storage_only_keeps_default_compiler_flags():
-    sdfg = _product_sdfg(8)
+    sdfg = _product_sdfg(8, "product_flags")
     change_and_propagate_fp_types(sdfg, {"A": fp_arena.sfloat_e5m2}, storage_only=True)
     envs = fp_arena.required_environments(sdfg)
     assert fp_arena.FPArenaStorage.full_class_path() in envs
@@ -291,7 +294,7 @@ def test_cpp_matches_reference_on_gpu():
     fmt = StorageFormat(5, 2)
     xs = _inputs(fmt)
     bits = np.resize(np.arange(256).astype(np.uint8), len(xs)).copy()
-    sdfg = _codec_sdfg(fmt, dace.float64, len(xs))
+    sdfg = _codec_sdfg(fmt, dace.float64, len(xs), suffix="_gpu")
     sdfg.apply_gpu_transformations()
     S = np.zeros(len(xs), np.uint8)
     D = np.zeros(len(xs))
