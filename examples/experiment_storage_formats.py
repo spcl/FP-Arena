@@ -10,7 +10,8 @@ all computation in fp64 (``storage_only=True``):
 * ``e8m23``, ``e5m10``        -- storage floats with the fp32 / fp16 bit layout
                                  (same precision as the native rows: the
                                  difference is the cost of the software codec);
-* ``e8m7``, ``e5m2``, ``e4m3`` -- bf16 and fp8 layouts, no native counterpart here.
+* ``e8m7``, ``e5m2``, ``e4m3`` -- bf16 and fp8 layouts, no native counterpart here;
+* any other ``e<E>m<M>`` key given to ``--formats``.
 
 For each point it measures the runtime (``run_performance``: total, kernel,
 and the input cast/encode phase) and the error of every output against the
@@ -52,6 +53,7 @@ from fp_arena.search import (  # noqa: E402
     run_error,
     run_performance,
 )
+from fp_arena.storage import StorageFormat  # noqa: E402
 
 PROBLEMS = {
     "cloudsc": experiment_search_cloudsc,
@@ -70,6 +72,17 @@ FORMATS = [
     ("e5m2", "e5m2", None),
     ("e4m3", "e4m3", None),
 ]
+
+
+def _format_arg(value: str) -> str:
+    """A label from ``FORMATS`` or a storage float key (checked by parsing it)."""
+    if value in {lbl for lbl, _, _ in FORMATS}:
+        return value
+    try:
+        StorageFormat.parse(value)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError(str(err)) from None
+    return value
 
 
 def _label(pin_map: dict[str, str]) -> str:
@@ -216,8 +229,8 @@ def main() -> None:
     parser.add_argument("--problems", nargs="+", choices=sorted(PROBLEMS), default=sorted(PROBLEMS))
     parser.add_argument("--analyses", nargs="+", choices=("performance", "accuracy"),
                         default=["performance", "accuracy"])
-    parser.add_argument("--formats", nargs="+", choices=[lbl for lbl, _, _ in FORMATS],
-                        default=[lbl for lbl, _, _ in FORMATS])
+    parser.add_argument("--formats", nargs="+", type=_format_arg, default=[lbl for lbl, _, _ in FORMATS],
+                        help="labels from the table, or any storage float key such as e6m9 or e9m22")
     parser.add_argument("--n-warmup", type=int, default=3)
     parser.add_argument("--n-reps", type=int, default=10)
     parser.add_argument("--n-samples", type=int, default=3, help="input realisations for the error")
@@ -229,7 +242,7 @@ def main() -> None:
 
     out = args.out or Path(f"storage_formats-{os.environ.get('SLURM_JOB_ID', 'local')}")
     out.mkdir(parents=True, exist_ok=True)
-    keys = {lbl: key for lbl, key, _ in FORMATS}
+    keys = {lbl: key for lbl, key, _ in FORMATS} | {f: f for f in args.formats if StorageFormat.is_key(f)}
 
     perf_rows: list[dict] = []
     acc_rows: list[dict] = []
