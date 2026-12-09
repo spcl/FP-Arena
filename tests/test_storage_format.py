@@ -4,6 +4,7 @@
 import math
 from fractions import Fraction
 
+import ml_dtypes
 import numpy as np
 import pytest
 
@@ -195,23 +196,21 @@ def test_float16_layout_matches_numpy():
     np.testing.assert_array_equal(quantize(xs, fmt), xs.astype(np.float16).astype(np.float64))
 
 
-ml_dtypes = pytest.importorskip("ml_dtypes")
 
 
 @pytest.mark.parametrize(
     "fmt, ml_type",
     [
-        (StorageFormat(5, 2), "float8_e5m2"),
-        (StorageFormat(4, 3), "float8_e4m3"),
-        (StorageFormat(3, 4), "float8_e3m4"),
-        (StorageFormat(8, 7), "bfloat16"),
+        (StorageFormat(5, 2), ml_dtypes.float8_e5m2),
+        (StorageFormat(4, 3), ml_dtypes.float8_e4m3),
+        (StorageFormat(3, 4), ml_dtypes.float8_e3m4),
+        (StorageFormat(8, 7), ml_dtypes.bfloat16),
     ],
-    ids=lambda v: v if isinstance(v, str) else v.key,
+    ids=lambda v: v.key if isinstance(v, StorageFormat) else v.__name__,
 )
 def test_matches_ml_dtypes_in_the_normal_range(fmt, ml_type):
     """Same rounding where the semantics agree: normal values below ml_dtypes' inf/NaN binade."""
-    ml = getattr(ml_dtypes, ml_type)
-    info = ml_dtypes.finfo(ml)
+    info = ml_dtypes.finfo(ml_type)
     lo, hi = float(info.smallest_normal), float(info.max)
     rng = np.random.default_rng(2)
     n = 100_000
@@ -220,10 +219,10 @@ def test_matches_ml_dtypes_in_the_normal_range(fmt, ml_type):
     # Input as float32: ml_dtypes may convert float64 via float32 (double rounding).
     xs = xs.astype(np.float32)
     xs = xs[(np.abs(xs) >= lo) & (np.abs(xs) <= hi)]
-    want = xs.astype(ml).astype(np.float64)
+    want = xs.astype(ml_type).astype(np.float64)
     np.testing.assert_array_equal(quantize(xs, fmt), want)
     # Same bit layout in that range.
-    np.testing.assert_array_equal(encode(xs, fmt).view(ml).astype(np.float64), want)
+    np.testing.assert_array_equal(encode(xs, fmt).view(ml_type).astype(np.float64), want)
 
 
 @pytest.mark.parametrize("fmt", WIDE, ids=lambda f: f.key)

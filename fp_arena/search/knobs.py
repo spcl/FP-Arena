@@ -10,7 +10,6 @@ from dataclasses import dataclass, field
 import dace
 
 from fp_arena.search import registry
-from fp_arena.storage import StorageFormat
 from fp_arena.search.config import (
     CONSTANTS_KEY,
     SCALARS_KEY,
@@ -22,6 +21,7 @@ from fp_arena.search.retarget import (
     fresh_sdfg,
     scalar_temporaries,
 )
+from fp_arena.storage import StorageFormat
 from fp_arena.transformations.change_and_propagate_fp_types import (
     _class_types,
     _collect_sdfgs,
