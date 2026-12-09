@@ -3,9 +3,12 @@
 Make generated code use the FP-Arena runtime.
 
 An SDFG that uses an FP-Arena type needs the type's C++ header (attached as a
-DaCe environment) and a build without fast-math, because stochastic rounding
-depends on exact IEEE rounding. ``import fp_arena`` installs both automatically
-for exactly those SDFGs; every other SDFG builds unchanged.
+DaCe environment). The stochastic-rounding and MPFR types also need a build
+without fast-math, because stochastic rounding depends on exact IEEE rounding;
+storage floats encode with integer arithmetic only and keep the default flags,
+so storage-only experiments stay comparable with their baseline. ``import
+fp_arena`` installs both automatically for exactly those SDFGs; every other SDFG
+builds unchanged.
 """
 
 from collections.abc import Iterator
@@ -16,7 +19,7 @@ from dace.codegen import codegen
 from dace.config import Config
 from dace.sdfg import nodes
 
-from fp_arena.environments import MPFR, FPArenaSR
+from fp_arena.environments import MPFR, FPArenaSR, FPArenaStorage
 
 # Fast-math flags of the GCC, NVHPC, nvcc and MSVC defaults.
 FAST_MATH_FLAGS = (
@@ -31,7 +34,14 @@ FAST_MATH_FLAGS = (
 COMPILER_ARG_PATHS = (("compiler", "cpu", "args"), ("compiler", "cuda", "args"))
 
 # Each environment with the C-type substrings that need it.
-ENVIRONMENTS = ((FPArenaSR, ("fp_arena::",)), (MPFR, ("dace::mpfr",)))
+ENVIRONMENTS = (
+    (FPArenaSR, ("fp_arena::float16sr", "fp_arena::float32sr", "fp_arena::float64sr")),
+    (MPFR, ("dace::mpfr",)),
+    (FPArenaStorage, ("fp_arena::storage_float",)),
+)
+
+# The environments whose types need a build without fast-math.
+PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, MPFR)
 
 
 def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
@@ -58,6 +68,12 @@ def required_environments(sdfg: dace.SDFG) -> set[str]:
 def uses_fp_arena_types(sdfg: dace.SDFG) -> bool:
     """:returns: whether ``sdfg`` uses any FP-Arena type."""
     return bool(required_environments(sdfg))
+
+
+def needs_precise_math(sdfg: dace.SDFG) -> bool:
+    """:returns: whether ``sdfg`` uses an FP-Arena type that must be built without fast-math."""
+    precise = {env.full_class_path() for env in PRECISE_MATH_ENVIRONMENTS}
+    return bool(required_environments(sdfg) & precise)
 
 
 def attach_environments(sdfg: dace.SDFG) -> dace.SDFG:
@@ -128,7 +144,7 @@ def enable_auto_extensions() -> None:
         return original_generate_code(sdfg, *args, **kwargs)
 
     def compile_sdfg(self, *args, **kwargs):
-        if not uses_fp_arena_types(self):
+        if not needs_precise_math(self):
             return original_compile(self, *args, **kwargs)
         with precise_math():
             return original_compile(self, *args, **kwargs)

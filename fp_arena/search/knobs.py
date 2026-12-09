@@ -21,6 +21,7 @@ from fp_arena.search.retarget import (
     fresh_sdfg,
     scalar_temporaries,
 )
+from fp_arena.storage import StorageFormat
 from fp_arena.transformations.change_and_propagate_fp_types import (
     _class_types,
     _collect_sdfgs,
@@ -112,11 +113,20 @@ def _has_constants(sdfg: dace.SDFG, sdfgs: list[dace.SDFG]) -> bool:
     )
 
 
+def _bits(key: str) -> int:
+    """Bit width of a ladder rung: the native floats, or a storage float's total bits."""
+    if key in _BITS:
+        return _BITS[key]
+    if registry.is_storage(key):
+        return StorageFormat.parse(key).total_bits
+    raise ValueError(f"Precision {key!r} cannot be a ladder rung")
+
+
 def _domain(original_key: str, ladder: tuple[str, ...]) -> tuple[str, ...]:
     """The ladder rungs at or below ``original_key``; ``(original_key,)`` if it is off-ladder."""
     if original_key not in _BITS:
         return (original_key,)
-    return tuple(f for f in ladder if _BITS[f] <= _BITS[original_key])
+    return tuple(f for f in ladder if _bits(f) <= _BITS[original_key])
 
 
 def _used_containers(sdfgs: list[dace.SDFG]) -> set[tuple[int, str]]:
@@ -196,7 +206,8 @@ def find_knobs(
             name=CONSTANTS_KEY,
             kind="constants",
             original="fp64",
-            domain=tuple(ladder),
+            # Constants compute, so a storage-only precision cannot hold them.
+            domain=tuple(f for f in ladder if not registry.is_storage(f)),
         )
         knobs.append(constants)
         if selection is None or selection.wants(constants):

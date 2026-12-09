@@ -39,6 +39,7 @@ dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
     "pytest-xdist",
+    "ml_dtypes",
 ]
 corpus = [
     "h5py",

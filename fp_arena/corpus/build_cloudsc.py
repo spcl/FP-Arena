@@ -8,8 +8,8 @@ from __future__ import annotations
 import dace
 from dace.transformation.passes.canonicalize import canonicalize
 
-from corpus.cloudsc.cloudsc import cloudsc_py
-from corpus.cloudsc.cloudsc_reference_data import CLOUDSC_SPECIES, _constants
+from fp_arena.corpus.cloudsc.cloudsc import cloudsc_py
+from fp_arena.corpus.cloudsc.cloudsc_reference_data import CLOUDSC_SPECIES, _constants
 
 #: The run-time flags baked in at the reference values, beside the species.
 FLAGS = ("yrecldp_nssopt", "yrecldp_laericesed")

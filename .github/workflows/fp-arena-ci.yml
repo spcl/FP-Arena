@@ -50,7 +50,7 @@ jobs:
           main) pip install ./fp-arena "dace @ git+https://github.com/spcl/dace.git@main" ;;
           *) pip install "./fp-arena[${{ matrix.dace }}]" ;;
         esac
-        pip install pytest
+        pip install pytest ml_dtypes
 
     - name: Run FP-Arena tests
       run: |
