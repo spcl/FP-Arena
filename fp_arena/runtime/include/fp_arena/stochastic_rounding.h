@@ -131,6 +131,11 @@ FP_ARENA_HD inline float stochastic_round_to_float(double x) {
     const uint64_t kExcessMask = 0x000000001FFFFFFFull;  // low 29 mantissa bits
     uint64_t bits = f64_to_bits(x);
 
+    // Randomizing a NaN's discarded payload bits could erase its whole payload.
+    const uint64_t magnitude = bits & 0x7FFFFFFFFFFFFFFFull;
+    if (magnitude > 0x7FF0000000000000ull)
+        return static_cast<float>(x);
+
     // Already representable as a float (also covers +/-0 and +/-inf): no rounding.
     if ((bits & kExcessMask) == 0)
         return static_cast<float>(x);

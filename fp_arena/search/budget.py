@@ -68,16 +68,35 @@ def resolve_limits(
     return out
 
 
+def resolve_site_limits(
+    limits: dict[str, dict[str, float]], n_sites: int
+) -> dict[str, dict[str, float]]:
+    """Give each of ``n_sites`` an equal error-amplitude share of every limit.
+
+    Under additive one-site perturbations, these shares compose conservatively.
+    Decibel metrics shift by the corresponding amplitude ratio via ``Metric.scale``.
+    """
+    if n_sites < 1:
+        raise ValueError(f"Expected a positive number of sites, got {n_sites}")
+    factor = 1.0 / n_sites
+    return {
+        metric: {
+            array: METRICS[metric].scale(limit, factor)
+            for array, limit in per_array.items()
+        }
+        for metric, per_array in limits.items()
+    }
+
+
 def check(
     errors: dict[str, ErrorStats], limits: dict[str, dict[str, float]]
 ) -> list[ConstraintResult]:
-    """Evaluate every budget constraint against one point's per-array error."""
+    """Evaluate every constraint; an absent output has NaN error and is infeasible."""
     out: list[ConstraintResult] = []
     for metric in sorted(limits):
         for array in sorted(limits[metric]):
-            if array not in errors:
-                continue
-            value = float(getattr(errors[array], metric))
+            stats = errors.get(array)
+            value = float("nan") if stats is None else float(getattr(stats, metric))
             limit = limits[metric][array]
             out.append(
                 ConstraintResult(
@@ -85,7 +104,7 @@ def check(
                     array=array,
                     value=value,
                     limit=limit,
-                    ok=METRICS[metric].satisfies(value, limit),
+                    ok=stats is not None and METRICS[metric].satisfies(value, limit),
                 )
             )
     return out

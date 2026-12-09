@@ -4,6 +4,7 @@ FP-Arena experiment framework: precision performance and error analysis.
 """
 
 from fp_arena.search import registry
+from fp_arena.search.budget import resolve_site_limits
 from fp_arena.search.config import (
     CONSTANTS_KEY,
     OBJECTIVES,
@@ -72,6 +73,7 @@ __all__ = [
     "find_knobs",
     "format_search",
     "registry",
+    "resolve_site_limits",
     "run_error",
     "run_performance",
     "run_perturbation",

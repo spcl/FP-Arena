@@ -12,7 +12,12 @@ from dataclasses import dataclass, field
 
 from scipy import stats
 
-from fp_arena.search.budget import check, noise_floor, resolve_limits
+from fp_arena.search.budget import (
+    check,
+    noise_floor,
+    resolve_limits,
+    resolve_site_limits,
+)
 from fp_arena.search.config import (
     ErrorBudget,
     ExperimentConfig,
@@ -35,7 +40,8 @@ _UNIT_NOISE = stats.uniform(-1.0, 2.0)
 @dataclass
 class Screening:
     """
-    :param limits: the resolved budget thresholds, ``{metric: {array: limit}}``.
+    :param limits: the resolved whole-output budget thresholds, ``{metric: {array: limit}}``.
+    :param site_limits: an equal error-amplitude share of ``limits`` for each source site.
     :param safe_format: ``{input: lowest format whose probe stays within budget}``;
         inputs with no safe precision are absent.
     :param sensitivity: ``{input: worst fraction of any limit its fp16 probe
@@ -44,6 +50,7 @@ class Screening:
     """
 
     limits: dict[str, dict[str, float]]
+    site_limits: dict[str, dict[str, float]]
     safe_format: dict[str, str]
     sensitivity: dict[str, float]
     probes: dict[str, dict[str, dict[str, ErrorStats]]] = field(default_factory=dict)
@@ -94,23 +101,23 @@ def screen(
         floor = noise_floor(base, metrics)
     arrays = budget.arrays or _checked_outputs(experiment)
     limits = resolve_limits(budget, floor, arrays)
+    site_limits = resolve_site_limits(limits, max(1, len(source_knobs)))
 
     probes: dict[str, dict[str, dict[str, ErrorStats]]] = {}
     for fmt, ulp in (("fp16", FP16_ULP), ("fp32", FP32_ULP)):
         wanted = [k.name for k in source_knobs if fmt in k.domain[:-1]]
-        if not wanted:
-            probes[fmt] = {}
-            continue
-        noise_map = {
-            name: Noise(relative=ulp, relative_dist=_UNIT_NOISE) for name in wanted
-        }
-        results = run_perturbation(
-            PerturbationAnalysisConfig(
-                experiment, noise=noise_map, precisions=[{}], n_samples=n_samples
-            ),
-            store=store,
-        )
-        probes[fmt] = {r.perturbed: r.errors for r in results}
+        probes[fmt] = {}
+        for name in wanted:
+            results = run_perturbation(
+                PerturbationAnalysisConfig(
+                    experiment,
+                    noise={name: Noise(relative=ulp, relative_dist=_UNIT_NOISE)},
+                    precisions=[{}],
+                    n_samples=n_samples,
+                ),
+                store=store,
+            )
+            probes[fmt].update({r.perturbed: r.errors for r in results})
 
     safe_format: dict[str, str] = {}
     sensitivity: dict[str, float] = {}
@@ -118,15 +125,21 @@ def screen(
         name = knob.name
         for fmt in knob.domain[:-1]:  # low precision to high, skipping the highest
             errors = probes.get(fmt, {}).get(name)
-            if errors is not None and all(c.ok for c in check(errors, limits)):
+            if errors is not None and all(c.ok for c in check(errors, site_limits)):
                 safe_format[name] = fmt
                 break
         errors16 = probes.get("fp16", {}).get(name)
-        sensitivity[name] = _severity(errors16, limits) if errors16 is not None else 1.0
+        sensitivity[name] = (
+            _severity(errors16, site_limits) if errors16 is not None else 1.0
+        )
 
-    _report(source_knobs, limits, floor, probes, safe_format, sensitivity)
+    _report(source_knobs, site_limits, floor, probes, safe_format, sensitivity)
     return Screening(
-        limits=limits, safe_format=safe_format, sensitivity=sensitivity, probes=probes
+        limits=limits,
+        site_limits=site_limits,
+        safe_format=safe_format,
+        sensitivity=sensitivity,
+        probes=probes,
     )
 
 
@@ -138,14 +151,16 @@ def _report(
     safe_format: dict[str, str],
     sensitivity: dict[str, float],
 ) -> None:
-    """Print the budget and what each probe measured, least sensitive first."""
+    """Print per-site budget shares and what each probe measured, least sensitive first."""
     print("=== screening ===", flush=True)
     for metric in sorted(limits):
         for array, limit in sorted(limits[metric].items()):
             value = floor.get(metric, {}).get(array)
             derived = f"  (noise floor {value:.4g})" if value is not None else ""
             relation = ">=" if METRICS[metric].higher_is_better else "<="
-            print(f"  budget: {metric} {array} {relation} {limit:.4g}{derived}")
+            print(
+                f"  per-site budget: {metric} {array} {relation} {limit:.4g}{derived}"
+            )
     print("  probe severity = worst fraction of a limit consumed; 1 is at the limit")
     for knob in sorted(source_knobs, key=lambda k: sensitivity.get(k.name, 0.0)):
         cells = []

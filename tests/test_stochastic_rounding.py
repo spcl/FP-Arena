@@ -160,6 +160,26 @@ def test_fp16sr_exact_and_special_values_are_deterministic():
     np.testing.assert_array_equal(C, expected)
 
 
+def test_fp32sr_nan_payloads_and_infinities_are_preserved():
+    bits = np.array(
+        [
+            0x7FF0000000000001,  # NaN whose payload is below fp32's mantissa.
+            0xFFF8000000000001,
+            0x7FF0000000000000,
+            0xFFF0000000000000,
+        ],
+        dtype=np.uint64,
+    )
+    values = bits.view(np.float64)
+    sdfg = _cast_sdfg(
+        "f32sr_special_values", dace.float64, fp_arena.float32sr, values.size
+    )
+    out = np.zeros(values.size, dtype=np.float32)
+    sdfg(A=values, C=out)
+    assert np.isnan(out[:2]).all()
+    assert np.isposinf(out[2]) and np.isneginf(out[3])
+
+
 def test_fp16sr_add_half_ulp_rounds_half_the_time():
     n = 2_000_000
     sdfg = _add_sdfg("f16sr_add", fp_arena.float16sr, n)
