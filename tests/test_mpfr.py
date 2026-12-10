@@ -1,3 +1,4 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 import dace
 import numpy as np
 from dace.sdfg.state import LoopRegion
@@ -335,6 +336,33 @@ def test_exponent_bits_overflow_arithmetic():
     out = np.zeros(1, dtype=np.float64)
     csdfg(out=out)
     assert np.isposinf(out[0]), f"Expected +inf, got {out[0]}"
+
+
+def test_exponent_bits_math_exp_overflow():
+    """Math functions apply the same exponent range as arithmetic operators."""
+    sdfg = _make_exp_bits_sdfg(
+        "mpfr_exp_math_overflow_checked",
+        "dace::set_mpfr_exponent_bits(5);\n"
+        "dace::mpfr<128> a(11.0);\n"
+        "o = (double)dace::math::exp(a);",
+    )
+    out = np.zeros(1, dtype=np.float64)
+    sdfg.compile()(out=out)
+    assert np.isposinf(out[0]), f"Expected +inf, got {out[0]}"
+
+
+def test_exponent_bits_math_pow_overflow():
+    """Both MPFR and integer exponents apply the configured range."""
+    for suffix, exponent in (("mpfr", "dace::mpfr<128>(2.0)"), ("int", "2")):
+        sdfg = _make_exp_bits_sdfg(
+            f"mpfr_exp_math_pow_{suffix}_checked",
+            "dace::set_mpfr_exponent_bits(5);\n"
+            "dace::mpfr<128> a(200.0);\n"
+            f"o = (double)dace::math::pow(a, {exponent});",
+        )
+        out = np.zeros(1, dtype=np.float64)
+        sdfg.compile()(out=out)
+        assert np.isposinf(out[0]), f"Expected +inf for {suffix} exponent, got {out[0]}"
 
 
 def test_exponent_bits_underflow_to_zero():

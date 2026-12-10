@@ -14,6 +14,7 @@ from fp_arena.search import (
     ErrorBudget,
     ErrorStats,
     ExperimentConfig,
+    Knob,
     Metric,
     Noise,
     PerformanceAnalysisConfig,
@@ -24,11 +25,13 @@ from fp_arena.search import (
     run_error,
     run_performance,
     run_perturbation,
+    screen,
 )
 from fp_arena.search.budget import (
     check,
     noise_floor,
     resolve_limits,
+    resolve_site_limits,
 )
 from fp_arena.search.inputs import make_call_args
 from fp_arena.search.retarget import apply_precision, apply_target, fresh_sdfg
@@ -692,6 +695,48 @@ def test_resolve_limits_per_array_and_unknown_array():
         resolve_limits(ErrorBudget(limits={"rel_max": {"zz": 1.0}}), {}, ["c"])
 
 
+def test_resolve_site_limits_shares_linear_and_decibel_budgets():
+    limits = {"l2_norm": {"c": 0.08}, "snr": {"c": 60.0}}
+    shared = resolve_site_limits(limits, 4)
+    assert shared["l2_norm"]["c"] == pytest.approx(0.02)
+    assert shared["snr"]["c"] == pytest.approx(60.0 + 20.0 * np.log10(4.0))
+    assert resolve_site_limits(limits, 1) == limits
+    with pytest.raises(ValueError, match="positive number of sites"):
+        resolve_site_limits(limits, 0)
+
+
+def test_screen_selects_formats_against_per_site_budget_shares(monkeypatch):
+    errors = {
+        "a": {"fp16": 0.08, "fp32": 0.03},
+        "b": {"fp16": 0.04, "fp32": 0.02},
+    }
+
+    def fake_perturbation(cfg, store=None):
+        assert store is None
+        ((name, noise),) = cfg.noise.items()
+        fmt = "fp16" if noise.relative == 2.0**-11 else "fp32"
+        return [
+            PerturbationResult(
+                precision={},
+                perturbed=name,
+                errors={"c": _stats(l2_norm=errors[name][fmt])},
+                n_samples=cfg.n_samples,
+            )
+        ]
+
+    monkeypatch.setattr("fp_arena.search.screening.run_perturbation", fake_perturbation)
+    knobs = [
+        Knob(name, "source", "fp64", ("fp16", "fp32", "fp64")) for name in ("a", "b")
+    ]
+    result = screen(
+        _exp(), ErrorBudget(limits={"l2_norm": 0.1}), {}, knobs, n_samples=1
+    )
+
+    # Each additive site gets 0.05, not the full 0.1: a's fp16 probe is unsafe.
+    assert result.safe_format == {"a": "fp32", "b": "fp16"}
+    assert result.site_limits == {"l2_norm": {"c": pytest.approx(0.05)}}
+
+
 def test_check_direction_depends_on_the_metric():
     errors = {"c": _stats(rel_max=1e-6, snr=50.0)}
     # rel_max: smaller is better.
@@ -708,6 +753,13 @@ def test_check_direction_depends_on_the_metric():
 
 def test_check_treats_non_finite_error_as_infeasible():
     (c,) = check({"c": _stats(rel_max=np.inf)}, {"rel_max": {"c": 1e-3}})
+    assert not c.ok
+
+
+def test_check_treats_a_missing_output_as_infeasible():
+    (c,) = check({}, {"rel_max": {"c": 1e-3}})
+    assert c.array == "c" and c.metric == "rel_max"
+    assert np.isnan(c.value) and c.limit == 1e-3
     assert not c.ok
 
 
