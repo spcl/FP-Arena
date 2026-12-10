@@ -212,6 +212,78 @@ STORAGE_FLOAT_PRESETS = {
 }
 
 
+class Weak(typeclass):
+    """Storage-only wrapper around *base*: ``weak(dace.float16)`` stores fp16.
+
+    A weak type is the identity element of the promotion join: ``weak(X) join T == T``
+    for every strong T, and ``weak(X) join weak(Y) == weak(X join Y)``. Its descriptor
+    allocates and copies like ``base``; only the lowering turns it into ``base`` + casts.
+    """
+
+    def __init__(self, base: typeclass):
+        self.base = base
+        self.typename = f"weak_{base.to_string()}"
+
+    @property
+    def type(self):
+        return self.base.type
+
+    @property
+    def bytes(self):
+        return self.base.bytes
+
+    @property
+    def dtype(self):
+        return self.base.dtype
+
+    @property
+    def ctype(self):
+        return self.base.ctype
+
+    @property
+    def ctype_unaligned(self):
+        return self.base.ctype_unaligned
+
+    def as_ctypes(self):
+        return self.base.as_ctypes()
+
+    def as_numpy_dtype(self):
+        return self.base.as_numpy_dtype()
+
+    def to_string(self):
+        return self.typename
+
+    def to_json(self):
+        return {"type": "weak", "base": self.base.to_json()}
+
+    @staticmethod
+    def from_json(json_obj, context=None):
+        if json_obj["type"] != "weak":
+            raise TypeError("Invalid type for Weak")
+        return weak(_ddtypes.json_to_typeclass(json_obj["base"], context))
+
+    def __eq__(self, other):
+        return isinstance(other, Weak) and self.base == other.base
+
+    def __ne__(self, other):
+        return not self == other
+
+    def __hash__(self):
+        return hash(self.base)
+
+    def __repr__(self) -> str:
+        return f"fp_arena.{self.typename}"
+
+    def __reduce__(self):
+        return (weak, (self.base,))
+
+
+@functools.cache
+def weak(base: typeclass) -> Weak:
+    """The storage-only wrapper of *base*, e.g. ``weak(dace.float16)``; cached per base."""
+    return Weak(base)
+
+
 def register():
     """Register the FP-Arena types as ``dace.<name>``; idempotent. Returns the registered types."""
     import dace.serialize as _serialize
@@ -228,6 +300,7 @@ def register():
     dace.mpfr = mpfr
 
     _serialize._DACE_SERIALIZE_TYPES.setdefault("StorageFloat", StorageFloat)
+    _serialize._DACE_SERIALIZE_TYPES.setdefault("weak", Weak)
     for name, tc in STORAGE_FLOAT_PRESETS.items():
         setattr(_ddtypes, name, tc)
         setattr(dace, name, tc)

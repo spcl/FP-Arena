@@ -14,6 +14,10 @@
   compared.
 - `fp_arena.storage`: `StorageFormat`, and numpy `encode` / `decode` / `quantize` for storage float bits.
 - Search keys `e<E>m<M>` (and `e<E>m<M>u` without a sign bit) for storage-only experiments.
+- Weak storage types: `fp_arena.weak(<type>)` wraps a type as storage-only. With
+  `change_and_propagate_fp_types(..., storage_only=True)` the container stores as the base type and every
+  use computes at the join of the other inputs (or at the site's original type), so a value can be kept
+  narrow while all arithmetic runs wide. `weak` without `storage_only=True` is rejected.
 
 ### Changed
 

@@ -21,7 +21,15 @@ from dace.sdfg.state import (
 from dace.transformation.transformation import ExpandTransformation
 from tqdm.auto import tqdm
 
-from fp_arena.dtypes import StorageFloat, float16sr, float32sr, float64sr, mpfr
+from fp_arena.dtypes import (
+    StorageFloat,
+    Weak,
+    float16sr,
+    float32sr,
+    float64sr,
+    mpfr,
+    weak,
+)
 
 # Default promotion rules for the standard float/SR types.
 DEFAULT_PROMOTION_RULES: dict[frozenset, dace.dtypes.typeclass] = {
@@ -55,6 +63,8 @@ QKey = tuple[int, str]
 def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
     if tc is None:
         return False
+    if isinstance(tc, Weak):
+        return _is_fp(tc.base)
     if isinstance(tc, (dace.mpfr, StorageFloat)):
         return True
     return tc in (
@@ -84,6 +94,12 @@ def _promote(
         t1 = t1.compute_typeclass
     if isinstance(t2, StorageFloat):
         t2 = t2.compute_typeclass
+    # A weak type is storage-only: it is the identity of the join, so the strong
+    # side decides; two weak types join their bases.
+    if isinstance(t1, Weak) or isinstance(t2, Weak):
+        if isinstance(t1, Weak) and isinstance(t2, Weak):
+            return weak(_promote(t1.base, t2.base, rules))
+        return t2 if isinstance(t1, Weak) else t1
     if t1 == t2:
         return t1
     key = frozenset({t1, t2})
@@ -495,25 +511,38 @@ def _input_join(
     rules: dict[frozenset, dace.dtypes.typeclass],
     compute_types: dict[str, dace.dtypes.typeclass],
     strict: bool = False,
+    storage_types: frozenset[str] | set[str] = frozenset(),
 ) -> dace.dtypes.typeclass | None:
-    """With ``strict`` a missing promotion rule raises instead of giving ``None``."""
-    in_types = [
-        compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype)
+    """With ``strict`` a missing promotion rule raises instead of giving ``None``.
+
+    A container in *storage_types* is a weak storage type: it contributes no compute
+    type, so the use computes at the join of the other inputs, or at the join of all
+    inputs (the site's original type) when there is no other input.
+    """
+    inputs = [
+        (e.data.data, compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype))
         for e in state.in_edges(node)
         if e.dst_conn is not None and e.data is not None and e.data.data is not None
     ]
-    in_types += [sdfg.symbols[name] for name in _tasklet_symbols(sdfg, node)]
-    join: dace.dtypes.typeclass | None = None
-    for dtype in in_types:
-        if not _is_fp(dtype):
-            continue
-        try:
-            join = _promote(join, dtype, rules)
-        except ValueError:
-            if strict:
-                raise
-            return None
-    return join
+    symbols = [sdfg.symbols[name] for name in _tasklet_symbols(sdfg, node)]
+
+    def join(types) -> dace.dtypes.typeclass | None:
+        result: dace.dtypes.typeclass | None = None
+        for dtype in types:
+            if not _is_fp(dtype):
+                continue
+            try:
+                result = _promote(result, dtype, rules)
+            except ValueError:
+                if strict:
+                    raise
+                return None
+        return result
+
+    strong = join([t for name, t in inputs if name not in storage_types] + symbols)
+    if strong is not None or not storage_types:
+        return strong
+    return join([t for _, t in inputs] + symbols)
 
 
 # Whether a float value crosses one of *node*'s connectors as a pointer: the
@@ -688,10 +717,11 @@ def _cast_after(
 def _homogenize_tasklet_dtypes(
     sdfg: dace.SDFG,
     rules: dict[frozenset, dace.dtypes.typeclass],
-    constant_tasklets: set[int] = frozenset(),
+    constant_tasklets: set[int] | frozenset[int] = frozenset(),
     constant_type: dace.dtypes.typeclass | None = None,
     compute_types: dict[str, dace.dtypes.typeclass] | None = None,
-    retyped: set[str] = frozenset(),
+    retyped: set[str] | frozenset[str] = frozenset(),
+    storage_types: frozenset[str] | set[str] = frozenset(),
 ) -> None:
     compute_types = compute_types or {}
     for state in _states_in_order(sdfg):
@@ -700,10 +730,16 @@ def _homogenize_tasklet_dtypes(
                 continue
             touched = {
                 e.data.data for e in state.all_edges(node) if e.data.data is not None
-            } & set(retyped)
+            } & (set(retyped) | set(storage_types))
             try:
                 join = _input_join(
-                    state, node, sdfg, rules, compute_types, strict=bool(touched)
+                    state,
+                    node,
+                    sdfg,
+                    rules,
+                    compute_types,
+                    strict=bool(touched),
+                    storage_types=storage_types,
                 )
             except ValueError as err:
                 # Skipping the tasklet would leave it computing on storage floats.
@@ -1415,12 +1451,21 @@ def change_and_propagate_fp_types(
     # Use default promotion rules if none are provided.
     rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
 
-    if isinstance(constant_type, StorageFloat):
+    if isinstance(constant_type, (StorageFloat, Weak)):
         raise ValueError(
             f"constant_type {constant_type} is a storage-only type; constants must compute"
         )
 
     sdfgs = _collect_sdfgs(sdfg)
+
+    if not storage_only:
+        for sd in sdfgs:
+            for name, desc in sd.arrays.items():
+                if isinstance(desc.dtype, Weak):
+                    raise ValueError(
+                        f"Array {name!r} in SDFG {sd.name!r} has weak type "
+                        f"{desc.dtype}; pass storage_only=True"
+                    )
 
     _declare_interstate_symbols(sdfgs)
 
@@ -1460,7 +1505,7 @@ def change_and_propagate_fp_types(
             raise ValueError(
                 f"Pinned type {dtype} for array {name!r} is not a floating-point type"
             )
-        if isinstance(dtype, StorageFloat) and not storage_only:
+        if isinstance(dtype, (StorageFloat, Weak)) and not storage_only:
             raise ValueError(
                 f"Pinned type {dtype} for array {name!r} is a storage-only type; "
                 "pass storage_only=True"
@@ -1474,7 +1519,9 @@ def change_and_propagate_fp_types(
         pins[rep] = dtype
 
     original_nontransients: dict[str, dace.dtypes.typeclass] = {
-        name: desc.dtype for name, desc in sdfg.arrays.items() if not desc.transient
+        name: desc.dtype.base if isinstance(desc.dtype, Weak) else desc.dtype
+        for name, desc in sdfg.arrays.items()
+        if not desc.transient
     }
 
     # Build the array-level dataflow graph and solve the precision fixed point.
@@ -1508,8 +1555,17 @@ def change_and_propagate_fp_types(
             elif widens:
                 pins[_sym(sd, name)] = constant_type
 
+    weak_classes: set[QKey] = set()
     if storage_only:
-        inferred = {rep: pins.get(rep, original_types[rep]) for rep in members}
+        # A weak pin is storage: the descriptor takes its base type and the class
+        # contributes no compute type (handled per use in _homogenize_tasklet_dtypes).
+        inferred = {}
+        for rep in members:
+            dtype = pins.get(rep, original_types[rep])
+            if isinstance(dtype, Weak):
+                weak_classes.add(rep)
+                dtype = dtype.base
+            inferred[rep] = dtype
     else:
         inferred = _infer_types(
             members,
@@ -1519,6 +1575,13 @@ def change_and_propagate_fp_types(
             original_types,
             rules,
         )
+
+    # Containers of weak storage classes, per SDFG level: they never join into a
+    # use's compute type.
+    weak_names: dict[int, set[str]] = {
+        id(sd): {name for name in sd.arrays if uf.find((id(sd), name)) in weak_classes}
+        for sd in sdfgs
+    }
 
     # Optional report, with level-qualified names (the root level stays unqualified).
     if report:
@@ -1569,6 +1632,7 @@ def change_and_propagate_fp_types(
             constant_type,
             level_original if storage_only else None,
             retyped if storage_only else frozenset(),
+            weak_names[id(sd)] if storage_only else frozenset(),
         )
         _insert_edge_casts(sd)
         _cast_mixed_half_ternaries(sd)
