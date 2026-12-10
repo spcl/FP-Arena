@@ -18,20 +18,32 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Iterator
+from typing import cast
 
 import dace
 from dace import subsets
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.scope import ScopeDictType, common_parent_scope
 from dace.sdfg.state import SDFGState
 
 from fp_arena.dtypes import mpfr
+from fp_arena.environments import FPArenaSR
 from fp_arena.transformations.change_and_propagate_fp_types import (
     DEFAULT_PROMOTION_RULES,
 )
 
 #: Array name -> typeclass.
 TypeMap = dict[str, dace.dtypes.typeclass]
+
+# Native low-precision types whose only constructor takes a float: casting a
+# wider source through them would round twice.
+FLOAT_CONSTRUCTOR_TYPES = (
+    dace.float16,
+    dace.bfloat16,
+    dace.float8_e4m3fn,
+    dace.float8_e5m2,
+)
 
 
 # Whether *dtype* names a real type (DaCe's default connector type is void).
@@ -55,28 +67,73 @@ def _join(
         return rule
     try:
         return dace.dtypes.result_type_of(first, second)
-    except (TypeError, ValueError):
-        return first if first.bytes >= second.bytes else second
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"lower_weak_storage: no promotion rule for types {first} and {second}"
+        ) from error
 
 
-# The join of a tasklet's floating-point connectors, skipping *skip*.
-def _connector_join(
-    tasklet: nodes.Tasklet,
-    skip: str | None = None,
-    outputs: bool = False,
+# The join of a tasklet's connectors, skipping weak and pointer connectors.
+def _strong_join(
+    connectors: dict[str, dace.dtypes.typeclass | None],
+    weak: dict[str, dace.dtypes.typeclass],
 ) -> dace.dtypes.typeclass | None:
     joined: dace.dtypes.typeclass | None = None
-    groups = [tasklet.in_connectors]
-    if outputs:
-        groups.append(tasklet.out_connectors)
-    for connectors in groups:
-        for name, dtype in connectors.items():
-            if name == skip or isinstance(dtype, dace.dtypes.pointer):
-                continue
-            if not _is_type(dtype):
-                continue
-            joined = _join(joined, dtype)
+    for name, dtype in connectors.items():
+        if name in weak or not _is_type(dtype):
+            continue
+        if isinstance(dtype, dace.dtypes.pointer):
+            continue
+        joined = _join(joined, dtype)
     return joined
+
+
+# The weak storage types reaching a tasklet's input (or output) connectors.
+def _weak_connectors(
+    state: SDFGState,
+    tasklet: nodes.Tasklet,
+    storage: TypeMap,
+    outputs: bool = False,
+) -> dict[str, dace.dtypes.typeclass]:
+    weak: dict[str, dace.dtypes.typeclass] = {}
+    edges = state.out_edges(tasklet) if outputs else state.in_edges(tasklet)
+    for edge in edges:
+        if edge.data is None or edge.data.data not in storage:
+            continue
+        conn = edge.src_conn if outputs else edge.dst_conn
+        if conn is None:
+            continue
+        dtype = storage[edge.data.data]
+        previous = weak.get(conn)
+        if previous is not None and previous != dtype:
+            raise NotImplementedError(
+                f"lower_weak_storage: connector {conn!r} of tasklet "
+                f"{tasklet.label!r} is fed by weak containers of different storage "
+                f"types ({previous} and {dtype})"
+            )
+        weak[conn] = dtype
+    return weak
+
+
+# The wider of *dtype* and *floor*, so a weak value is never narrowed.
+def _at_least(
+    dtype: dace.dtypes.typeclass | None,
+    floor: dace.dtypes.typeclass | None,
+) -> dace.dtypes.typeclass | None:
+    if floor is None:
+        return dtype
+    return _join(dtype, floor)
+
+
+# The widest weak storage type on *tasklet*, or None.
+def _widest_weak(
+    state: SDFGState, tasklet: nodes.Tasklet, storage: TypeMap
+) -> dace.dtypes.typeclass | None:
+    types = [
+        *_weak_connectors(state, tasklet, storage).values(),
+        *_weak_connectors(state, tasklet, storage, outputs=True).values(),
+    ]
+    return max(types, key=lambda dtype: dtype.bytes) if types else None
 
 
 # A scalar ``_out = dace.<out>(_in)`` cast tasklet.
@@ -86,8 +143,22 @@ def _cast_tasklet(
     in_dtype: dace.dtypes.typeclass,
     out_dtype: dace.dtypes.typeclass,
 ) -> nodes.Tasklet:
+    language = dace.Language.Python
+    environments: frozenset[str] = frozenset()
     if isinstance(out_dtype, mpfr):
         code = f"_out = dace.mpfr(_in, {out_dtype.precision})"
+    elif out_dtype in FLOAT_CONSTRUCTOR_TYPES and in_dtype.bytes > dace.float32.bytes:
+        if out_dtype != dace.float16 or in_dtype != dace.float64:
+            raise NotImplementedError(
+                f"lower_weak_storage: no single-rounding cast from {in_dtype} to "
+                f"{out_dtype}; the native constructor would round through float"
+            )
+        # dace::half only has a float constructor, so a double would round
+        # twice (double -> float -> half). Round once onto the half grid first;
+        # the float -> half step is then exact.
+        code = "_out = dace::half(fp_arena::round_to_half(_in));"
+        language = dace.Language.CPP
+        environments = frozenset({nodes.full_class_path(FPArenaSR)})
     else:
         code = f"_out = dace.{out_dtype.to_string()}(_in)"
     tasklet = state.add_tasklet(
@@ -95,8 +166,9 @@ def _cast_tasklet(
         inputs={"_in": in_dtype},
         outputs={"_out": out_dtype},
         code=code,
-        language=dace.Language.Python,
+        language=language,
     )
+    tasklet.environments = environments
     tasklet.in_connectors["_in"] = in_dtype
     tasklet.out_connectors["_out"] = out_dtype
     return tasklet
@@ -135,6 +207,7 @@ def _compute_type(
     consumer: nodes.Node,
     edge,
     sdfg: dace.SDFG,
+    state: SDFGState,
     storage: TypeMap,
     compute: TypeMap,
 ) -> dace.dtypes.typeclass | None:
@@ -144,13 +217,21 @@ def _compute_type(
     if isinstance(consumer, nodes.Tasklet):
         conn = edge.dst_conn
         dtype = consumer.in_connectors.get(conn)
-        if _is_type(dtype) and not isinstance(dtype, dace.dtypes.pointer):
-            if dtype != storage_type:
-                return dtype
-        joined = _connector_join(consumer, skip=conn)
-        if joined is None:
-            joined = _connector_join(consumer, outputs=True)
-        return None if joined == storage_type else joined
+        # A weak input contributes no compute type: join the strong inputs,
+        # then the strong outputs, then fall back to the original connector.
+        target = _strong_join(
+            consumer.in_connectors, _weak_connectors(state, consumer, storage)
+        )
+        if target is None:
+            target = _strong_join(
+                consumer.out_connectors,
+                _weak_connectors(state, consumer, storage, outputs=True),
+            )
+        if target is None and _is_type(dtype):
+            if not isinstance(dtype, dace.dtypes.pointer):
+                target = dtype
+        target = _at_least(target, _widest_weak(state, consumer, storage))
+        return None if target is None or target == storage_type else target
     if isinstance(consumer, nodes.AccessNode):
         if consumer.data in storage:
             return None
@@ -164,6 +245,7 @@ def _source_type(
     producer: nodes.Node,
     edge,
     sdfg: dace.SDFG,
+    state: SDFGState,
     storage: TypeMap,
     compute: TypeMap,
 ) -> dace.dtypes.typeclass | None:
@@ -173,13 +255,21 @@ def _source_type(
     if isinstance(producer, nodes.Tasklet):
         conn = edge.src_conn
         dtype = producer.out_connectors.get(conn)
-        if _is_type(dtype) and not isinstance(dtype, dace.dtypes.pointer):
-            if dtype != storage_type:
-                return dtype
-        joined = _connector_join(producer, skip=conn, outputs=True)
-        if joined is None:
-            joined = _connector_join(producer)
-        return None if joined == storage_type else joined
+        # A weak output contributes no compute type: join the strong outputs,
+        # then the strong inputs, then fall back to the original connector.
+        target = _strong_join(
+            producer.out_connectors,
+            _weak_connectors(state, producer, storage, outputs=True),
+        )
+        if target is None:
+            target = _strong_join(
+                producer.in_connectors, _weak_connectors(state, producer, storage)
+            )
+        if target is None and _is_type(dtype):
+            if not isinstance(dtype, dace.dtypes.pointer):
+                target = dtype
+        target = _at_least(target, _widest_weak(state, producer, storage))
+        return None if target is None or target == storage_type else target
     if isinstance(producer, nodes.AccessNode):
         if producer.data in storage:
             return None
@@ -188,7 +278,7 @@ def _source_type(
 
 
 # Rejects a cast that would have to mirror a whole subset instead of one element.
-def _check_scalar(edge, name: str, node: nodes.Node) -> None:
+def _check_scalar(edge, name: str, node: nodes.Tasklet | nodes.AccessNode) -> None:
     volume = 1 if edge.data.subset is None else edge.data.num_elements()
     if volume != 1:
         raise NotImplementedError(
@@ -218,7 +308,7 @@ def _lower_read(
             f"the pointer connector {conn!r}; a scalar cast cannot mirror a whole subset"
         )
     _check_scalar(edge, name, tasklet)
-    target = _compute_type(name, tasklet, edge, sdfg, storage, compute)
+    target = _compute_type(name, tasklet, edge, sdfg, state, storage, compute)
     if target is None or target == storage[name]:
         return
     cast = _cast_tasklet(state, f"cast_{name}_{next(counter)}", storage[name], target)
@@ -248,7 +338,7 @@ def _lower_write(
             f"the pointer connector {conn!r}; a scalar cast cannot mirror a whole subset"
         )
     _check_scalar(edge, name, tasklet)
-    source = _source_type(name, tasklet, edge, sdfg, storage, compute)
+    source = _source_type(name, tasklet, edge, sdfg, state, storage, compute)
     if source is None or source == storage[name]:
         return
     cast = _cast_tasklet(state, f"cast_{name}_{next(counter)}", source, storage[name])
@@ -276,7 +366,7 @@ def _lower_into_map(
             continue
         if not isinstance(dst, (nodes.Tasklet, nodes.AccessNode)):
             continue
-        target = _compute_type(name, dst, leaf, sdfg, storage, compute)
+        target = _compute_type(name, dst, leaf, sdfg, state, storage, compute)
         if target is None or target == storage[name]:
             continue
         _check_scalar(leaf, name, dst)
@@ -308,7 +398,7 @@ def _lower_out_of_map(
             continue
         if not isinstance(src, (nodes.Tasklet, nodes.AccessNode)):
             continue
-        source = _source_type(name, src, leaf, sdfg, storage, compute)
+        source = _source_type(name, src, leaf, sdfg, state, storage, compute)
         if source is None or source == storage[name]:
             continue
         _check_scalar(leaf, name, src)
@@ -363,10 +453,22 @@ def _add_cast_copy_map(
     counter: Iterator[int],
 ) -> None:
     scopes = state.scope_dict()
+    # DaCe annotates ScopeDictType as node -> children, but scope_dict maps a
+    # node to its parent scope.
+    common = common_parent_scope(cast(ScopeDictType, scopes), edge.src, edge.dst)
     if scopes.get(edge.src) is not scopes.get(edge.dst):
+        # The design asks for the innermost common scope, but a cast map there
+        # cannot be expressed: its endpoint edges would cross a map, where the
+        # inner map's index symbols are undefined, and DaCe resolves a memlet's
+        # symbols in the scope of its edge. A direct edge between AccessNodes of
+        # different scopes only arises from an ambiguous, order-dependent scope
+        # assignment, so this is rejected loudly instead.
+        scope_label = "top level" if common is None else str(common)
         raise NotImplementedError(
             f"lower_weak_storage: copy {src_name!r} -> {dst_name!r} crosses a map "
-            "boundary; a cast map needs both containers in one scope"
+            f"boundary (innermost common scope {scope_label!r}); the cast map's "
+            "endpoint edges would cross a map, where the inner map's index "
+            "symbols are not defined"
         )
     src_desc, dst_desc = sdfg.arrays[src_name], sdfg.arrays[dst_name]
     if isinstance(src_desc, dace.data.Scalar) or isinstance(dst_desc, dace.data.Scalar):
@@ -378,16 +480,18 @@ def _add_cast_copy_map(
                 f"lower_weak_storage: copy {src_name!r} -> {dst_name!r} mixes a scalar "
                 "and an array container"
             )
-        cast = _cast_tasklet(
+        cast_tasklet = _cast_tasklet(
             state,
             f"cast_copy_{src_name}_to_{dst_name}_{next(counter)}",
             in_dtype,
             out_dtype,
         )
         state.remove_edge(edge)
-        state.add_edge(edge.src, edge.src_conn, cast, "_in", dace.Memlet(data=src_name))
         state.add_edge(
-            cast, "_out", edge.dst, edge.dst_conn, dace.Memlet(data=dst_name)
+            edge.src, edge.src_conn, cast_tasklet, "_in", dace.Memlet(data=src_name)
+        )
+        state.add_edge(
+            cast_tasklet, "_out", edge.dst, edge.dst_conn, dace.Memlet(data=dst_name)
         )
         return
     src_subset, dst_subset = _copy_subsets(edge, src_name, dst_name, sdfg)
@@ -408,7 +512,9 @@ def _add_cast_copy_map(
         in_dtype,
         out_dtype,
     )
-    map_ranges = {f"_i{k}": f"0:{size}" for k, (_, size) in enumerate(src_nd)}
+    map_ranges: dict[str, str | subsets.Subset] = {
+        f"_i{k}": f"0:{size}" for k, (_, size) in enumerate(src_nd)
+    }
     if not map_ranges:  # single-element copy
         map_ranges = {"_i0": "0:1"}
     map_entry, map_exit = state.add_map(
