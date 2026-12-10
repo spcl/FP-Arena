@@ -19,6 +19,7 @@ Results go to ``heat3d_<knobs>_<level>dB-<job id>.db`` (``..._exhaustive-<job id
 import argparse
 import os
 import zlib
+from collections.abc import Sequence
 
 import numpy as np
 from dace.transformation.dataflow import (
@@ -51,11 +52,13 @@ def _shared(rng: np.random.Generator, name: str) -> np.random.Generator:
     A generator for values that several inputs of one sample share.
     """
     seed = rng.bit_generator.seed_seq
+    if not isinstance(seed, np.random.SeedSequence):
+        raise TypeError("expected a SeedSequence-seeded generator")
     key = (*seed.spawn_key, zlib.crc32(name.encode()))
     return np.random.default_rng(np.random.SeedSequence(seed.entropy, spawn_key=key))
 
 
-def _field(shape, rng):
+def _field(shape: Sequence[int], rng: np.random.Generator) -> np.ndarray:
     return _shared(rng, "heat3d").normal(50.0, 10.0, shape)
 
 

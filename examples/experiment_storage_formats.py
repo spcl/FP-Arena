@@ -35,25 +35,31 @@ import statistics
 import sys
 import traceback
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import dace  # noqa: E402
 import experiment_search_cloudsc  # noqa: E402
 import experiment_search_hdiff  # noqa: E402
 import experiment_search_heat3d  # noqa: E402
 import experiment_search_vadv  # noqa: E402
 
-import dace  # noqa: E402
-
 from fp_arena.corpus.cloudsc.cloudsc_noise_floor import timestep_snr_floor  # noqa: E402
 from fp_arena.search import (  # noqa: E402
     ErrorAnalysisConfig,
+    ErrorResult,
+    ExperimentConfig,
     PerformanceAnalysisConfig,
+    PrecisionMap,
     ResultStore,
     run_error,
     run_performance,
 )
 from fp_arena.storage import StorageFormat  # noqa: E402
+
+#: One CSV row: column name to value.
+Row = dict[str, Any]
 
 PROBLEMS = {
     "cloudsc": experiment_search_cloudsc,
@@ -94,12 +100,17 @@ def _median(xs: list[float]) -> float:
     return statistics.median(xs) if xs else float("nan")
 
 
-def _perf_rows(problem, experiment, points, args):
-    rows = []
+def _perf_rows(
+    problem: str,
+    experiment: ExperimentConfig,
+    points: list[PrecisionMap],
+    args: argparse.Namespace,
+) -> list[Row]:
+    rows: list[Row] = []
     for pin_map in points:
         label = _label(pin_map)
         try:
-            [r] = run_performance(
+            [perf] = run_performance(
                 PerformanceAnalysisConfig(
                     experiment, precisions=[pin_map], n_warmup=args.n_warmup, n_reps=args.n_reps
                 ),
@@ -114,11 +125,11 @@ def _perf_rows(problem, experiment, points, args):
                 "problem": problem,
                 "format": label,
                 "status": "ok",
-                "total_ms": _median(r.total_times),
-                "kernel_ms": _median(r.kernel_times),
-                "cast_in_ms": _median(r.cast_in_times),
-                "cast_out_ms": _median(r.cast_out_times),
-                "n_reps": len(r.kernel_times),
+                "total_ms": _median(perf.total_times),
+                "kernel_ms": _median(perf.kernel_times),
+                "cast_in_ms": _median(perf.cast_in_times),
+                "cast_out_ms": _median(perf.cast_out_times),
+                "n_reps": len(perf.kernel_times),
             }
         )
     base = next((r for r in rows if r["format"] == "fp64" and r["status"] == "ok"), None)
@@ -137,24 +148,33 @@ def _perf_rows(problem, experiment, points, args):
     return rows
 
 
-def _error_results(experiment, points, args):
+def _error_results(
+    experiment: ExperimentConfig,
+    points: list[PrecisionMap],
+    args: argparse.Namespace,
+) -> tuple[list[ErrorResult], dict[str, str]]:
     """
     One ``run_error`` per point (and so one reference build each): ``run_error`` loads
     every point of a batch up front, each with its own device state, and at these sizes
     seven of them do not fit on the GPU together.
     """
-    cfg = dict(reference="fp64", n_samples=args.n_samples)
-    results, failures = [], {}
+    results: list[ErrorResult] = []
+    failures: dict[str, str] = {}
     for pin_map in points:
         try:
-            results += run_error(ErrorAnalysisConfig(experiment, precisions=[pin_map], **cfg), store=args.store)
+            results += run_error(ErrorAnalysisConfig(
+                    experiment,
+                    precisions=[pin_map],
+                    reference="fp64",
+                    n_samples=args.n_samples,
+                ), store=args.store)
         except Exception as err:
             traceback.print_exc()
             failures[_label(pin_map)] = f"failed: {type(err).__name__}: {err}"[:300]
     return results, failures
 
 
-def _noise_floor(problem, experiment) -> dict[str, float]:
+def _noise_floor(problem: str, experiment: ExperimentConfig) -> dict[str, float]:
     """CloudSC: ``{array: snr_var dB}`` between one time step and two half steps (fp64, CPU, klon=100)."""
     if problem != "cloudsc":
         return {}
@@ -165,10 +185,18 @@ def _noise_floor(problem, experiment) -> dict[str, float]:
         return {}
 
 
-def _accuracy_rows(problem, experiment, points, args):
+def _accuracy_rows(
+    problem: str,
+    experiment: ExperimentConfig,
+    points: list[PrecisionMap],
+    args: argparse.Namespace,
+) -> list[Row]:
     floor = _noise_floor(problem, experiment)
     results, failures = _error_results(experiment, points, args)
-    rows = [{"problem": problem, "format": label, "status": msg} for label, msg in failures.items()]
+    rows: list[Row] = [
+        {"problem": problem, "format": label, "status": msg}
+        for label, msg in failures.items()
+    ]
     for r in results:
         for array, e in sorted(r.errors.items()):
             rows.append(
@@ -188,7 +216,7 @@ def _accuracy_rows(problem, experiment, points, args):
     return rows
 
 
-def _write_csv(path: Path, rows: list[dict]) -> None:
+def _write_csv(path: Path, rows: list[Row]) -> None:
     fields: list[str] = []
     for r in rows:
         fields += [k for k in r if k not in fields]
@@ -198,21 +226,21 @@ def _write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def _print_perf(rows: list[dict]) -> None:
+def _print_perf(rows: list[Row]) -> None:
     print(f"\n{'problem':8} {'format':7} {'kernel ms':>10} {'cast_in ms':>10} {'total ms':>10} "
           f"{'kern/fp64':>9} {'kern/native':>11} {'cast/native':>11}")
     for r in rows:
         if r["status"] != "ok":
             print(f"{r['problem']:8} {r['format']:7} {r['status']}")
             continue
-        def f(key, fmt="{:9.2f}"):
+        def f(key: str, fmt: str = "{:9.2f}") -> str:
             return fmt.format(r[key]) if key in r else " " * len(fmt.format(0.0))
         print(f"{r['problem']:8} {r['format']:7} {r['kernel_ms']:10.3f} {r['cast_in_ms']:10.3f} "
               f"{r['total_ms']:10.3f} {f('kernel_vs_fp64')} {f('kernel_vs_native', '{:11.2f}')} "
               f"{f('cast_in_vs_native', '{:11.2f}')}")
 
 
-def _print_accuracy(rows: list[dict]) -> None:
+def _print_accuracy(rows: list[Row]) -> None:
     print(f"\n{'problem':8} {'format':7} {'array':18} {'rel_mean':>10} {'rel_max':>10} {'snr_var dB':>10} "
           f"{'floor dB':>9}")
     for r in rows:
@@ -225,6 +253,7 @@ def _print_accuracy(rows: list[dict]) -> None:
 
 
 def main() -> None:
+    assert __doc__ is not None
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[1])
     parser.add_argument("--problems", nargs="+", choices=sorted(PROBLEMS), default=sorted(PROBLEMS))
     parser.add_argument("--analyses", nargs="+", choices=("performance", "accuracy"),
@@ -244,8 +273,8 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     keys = {lbl: key for lbl, key, _ in FORMATS} | {f: f for f in args.formats if StorageFormat.is_key(f)}
 
-    perf_rows: list[dict] = []
-    acc_rows: list[dict] = []
+    perf_rows: list[Row] = []
+    acc_rows: list[Row] = []
     for problem in args.problems:
         experiment = PROBLEMS[problem].build_experiment(f"{problem}_storage_formats")
         experiment.storage_only = True
