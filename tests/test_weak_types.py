@@ -167,3 +167,20 @@ def test_weak_input_computes_at_the_join_of_the_other_inputs():
     assert mul.in_connectors["a"] == dace.float32
     assert mul.in_connectors["b"] == dace.float32
     assert mul.out_connectors["t"] == dace.float32
+
+
+def test_control_flow_read_of_a_weak_container_raises():
+    """A weak descriptor read in an interstate condition has no compute type to
+    decode to: casting to its base would silently compute narrow."""
+    sdfg = dace.SDFG("weak_control_flow")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    second = sdfg.add_state("second")
+    tasklet = first.add_tasklet("t", {"b"}, {"c"}, "c = b")
+    first.add_edge(first.add_read("B"), None, tasklet, "b", dace.Memlet("B[0]"))
+    first.add_edge(tasklet, "c", first.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.add_edge(first, second, dace.InterstateEdge(condition="A[0] > 0.0"))
+    sdfg.arrays["A"].dtype = weak(dace.float16)
+    with pytest.raises(ValueError, match="control flow reads weak"):
+        change_and_propagate_fp_types(sdfg, {}, storage_only=True)

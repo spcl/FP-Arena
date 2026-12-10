@@ -517,7 +517,9 @@ def _input_join(
 
     A container in *storage_types* is a weak storage type: it contributes no compute
     type, so the use computes at the join of the other inputs, or at the join of all
-    inputs (the site's original type) when there is no other input.
+    inputs (the site's original type) when there is no other input. If that fallback
+    join is itself weak (or empty), the use has no representable compute type and a
+    ``ValueError`` is raised rather than computing at the storage type.
     """
     inputs = [
         (e.data.data, compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype))
@@ -540,9 +542,22 @@ def _input_join(
         return result
 
     strong = join([t for name, t in inputs if name not in storage_types] + symbols)
-    if strong is not None or not storage_types:
+    if strong is not None and not isinstance(strong, Weak):
         return strong
-    return join([t for _, t in inputs] + symbols)
+    if not any(name in storage_types for name, _ in inputs):
+        # No weak input: nothing determines a compute type (e.g. an integer-only
+        # tasklet), so leave the use alone as before.
+        return None
+    # The use reads weak storage and nothing strong. Joining the pre-pass
+    # originals would only give the Weak back, and unwrapping it to its base
+    # would silently compute at the storage type: reject instead.
+    fallback = join([t for _, t in inputs] + symbols)
+    if fallback is None or isinstance(fallback, Weak):
+        raise ValueError(
+            "the use reads only weak storage types and no strong input determines "
+            "its compute type"
+        )
+    return fallback
 
 
 # Whether a float value crosses one of *node*'s connectors as a pointer: the
@@ -606,8 +621,18 @@ def _cast_reads_in_expr(
     expr: str, retyped: set[str], original: dict[str, dace.dtypes.typeclass]
 ) -> str:
     tree = ast.parse(expr)
-    if not {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & retyped:
+    reads = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & retyped
+    if not reads:
         return expr
+    # Decoding to the original type is only possible when it is a compute type:
+    # for a container that was already weak there is none, and casting to its
+    # base would silently compute at the storage type.
+    weak_reads = {name for name in reads if isinstance(original[name], Weak)}
+    if weak_reads:
+        raise ValueError(
+            f"storage_only: control flow reads weak container(s) {sorted(weak_reads)}; "
+            "no strong compute type is available to decode them"
+        )
 
     class _Wrap(ast.NodeTransformer):
         def _cast(self, node, name):
@@ -1422,6 +1447,120 @@ def _add_symbol_classes(
                             link(_sym(sd, name), out)
 
 
+# The Weak type inside *dtype* (itself or behind pointers), if any.
+def _weak_in(dtype: object) -> Weak | None:
+    while isinstance(dtype, dace.dtypes.pointer):
+        dtype = dtype.base_type
+    return dtype if isinstance(dtype, Weak) else None
+
+
+# Final invariant: a weak type is storage, never a computation type, so none may
+# survive lowering. Every level is checked -- descriptors, constants, symbols and
+# node connectors (pointer element types included) -- because a leftover Weak
+# would fail late in C++ codegen, or worse, compute at the narrow storage type.
+def _check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
+    def reject(where: str, dtype: dace.dtypes.typeclass) -> None:
+        raise ValueError(
+            f"storage_only: weak type {dtype} survived lowering in {where}; "
+            "the SDFG must only hold its base type"
+        )
+
+    for sd in sdfgs:
+        for name, desc in sd.arrays.items():
+            leftover = _weak_in(desc.dtype)
+            if leftover is not None:
+                reject(f"descriptor {name!r} of SDFG {sd.name!r}", leftover)
+        for name, (desc, _value) in sd.constants_prop.items():
+            leftover = _weak_in(desc) or _weak_in(desc.dtype)
+            if leftover is not None:
+                reject(f"constant {name!r} of SDFG {sd.name!r}", leftover)
+        for name, stype in sd.symbols.items():
+            leftover = _weak_in(stype)
+            if leftover is not None:
+                reject(f"symbol {name!r} of SDFG {sd.name!r}", leftover)
+        for state in sd.states():
+            for node in state.nodes():
+                for direction, connectors in (
+                    ("in", node.in_connectors),
+                    ("out", node.out_connectors),
+                ):
+                    for conn, ctype in (connectors or {}).items():
+                        leftover = _weak_in(ctype)
+                        if leftover is not None:
+                            reject(
+                                f"{direction} connector {conn!r} of {node.label!r} in "
+                                f"state {state.label!r} of SDFG {sd.name!r}",
+                                leftover,
+                            )
+
+
+# Preserves the external interface of *sdfg*: each non-transient array in
+# *changed_interface* is renamed to an internal transient, and copy maps convert
+# it to and from an original-typed argument at the boundaries.
+def _preserve_interface(
+    sdfg: dace.SDFG,
+    changed_interface: set[str],
+    original_nontransients: dict[str, dace.dtypes.typeclass],
+) -> None:
+    repl_dict = {
+        name: f"fp_casted_{name}_{sdfg.arrays[name].dtype.to_string()}"
+        for name in changed_interface
+    }
+
+    # Snapshot read/write sets before renaming so orig_name is still meaningful.
+    _, sdfg_outputs = sdfg.read_and_write_sets()
+    sdfg.replace_dict(repl_dict)
+
+    # Reconstruct original-typed descriptors and add them back to the SDFG.
+    orig_descs: dict[str, dace.data.Data] = {}
+    for orig_name, casted_name in repl_dict.items():
+        casted_desc = sdfg.arrays[casted_name]
+        casted_desc.transient = True
+
+        orig_desc = casted_desc.clone()
+        orig_desc.transient = False
+        orig_desc.dtype = original_nontransients[orig_name]
+        orig_descs[orig_name] = orig_desc
+
+        # spcl's dace keeps a renamed scalar's old descriptor; drop it.
+        if orig_name in sdfg.arrays:
+            sdfg.remove_data(orig_name, validate=False)
+        sdfg.add_datadesc(name=orig_name, datadesc=orig_desc)
+
+    for sink in sdfg.sink_nodes():
+        copy_out_state = None
+        for orig_name, casted_name in repl_dict.items():
+            if orig_name in sdfg_outputs:
+                if copy_out_state is None:
+                    copy_out_state = sdfg.add_state_after(
+                        state=sink, label=f"copy_out_{sink.label}"
+                    )
+                    _add_fusion_barrier(copy_out_state)
+                _add_copy_map(
+                    copy_out_state,
+                    casted_name,
+                    sdfg.arrays[casted_name],
+                    orig_name,
+                    orig_descs[orig_name],
+                )
+
+    # Copy in every renamed array -- even pure outputs may be overwritten only partially.
+    copy_in_state = None
+    for orig_name, casted_name in repl_dict.items():
+        if copy_in_state is None:
+            copy_in_state = sdfg.add_state_before(
+                state=sdfg.start_block, label="copy_in"
+            )
+            _add_fusion_barrier(copy_in_state)
+        _add_copy_map(
+            copy_in_state,
+            orig_name,
+            orig_descs[orig_name],
+            casted_name,
+            sdfg.arrays[casted_name],
+        )
+
+
 # Main entry point to change and propagate fp types through an SDFG.
 def change_and_propagate_fp_types(
     sdfg: dace.SDFG,
@@ -1647,63 +1786,7 @@ def change_and_propagate_fp_types(
         for name, orig_dtype in original_nontransients.items()
         if sdfg.arrays[name].dtype != orig_dtype
     }
-    if not changed_interface or not preserve_interface:
-        return
+    if changed_interface and preserve_interface:
+        _preserve_interface(sdfg, changed_interface, original_nontransients)
 
-    repl_dict = {
-        name: f"fp_casted_{name}_{sdfg.arrays[name].dtype.to_string()}"
-        for name in changed_interface
-    }
-
-    # Snapshot read/write sets before renaming so orig_name is still meaningful.
-    _, sdfg_outputs = sdfg.read_and_write_sets()
-    sdfg.replace_dict(repl_dict)
-
-    # Reconstruct original-typed descriptors and add them back to the SDFG.
-    orig_descs: dict[str, dace.data.Data] = {}
-    for orig_name, casted_name in repl_dict.items():
-        casted_desc = sdfg.arrays[casted_name]
-        casted_desc.transient = True
-
-        orig_desc = casted_desc.clone()
-        orig_desc.transient = False
-        orig_desc.dtype = original_nontransients[orig_name]
-        orig_descs[orig_name] = orig_desc
-
-        # spcl's dace keeps a renamed scalar's old descriptor; drop it.
-        if orig_name in sdfg.arrays:
-            sdfg.remove_data(orig_name, validate=False)
-        sdfg.add_datadesc(name=orig_name, datadesc=orig_desc)
-
-    for sink in sdfg.sink_nodes():
-        copy_out_state = None
-        for orig_name, casted_name in repl_dict.items():
-            if orig_name in sdfg_outputs:
-                if copy_out_state is None:
-                    copy_out_state = sdfg.add_state_after(
-                        state=sink, label=f"copy_out_{sink.label}"
-                    )
-                    _add_fusion_barrier(copy_out_state)
-                _add_copy_map(
-                    copy_out_state,
-                    casted_name,
-                    sdfg.arrays[casted_name],
-                    orig_name,
-                    orig_descs[orig_name],
-                )
-
-    # Copy in every renamed array -- even pure outputs may be overwritten only partially.
-    copy_in_state = None
-    for orig_name, casted_name in repl_dict.items():
-        if copy_in_state is None:
-            copy_in_state = sdfg.add_state_before(
-                state=sdfg.start_block, label="copy_in"
-            )
-            _add_fusion_barrier(copy_in_state)
-        _add_copy_map(
-            copy_in_state,
-            orig_name,
-            orig_descs[orig_name],
-            casted_name,
-            sdfg.arrays[casted_name],
-        )
+    _check_no_weak_left(sdfgs)
