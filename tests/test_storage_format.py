@@ -43,7 +43,7 @@ def _canonical(fmt: StorageFormat, bits: np.ndarray) -> np.ndarray:
     """Bit patterns that encode(decode(.)) keeps: exponent field 0 only with mantissa 0."""
     b = bits.astype(np.uint64)
     field = (b >> np.uint64(fmt.m)) & np.uint64((1 << fmt.e) - 1)
-    return (field != 0) | ((b & np.uint64((1 << fmt.m) - 1)) == 0)
+    return np.asarray((field != 0) | ((b & np.uint64((1 << fmt.m) - 1)) == 0), dtype=np.bool_)
 
 
 def _nearest(fmt: StorageFormat, x: float) -> Fraction:
