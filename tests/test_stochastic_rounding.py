@@ -170,7 +170,7 @@ def test_fp32sr_nan_payloads_and_infinities_are_preserved():
         ],
         dtype=np.uint64,
     )
-    values = bits.view(np.float64)
+    values = bits.view(np.float64).copy()
     sdfg = _cast_sdfg(
         "f32sr_special_values", dace.float64, fp_arena.float32sr, values.size
     )
