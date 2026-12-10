@@ -25,11 +25,11 @@ SMALL = [
 WIDE = [StorageFormat(8, 23), StorageFormat(8, 10), StorageFormat(10, 40), StorageFormat(10, 52), StorageFormat(7, 52)]
 
 
-def _all_bits(fmt):
+def _all_bits(fmt: StorageFormat) -> np.ndarray:
     return np.arange(1 << fmt.total_bits, dtype=np.uint64).astype(fmt.storage_dtype)
 
 
-def _value(fmt, bits: int) -> Fraction:
+def _value(fmt: StorageFormat, bits: int) -> Fraction:
     """First-principles value of a bit pattern."""
     sign = -1 if fmt.signed and bits & fmt.sign_mask else 1
     field = (bits >> fmt.m) & ((1 << fmt.e) - 1)
@@ -39,14 +39,14 @@ def _value(fmt, bits: int) -> Fraction:
     return sign * (1 + Fraction(mant, 1 << fmt.m)) * Fraction(2) ** (field - fmt.bias)
 
 
-def _canonical(fmt, bits):
+def _canonical(fmt: StorageFormat, bits: np.ndarray) -> np.ndarray:
     """Bit patterns that encode(decode(.)) keeps: exponent field 0 only with mantissa 0."""
     b = bits.astype(np.uint64)
     field = (b >> np.uint64(fmt.m)) & np.uint64((1 << fmt.e) - 1)
     return (field != 0) | ((b & np.uint64((1 << fmt.m) - 1)) == 0)
 
 
-def _nearest(fmt, x: float) -> Fraction:
+def _nearest(fmt: StorageFormat, x: float) -> Fraction:
     """Brute-force round-to-nearest-even over the representable non-negative magnitudes."""
     mags = sorted({abs(_value(fmt, b)) for b in range(1 << (fmt.e + fmt.m))})
     if math.isnan(x) or abs(x) > mags[-1]:
@@ -65,7 +65,7 @@ def _nearest(fmt, x: float) -> Fraction:
     return -target if negative else target
 
 
-def _is_even(fmt, v: Fraction) -> bool:
+def _is_even(fmt: StorageFormat, v: Fraction) -> bool:
     if v == 0:
         return True
     bits = int(encode(float(v), fmt))
@@ -73,7 +73,7 @@ def _is_even(fmt, v: Fraction) -> bool:
 
 
 @pytest.mark.parametrize("fmt", SMALL + WIDE, ids=lambda f: f.key)
-def test_layout(fmt):
+def test_layout(fmt: StorageFormat) -> None:
     assert fmt.storage_dtype.itemsize * 8 >= fmt.total_bits
     assert fmt.storage_dtype.itemsize == 1 or fmt.storage_dtype.itemsize * 4 < fmt.total_bits
     assert fmt.max == float(_value(fmt, fmt.max_bits))
@@ -84,7 +84,7 @@ def test_layout(fmt):
     assert fmt.compute_dtype == (np.float32 if fits else np.float64)
 
 
-def test_compute_type_rule():
+def test_compute_type_rule() -> None:
     assert StorageFormat(5, 2).compute_dtype == np.float32
     assert StorageFormat(7, 23).compute_dtype == np.float32
     # Without inf/NaN, e=8 reaches 2^128, beyond float32.
@@ -95,20 +95,20 @@ def test_compute_type_rule():
 @pytest.mark.parametrize(
     "e, m, signed", [(0, 2, True), (11, 2, True), (5, -1, True), (5, 53, True)]
 )
-def test_invalid_formats(e, m, signed):
+def test_invalid_formats(e: int, m: int, signed: bool) -> None:
     with pytest.raises(ValueError):
         StorageFormat(e, m, signed)
 
 
 @pytest.mark.parametrize("bad", ["fp16", "e5", "m2", "e5m2x", "sfloat_"])
-def test_parse_rejects(bad):
+def test_parse_rejects(bad: str) -> None:
     assert not StorageFormat.is_key(bad)
     with pytest.raises(ValueError):
         StorageFormat.parse(bad)
 
 
 @pytest.mark.parametrize("fmt", [f for f in SMALL if f.total_bits <= 16], ids=lambda f: f.key)
-def test_decode_every_pattern(fmt):
+def test_decode_every_pattern(fmt: StorageFormat) -> None:
     bits = _all_bits(fmt)
     got = decode(bits, fmt, np.float64)
     want = np.array([float(_value(fmt, int(b))) for b in bits])
@@ -121,7 +121,7 @@ def test_decode_every_pattern(fmt):
 
 
 @pytest.mark.parametrize("fmt", [f for f in SMALL if f.total_bits <= 16], ids=lambda f: f.key)
-def test_round_trip_and_monotonic(fmt):
+def test_round_trip_and_monotonic(fmt: StorageFormat) -> None:
     bits = _all_bits(fmt)
     keep = _canonical(fmt, bits)
     np.testing.assert_array_equal(encode(decode(bits, fmt), fmt)[keep], bits[keep])
@@ -131,7 +131,7 @@ def test_round_trip_and_monotonic(fmt):
     assert np.all(np.diff(decode(positive, fmt, np.float64)) >= 0)
 
 
-def _encode_set(fmt, rng):
+def _encode_set(fmt: StorageFormat, rng: np.random.Generator) -> np.ndarray:
     mags = np.unique(np.abs(decode(_all_bits(fmt) if fmt.total_bits <= 16 else np.arange(4096), fmt, np.float64)))
     mids = (mags[:-1] + mags[1:]) / 2
     xs = np.concatenate(
@@ -150,7 +150,7 @@ def _encode_set(fmt, rng):
 
 
 @pytest.mark.parametrize("fmt", [f for f in SMALL if f.total_bits <= 8], ids=lambda f: f.key)
-def test_encode_matches_brute_force(fmt):
+def test_encode_matches_brute_force(fmt: StorageFormat) -> None:
     rng = np.random.default_rng(0)
     xs = _encode_set(fmt, rng)
     got = decode(encode(xs, fmt), fmt, np.float64)
@@ -160,7 +160,7 @@ def test_encode_matches_brute_force(fmt):
     np.testing.assert_array_equal(np.signbit(got), np.signbit(xs) & fmt.signed)
 
 
-def test_encode_specials():
+def test_encode_specials() -> None:
     fmt = StorageFormat(5, 2)
     bits = encode([np.inf, -np.inf, np.nan, 1e30, -1e30, 0.0, -0.0, 1e-300], fmt)
     assert list(bits) == [0x7F, 0xFF, 0x7F, 0x7F, 0xFF, 0x00, 0x80, 0x00]
@@ -168,7 +168,7 @@ def test_encode_specials():
     assert list(encode([-1.0, -0.0, -np.inf, 1.0], unsigned)) == [0, 0, 0, 0x3C]
 
 
-def test_underflow_rounds_to_nearest():
+def test_underflow_rounds_to_nearest() -> None:
     fmt = StorageFormat(5, 2)
     half = fmt.min_normal / 2
     assert decode(encode(half, fmt), fmt) == 0  # tie goes to zero
@@ -176,12 +176,12 @@ def test_underflow_rounds_to_nearest():
     assert decode(encode(np.nextafter(fmt.min_normal, 0), fmt), fmt) == fmt.min_normal
 
 
-def test_ties_to_even():
+def test_ties_to_even() -> None:
     fmt = StorageFormat(5, 2)  # values 1, 1.25, 1.5, 1.75, 2
     assert decode(encode([1.125, 1.375, 1.625, 1.875], fmt), fmt, np.float64).tolist() == [1.0, 1.5, 1.5, 2.0]
 
 
-def test_float16_layout_matches_numpy():
+def test_float16_layout_matches_numpy() -> None:
     """e5m10 rounds like IEEE half in the normal range."""
     fmt = StorageFormat(5, 10)
     rng = np.random.default_rng(1)
@@ -208,9 +208,11 @@ def test_float16_layout_matches_numpy():
     ],
     ids=lambda v: v.key if isinstance(v, StorageFormat) else v.__name__,
 )
-def test_matches_ml_dtypes_in_the_normal_range(fmt, ml_type):
+def test_matches_ml_dtypes_in_the_normal_range(
+    fmt: StorageFormat, ml_type: type[np.generic]
+) -> None:
     """Same rounding where the semantics agree: normal values below ml_dtypes' inf/NaN binade."""
-    info = ml_dtypes.finfo(ml_type)
+    info = ml_dtypes.finfo(ml_type)  # type: ignore[no-untyped-call]  # ml_dtypes ships no types
     lo, hi = float(info.smallest_normal), float(info.max)
     rng = np.random.default_rng(2)
     n = 100_000
@@ -226,7 +228,7 @@ def test_matches_ml_dtypes_in_the_normal_range(fmt, ml_type):
 
 
 @pytest.mark.parametrize("fmt", WIDE, ids=lambda f: f.key)
-def test_wide_formats(fmt):
+def test_wide_formats(fmt: StorageFormat) -> None:
     rng = np.random.default_rng(3)
     xs = np.exp2(rng.uniform(fmt.min_exponent, min(fmt.max_exponent, 1000), 50_000)) * rng.uniform(1, 2, 50_000)
     q = quantize(xs, fmt)

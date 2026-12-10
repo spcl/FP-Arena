@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe annotations name symbols (dace.float64[N]): valid DaCe, not type expressions.
+# pyright: reportInvalidTypeForm=false
 
 import dataclasses
+from typing import Any
 
 import dace
 import numpy as np
@@ -40,6 +43,7 @@ from fp_arena.search.runner import (
     _finalize,
     _new_acc,
 )
+from fp_arena.search.screening import _severity
 from fp_arena.search.timers import (
     PHASES,
     insert_timers,
@@ -51,7 +55,7 @@ N = dace.symbol("N")
 
 
 @dace.program
-def _axpy(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+def _axpy(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]) -> None:
     for i in dace.map[0:N]:
         c[i] = a[i] * b[i] + c[i]
 
@@ -59,8 +63,8 @@ def _axpy(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
 _AXPY_SDFG = _axpy.to_sdfg(simplify=True)
 
 
-def _exp(**kw):
-    base = {
+def _exp(**kw: Any) -> ExperimentConfig:
+    base: dict[str, Any] = {
         "name": "axpy",
         "program": _AXPY_SDFG,
         "inputs": {
@@ -79,7 +83,7 @@ T = dace.symbol("T")
 
 
 @dace.program
-def _axpy_loop(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+def _axpy_loop(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]) -> None:
     for _ in range(T):
         for i in dace.map[0:N]:
             c[i] = a[i] * b[i] + c[i]
@@ -88,12 +92,12 @@ def _axpy_loop(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
 _AXPY_LOOP_SDFG = _axpy_loop.to_sdfg(simplify=True)
 
 
-def test_precision_roundtrip():
+def test_precision_roundtrip() -> None:
     for key in ("fp16", "fp32", "fp64", "fp32sr", "fp64sr", "mpfr128"):
         assert registry.key_of(registry.to_typeclass(key)) == key
 
 
-def test_store_roundtrip():
+def test_store_roundtrip() -> None:
     db = ResultStore(":memory:")
     res = run_error(
         ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp32"}], reference="fp64"),
@@ -105,7 +109,7 @@ def test_store_roundtrip():
     assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
 
 
-def test_error_decreases_with_precision():
+def test_error_decreases_with_precision() -> None:
     errs = run_error(
         ErrorAnalysisConfig(
             _exp(),
@@ -120,19 +124,19 @@ def test_error_decreases_with_precision():
     assert e16.linf >= 0 and e16.rel_max >= 0
 
 
-def test_error_zero_when_candidate_equals_reference():
+def test_error_zero_when_candidate_equals_reference() -> None:
     errs = run_error(
         ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp64"}], reference="fp64")
     )
     assert errs[0].errors["c"].linf == 0.0
 
 
-def _c_minus_b(args):
+def _c_minus_b(args: dict[str, Any]) -> np.ndarray:
     """A derived output: the written ``c`` minus the input ``b``."""
-    return args["c"] - args["b"]
+    return np.asarray(args["c"] - args["b"])
 
 
-def test_derived_outputs_are_graded_like_written_arrays():
+def test_derived_outputs_are_graded_like_written_arrays() -> None:
     exp = _exp(derived_outputs={"c_minus_b": _c_minus_b})
     errs = run_error(
         ErrorAnalysisConfig(exp, precisions=[{"a": "fp16"}, {}], reference="fp64")
@@ -143,13 +147,13 @@ def test_derived_outputs_are_graded_like_written_arrays():
     assert same["c_minus_b"].linf == 0.0
 
 
-def test_derived_output_may_not_shadow_a_written_array():
+def test_derived_output_may_not_shadow_a_written_array() -> None:
     exp = _exp(derived_outputs={"c": _c_minus_b})
     with pytest.raises(ValueError, match="shadow"):
         run_error(ErrorAnalysisConfig(exp, precisions=[{}], reference="fp64"))
 
 
-def test_performance_runs():
+def test_performance_runs() -> None:
     perfs = run_performance(
         PerformanceAnalysisConfig(
             _exp(),
@@ -164,7 +168,7 @@ def test_performance_runs():
     assert all(t > 0 for t in perfs[0].total_times)
 
 
-def test_performance_phase_breakdown():
+def test_performance_phase_breakdown() -> None:
     perfs = run_performance(
         PerformanceAnalysisConfig(
             _exp(symbols={"N": 1 << 16}),
@@ -199,7 +203,7 @@ def test_performance_phase_breakdown():
 
 
 @pytest.mark.gpu
-def test_performance_gpu_runs():
+def test_performance_gpu_runs() -> None:
     perfs = run_performance(
         PerformanceAnalysisConfig(
             _exp(symbols={"N": 1 << 16}, target="gpu"),
@@ -214,7 +218,7 @@ def test_performance_gpu_runs():
 
 
 @pytest.mark.gpu
-def test_performance_gpu_phase_breakdown():
+def test_performance_gpu_phase_breakdown() -> None:
     perfs = run_performance(
         PerformanceAnalysisConfig(
             _exp(symbols={"N": 1 << 18}, target="gpu"),
@@ -265,7 +269,7 @@ def test_performance_gpu_phase_breakdown():
 
 
 @pytest.mark.gpu
-def test_performance_gpu_loop_kernel_grouped_per_invocation():
+def test_performance_gpu_loop_kernel_grouped_per_invocation() -> None:
     # Kernel fires T times per invocation; must collapse to one value per rep.
     perfs = run_performance(
         PerformanceAnalysisConfig(
@@ -292,7 +296,7 @@ def test_performance_gpu_loop_kernel_grouped_per_invocation():
 
 
 @pytest.mark.gpu
-def test_error_gpu_zero_when_candidate_equals_reference():
+def test_error_gpu_zero_when_candidate_equals_reference() -> None:
     errs = run_error(
         ErrorAnalysisConfig(
             _exp(target="gpu"), precisions=[{"a": "fp64"}], reference="fp64"
@@ -301,7 +305,7 @@ def test_error_gpu_zero_when_candidate_equals_reference():
     assert errs[0].errors["c"].linf == 0.0
 
 
-def test_noise_half_specified_raises():
+def test_noise_half_specified_raises() -> None:
     # A term needs both its magnitude and its distribution; an inert Noise is an error.
     with pytest.raises(ValueError, match="half-specified"):
         Noise(absolute=1.0)
@@ -311,8 +315,8 @@ def test_noise_half_specified_raises():
         Noise()
 
 
-def test_perturbation_error_scales_with_noise():
-    def run(mag):
+def test_perturbation_error_scales_with_noise() -> None:
+    def run(mag: float) -> ErrorStats:
         cfg = PerturbationAnalysisConfig(
             _exp(),
             noise={"a": Noise(relative=mag, relative_dist=stats.uniform(-1.0, 2.0))},
@@ -327,7 +331,7 @@ def test_perturbation_error_scales_with_noise():
     assert big.rel_max <= 1e-2 * (1.0 + 1e-9)
 
 
-def test_perturbation_one_input_at_a_time():
+def test_perturbation_one_input_at_a_time() -> None:
     noise = Noise(relative=1e-3, relative_dist=stats.uniform(-1.0, 2.0))
     res = run_perturbation(
         PerturbationAnalysisConfig(_exp(), noise={"a": noise, "b": noise})
@@ -337,7 +341,7 @@ def test_perturbation_one_input_at_a_time():
     assert all(r.errors["c"].linf > 0.0 for r in res)
 
 
-def test_perturbation_store_roundtrip():
+def test_perturbation_store_roundtrip() -> None:
     db = ResultStore(":memory:")
     res = run_perturbation(
         PerturbationAnalysisConfig(
@@ -354,7 +358,7 @@ def test_perturbation_store_roundtrip():
     assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
 
 
-def test_perturbation_unknown_input_raises():
+def test_perturbation_unknown_input_raises() -> None:
     with pytest.raises(ValueError, match="not a read input"):
         run_perturbation(
             PerturbationAnalysisConfig(
@@ -364,12 +368,12 @@ def test_perturbation_unknown_input_raises():
         )
 
 
-def test_perturbation_empty_noise_raises():
+def test_perturbation_empty_noise_raises() -> None:
     with pytest.raises(ValueError, match="at least one input"):
         run_perturbation(PerturbationAnalysisConfig(_exp(), noise={}))
 
 
-def test_noise_perturbs_inputs():
+def test_noise_perturbs_inputs() -> None:
     exp = _exp()
     sdfg = fresh_sdfg(exp)
     a_clean = make_call_args(sdfg, exp, np.random.default_rng(0))["a"]
@@ -382,7 +386,7 @@ def test_noise_perturbs_inputs():
     assert not np.allclose(a_clean, a_noisy)
 
 
-def test_noise_terms_take_distinct_distributions():
+def test_noise_terms_take_distinct_distributions() -> None:
     exp = _exp()
     sdfg = fresh_sdfg(exp)
     a_clean = make_call_args(sdfg, exp, np.random.default_rng(0))["a"]
@@ -396,7 +400,7 @@ def test_noise_terms_take_distinct_distributions():
     assert np.all(np.abs(noisy - a_clean) <= 0.1 * np.abs(a_clean) + 1e-6)
 
 
-def test_error_noise_is_per_analysis():
+def test_error_noise_is_per_analysis() -> None:
     errs = run_error(
         ErrorAnalysisConfig(
             _exp(),
@@ -409,12 +413,12 @@ def test_error_noise_is_per_analysis():
     assert np.isfinite(s.rel_mean) and s.linf >= 0.0
 
 
-def test_is_mpfr():
+def test_is_mpfr() -> None:
     assert registry.is_mpfr("mpfr128")
     assert not registry.is_mpfr("fp32")
 
 
-def test_phase_breakdown_reduces_and_drops_warmup():
+def test_phase_breakdown_reduces_and_drops_warmup() -> None:
     # Two warmup rows are dropped; same-phase slots sum; total is per-rep sum.
     cats = ["cast_in", "kernel", "kernel", "cast_out"]
     buf = np.array(
@@ -433,12 +437,12 @@ def test_phase_breakdown_reduces_and_drops_warmup():
     assert out["total_times"] == [10.0, 12.0]  # sum over the phases present
 
 
-def test_phase_breakdown_empty_buffer():
+def test_phase_breakdown_empty_buffer() -> None:
     out = phase_breakdown([], np.zeros((0, 0)), n_reps=3)
     assert out == {"total_times": [], **{f"{p}_times": [] for p in PHASES}}
 
 
-def test_timer_categories_recovered_from_sdfg():
+def test_timer_categories_recovered_from_sdfg() -> None:
     # The slot -> phase list is recoverable from the timed SDFG alone (the search
     # relies on this across the compile/grade process boundary).
     exp = _exp()
@@ -451,7 +455,7 @@ def test_timer_categories_recovered_from_sdfg():
     assert timer_categories(sdfg) == cats
 
 
-def test_timers_use_one_slot_per_phase_on_the_top_level():
+def test_timers_use_one_slot_per_phase_on_the_top_level() -> None:
     # At most one slot per phase, and no timer state inside a loop (each
     # start/stop synchronizes, so a bracket per iteration distorts the timing).
     exp = _exp(program=_AXPY_LOOP_SDFG, symbols={"N": 64, "T": 4})
@@ -465,7 +469,7 @@ def test_timers_use_one_slot_per_phase_on_the_top_level():
             assert state.parent_graph is sdfg, state.label
 
 
-def test_overflowing_reference_yields_inf_error_not_nan():
+def test_overflowing_reference_yields_inf_error_not_nan() -> None:
     acc = _new_acc()
     _accumulate(acc, np.array([np.inf, 2.0]), np.array([1.0, 2.0]))
     s = _finalize(acc)
@@ -473,7 +477,7 @@ def test_overflowing_reference_yields_inf_error_not_nan():
     assert not np.isnan(s.rel_mean)
 
 
-def test_error_norms_match_hand_computed_values():
+def test_error_norms_match_hand_computed_values() -> None:
     # e = cand - ref = [0, -4]; r = [3, 4] -> ||r||_1 = 7, ||r||_2 = 5, max|r| = 4
     acc = _new_acc()
     _accumulate(acc, np.array([3.0, 4.0]), np.array([3.0, 0.0]))
@@ -492,7 +496,7 @@ def test_error_norms_match_hand_computed_values():
     assert s.snr == pytest.approx(-20.0 * np.log10(s.l2_norm))
 
 
-def test_error_norms_concatenate_across_accumulate_calls():
+def test_error_norms_concatenate_across_accumulate_calls() -> None:
     # Folding two (ref, cand) pairs must equal one fold over their concatenation,
     # matching the "all elements over all samples" reduction semantics.
     ref1, cand1 = np.array([1.0, 2.0]), np.array([1.5, 2.0])
@@ -509,7 +513,7 @@ def test_error_norms_concatenate_across_accumulate_calls():
         assert getattr(a, f) == pytest.approx(getattr(b, f))
 
 
-def test_snr_var_matches_hand_computed_value():
+def test_snr_var_matches_hand_computed_value() -> None:
     # r = [1, 2, 3, 4] -> Var(r) = 1.25; e = [0, 0, 0, 1] -> Var(e) = 0.1875
     acc = _new_acc()
     _accumulate(acc, np.array([1.0, 2.0, 3.0, 4.0]), np.array([1.0, 2.0, 3.0, 5.0]))
@@ -517,7 +521,7 @@ def test_snr_var_matches_hand_computed_value():
     assert s.snr_var == pytest.approx(10.0 * np.log10(1.25 / 0.1875))
 
 
-def test_snr_var_ignores_a_constant_offset():
+def test_snr_var_ignores_a_constant_offset() -> None:
     # A pure bias has no variability: perfect by snr_var, penalised by snr.
     ref = np.array([1.0, 2.0, 3.0, 4.0])
     acc = _new_acc()
@@ -534,7 +538,7 @@ def test_snr_var_ignores_a_constant_offset():
     assert _finalize(a).snr_var == pytest.approx(_finalize(b).snr_var)
 
 
-def test_snr_var_is_accurate_for_a_large_mean():
+def test_snr_var_is_accurate_for_a_large_mean() -> None:
     # Variance from running sums of squares would cancel catastrophically here.
     rng = np.random.default_rng(0)
     ref = 250.0 + 1e-3 * rng.standard_normal(100_000)
@@ -546,7 +550,7 @@ def test_snr_var_is_accurate_for_a_large_mean():
     assert _finalize(acc).snr_var == pytest.approx(expected, rel=1e-9)
 
 
-def test_snr_var_edge_cases():
+def test_snr_var_edge_cases() -> None:
     acc = _new_acc()
     _accumulate(acc, np.full(3, 2.0), np.array([2.0, 2.0, 3.0]))
     assert _finalize(acc).snr_var == -np.inf  # constant reference, varying error
@@ -564,7 +568,7 @@ def test_snr_var_edge_cases():
     assert _finalize(acc).snr_var == np.inf  # exact match
 
 
-def test_error_norms_zero_on_exact_match():
+def test_error_norms_zero_on_exact_match() -> None:
     acc = _new_acc()
     _accumulate(acc, np.array([1.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0]))
     s = _finalize(acc)
@@ -573,7 +577,7 @@ def test_error_norms_zero_on_exact_match():
     assert s.snr == np.inf
 
 
-def test_error_norms_infinite_when_reference_signal_is_zero():
+def test_error_norms_infinite_when_reference_signal_is_zero() -> None:
     acc = _new_acc()
     _accumulate(acc, np.zeros(2), np.array([0.0, 1.0]))
     s = _finalize(acc)
@@ -583,7 +587,7 @@ def test_error_norms_infinite_when_reference_signal_is_zero():
     assert s.snr == -np.inf
 
 
-def test_error_norms_non_finite_error_gives_minus_inf_snr():
+def test_error_norms_non_finite_error_gives_minus_inf_snr() -> None:
     acc = _new_acc()
     _accumulate(acc, np.array([1.0, 2.0]), np.array([np.nan, 2.0]))
     s = _finalize(acc)
@@ -591,7 +595,7 @@ def test_error_norms_non_finite_error_gives_minus_inf_snr():
     assert s.snr == -np.inf
 
 
-def test_error_metrics_persist_to_store():
+def test_error_metrics_persist_to_store() -> None:
     db = ResultStore(":memory:")
     run_error(
         ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp16"}], reference="fp64"),
@@ -602,12 +606,12 @@ def test_error_metrics_persist_to_store():
         assert f in payload
 
 
-def test_unknown_target_raises():
+def test_unknown_target_raises() -> None:
     with pytest.raises(ValueError, match="Unknown target"):
         apply_target(fresh_sdfg(_exp()), "tpu")
 
 
-def _stats(**kw) -> ErrorStats:
+def _stats(**kw: float) -> ErrorStats:
     """An ErrorStats with every metric zeroed except the ones named."""
     base = dict.fromkeys(
         (f.name for f in dataclasses.fields(ErrorStats)),
@@ -617,7 +621,7 @@ def _stats(**kw) -> ErrorStats:
     return ErrorStats(**base)
 
 
-def test_error_budget_validation():
+def test_error_budget_validation() -> None:
     with pytest.raises(ValueError, match="constrains nothing"):
         ErrorBudget()
     with pytest.raises(ValueError, match="Unknown error metric"):
@@ -626,12 +630,12 @@ def test_error_budget_validation():
         ErrorBudget(from_perturbation={"rel_max": 0.0})
 
 
-def test_metrics_registry_covers_every_error_stat():
+def test_metrics_registry_covers_every_error_stat() -> None:
     # A new ErrorStats field has to declare its direction and scale before a budget can name it.
     assert set(METRICS) == {f.name for f in dataclasses.fields(ErrorStats)}
 
 
-def test_scale_treats_the_factor_as_an_error_multiple():
+def test_scale_treats_the_factor_as_an_error_multiple() -> None:
     # An error magnitude scales directly...
     assert METRICS["rel_max"].scale(1e-6, 2.0) == pytest.approx(2e-6)
     # ...but snr is a dB ratio, where "2x the error" is a 6.02 dB shift down.
@@ -639,7 +643,7 @@ def test_scale_treats_the_factor_as_an_error_multiple():
     assert METRICS["snr"].scale(60.0, 1.0) == pytest.approx(60.0)
 
 
-def test_metric_direction_and_scale_are_independent():
+def test_metric_direction_and_scale_are_independent() -> None:
     # The dB scaling belongs to snr, not to "higher is better" in general: a
     # linear higher-is-better metric keeps the proportional scale.
     linear_up = Metric(higher_is_better=True)
@@ -648,7 +652,7 @@ def test_metric_direction_and_scale_are_independent():
     assert linear_up.satisfies(2.0, 1.0)
 
 
-def test_noise_floor_keeps_the_least_accurate_perturbation():
+def test_noise_floor_keeps_the_least_accurate_perturbation() -> None:
     results = [
         PerturbationResult(
             precision={},
@@ -664,7 +668,7 @@ def test_noise_floor_keeps_the_least_accurate_perturbation():
     assert floor["snr"]["c"] == 40.0
 
 
-def test_resolve_limits_tighter_constraint_binds():
+def test_resolve_limits_tighter_constraint_binds() -> None:
     floor = {"rel_max": {"c": 1e-7}}
     # Derived limit is tighter than the explicit one.
     tight = resolve_limits(
@@ -682,7 +686,7 @@ def test_resolve_limits_tighter_constraint_binds():
     assert loose["rel_max"]["c"] == 1e-9
 
 
-def test_resolve_limits_per_array_and_unknown_array():
+def test_resolve_limits_per_array_and_unknown_array() -> None:
     limits = resolve_limits(
         ErrorBudget(limits={"l2_norm": {"c": 1e-8}, "rel_max": 1e-5}),
         {},
@@ -695,7 +699,7 @@ def test_resolve_limits_per_array_and_unknown_array():
         resolve_limits(ErrorBudget(limits={"rel_max": {"zz": 1.0}}), {}, ["c"])
 
 
-def test_resolve_site_limits_shares_linear_and_decibel_budgets():
+def test_resolve_site_limits_shares_linear_and_decibel_budgets() -> None:
     limits = {"l2_norm": {"c": 0.08}, "snr": {"c": 60.0}}
     shared = resolve_site_limits(limits, 4)
     assert shared["l2_norm"]["c"] == pytest.approx(0.02)
@@ -705,13 +709,15 @@ def test_resolve_site_limits_shares_linear_and_decibel_budgets():
         resolve_site_limits(limits, 0)
 
 
-def test_screen_selects_formats_against_per_site_budget_shares(monkeypatch):
+def test_screen_selects_formats_against_per_site_budget_shares(monkeypatch: pytest.MonkeyPatch) -> None:
     errors = {
         "a": {"fp16": 0.08, "fp32": 0.03},
         "b": {"fp16": 0.04, "fp32": 0.02},
     }
 
-    def fake_perturbation(cfg, store=None):
+    def fake_perturbation(
+        cfg: PerturbationAnalysisConfig, store: ResultStore | None = None
+    ) -> list[PerturbationResult]:
         assert store is None
         ((name, noise),) = cfg.noise.items()
         fmt = "fp16" if noise.relative == 2.0**-11 else "fp32"
@@ -737,7 +743,7 @@ def test_screen_selects_formats_against_per_site_budget_shares(monkeypatch):
     assert result.site_limits == {"l2_norm": {"c": pytest.approx(0.05)}}
 
 
-def test_check_direction_depends_on_the_metric():
+def test_check_direction_depends_on_the_metric() -> None:
     errors = {"c": _stats(rel_max=1e-6, snr=50.0)}
     # rel_max: smaller is better.
     (passed,) = check(errors, {"rel_max": {"c": 1e-5}})
@@ -751,19 +757,19 @@ def test_check_direction_depends_on_the_metric():
     assert not failed.ok
 
 
-def test_check_treats_non_finite_error_as_infeasible():
+def test_check_treats_non_finite_error_as_infeasible() -> None:
     (c,) = check({"c": _stats(rel_max=np.inf)}, {"rel_max": {"c": 1e-3}})
     assert not c.ok
 
 
-def test_check_treats_a_missing_output_as_infeasible():
+def test_check_treats_a_missing_output_as_infeasible() -> None:
     (c,) = check({}, {"rel_max": {"c": 1e-3}})
     assert c.array == "c" and c.metric == "rel_max"
     assert np.isnan(c.value) and c.limit == 1e-3
     assert not c.ok
 
 
-def test_callable_init_function_covers_constant_and_fixed_data():
+def test_callable_init_function_covers_constant_and_fixed_data() -> None:
     exp = _exp(
         inputs={
             "a": lambda shape, rng: np.full(shape, 2.0),
@@ -775,9 +781,7 @@ def test_callable_init_function_covers_constant_and_fixed_data():
     assert np.allclose(args["a"], 2.0)
 
 
-def test_severity_of_a_decibel_metric_is_an_amplitude_ratio():
-    from fp_arena.search.screening import _severity
-
+def test_severity_of_a_decibel_metric_is_an_amplitude_ratio() -> None:
     limits = {"snr_var": {"c": 60.0}}
     # 20 dB above the limit is a 10x smaller error amplitude.
     assert _severity({"c": _stats(snr_var=80.0)}, limits) == pytest.approx(0.1)
@@ -788,9 +792,7 @@ def test_severity_of_a_decibel_metric_is_an_amplitude_ratio():
     assert _severity({"c": _stats(snr_var=-np.inf)}, limits) == np.inf
 
 
-def test_severity_of_a_non_finite_linear_error_is_infinite():
-    from fp_arena.search.screening import _severity
-
+def test_severity_of_a_non_finite_linear_error_is_infinite() -> None:
     limits = {"l2_norm": {"c": 1e-2}}
     assert _severity({"c": _stats(l2_norm=5e-3)}, limits) == pytest.approx(0.5)
     assert _severity({"c": _stats(l2_norm=np.inf)}, limits) == np.inf

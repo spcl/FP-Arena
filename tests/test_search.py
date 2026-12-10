@@ -1,10 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe annotations name symbols (dace.float64[N]): valid DaCe, not type expressions.
+# pyright: reportInvalidTypeForm=false
 """Tests for the selection search (knobs, canonical typing, run_search)."""
 
 import concurrent.futures as cf
 import os
 import subprocess
 import sys
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, NoReturn
 
 import dace
 import pytest
@@ -16,12 +22,14 @@ from fp_arena.search import (
     ErrorBudget,
     ExperimentConfig,
     KnobSelection,
+    PrecisionMap,
     ResultStore,
     SelectionSearchConfig,
     find_knobs,
     run_search,
     search,
 )
+from fp_arena.search.inputs import DistributionLike
 from fp_arena.search.knobs import canonical_typing
 from fp_arena.search.search import format_search
 
@@ -29,19 +37,19 @@ N = dace.symbol("N")
 
 
 @dace.program
-def _axpy(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]):
+def _axpy(a: dace.float64[N], b: dace.float64[N], c: dace.float64[N]) -> None:
     for i in dace.map[0:N]:
         c[i] = a[i] * b[i] + c[i]
 
 
 @dace.program
-def _scaled(a: dace.float64[N], c: dace.float64[N]):
+def _scaled(a: dace.float64[N], c: dace.float64[N]) -> None:
     for i in dace.map[0:N]:
         c[i] = a[i] * 2.5
 
 
 @dace.program
-def _pingpong(a: dace.float64[N], b: dace.float64[N]):
+def _pingpong(a: dace.float64[N], b: dace.float64[N]) -> None:
     for t in range(2):
         b[1:-1] = 0.5 * (a[2:] + a[:-2])
         a[1:-1] = 0.5 * (b[2:] + b[:-2])
@@ -52,20 +60,22 @@ _SCALED = _scaled.to_sdfg(simplify=True)
 _PINGPONG = _pingpong.to_sdfg(simplify=True)
 
 
-def _experiment(sdfg, name="prog", n=64, **inputs):
+def _experiment(
+    sdfg: dace.SDFG, name: str = "prog", n: int = 64, **inputs: DistributionLike
+) -> ExperimentConfig:
     return ExperimentConfig(name=name, program=sdfg, symbols={"N": n}, inputs=inputs)
 
 
 @pytest.fixture(autouse=True)
-def _small_compile_pool(monkeypatch):
+def _small_compile_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep real-process tests from spawning one compile worker per CPU core."""
-    monkeypatch.setattr(search.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
 
 
 # --------------------------------------------------------------------------- knobs
 
 
-def test_find_knobs_classifies_inputs_as_sources():
+def test_find_knobs_classifies_inputs_as_sources() -> None:
     knobs = {k.name: k for k in find_knobs(_AXPY)}
     # a, b, c are all read inputs (c is read-and-written): sources.
     for name in ("a", "b", "c"):
@@ -76,7 +86,7 @@ def test_find_knobs_classifies_inputs_as_sources():
     assert CONSTANTS_KEY not in knobs
 
 
-def test_find_knobs_detects_constants():
+def test_find_knobs_detects_constants() -> None:
     names = {k.name: k for k in find_knobs(_SCALED)}
     assert CONSTANTS_KEY in names
     assert names[CONSTANTS_KEY].kind == "constants"
@@ -104,13 +114,13 @@ def _literal_symbol_sdfg(declare: bool) -> dace.SDFG:
 
 
 @pytest.mark.parametrize("declare", [True, False], ids=["declared", "undeclared"])
-def test_find_knobs_detects_literal_symbols(declare):
+def test_find_knobs_detects_literal_symbols(declare: bool) -> None:
     """The constants knob also lowers float symbols defined from literals, so they
     alone make it a knob."""
     assert CONSTANTS_KEY in {k.name for k in find_knobs(_literal_symbol_sdfg(declare))}
 
 
-def test_knob_selection_toggles_and_overrides():
+def test_knob_selection_toggles_and_overrides() -> None:
     default = {k.name for k in find_knobs(_SCALED, KnobSelection())}
     assert CONSTANTS_KEY not in default  # constants off by default
     with_consts = {k.name for k in find_knobs(_SCALED, KnobSelection(constants=True))}
@@ -122,7 +132,7 @@ def test_knob_selection_toggles_and_overrides():
 
 
 @dace.program
-def _scalar_scaled(a: dace.float64[N], c: dace.float64[N], s: dace.float64):
+def _scalar_scaled(a: dace.float64[N], c: dace.float64[N], s: dace.float64) -> None:
     for i in dace.map[0:N]:
         c[i] = a[i] * s
 
@@ -130,7 +140,7 @@ def _scalar_scaled(a: dace.float64[N], c: dace.float64[N], s: dace.float64):
 _SCALAR_SCALED = _scalar_scaled.to_sdfg(simplify=True)
 
 
-def test_constants_knob_covers_scalar_inputs():
+def test_constants_knob_covers_scalar_inputs() -> None:
     """A read-only float scalar input is a constant: the constants knob exists
     without any float literal, and the scalar is no knob of its own."""
     knobs = {k.name for k in find_knobs(_SCALAR_SCALED)}
@@ -138,13 +148,13 @@ def test_constants_knob_covers_scalar_inputs():
     assert "s" not in knobs
 
 
-def test_scalar_input_is_a_knob_without_the_constants_knob():
+def test_scalar_input_is_a_knob_without_the_constants_knob() -> None:
     knobs = {k.name for k in find_knobs(_SCALAR_SCALED, KnobSelection())}
     assert CONSTANTS_KEY not in knobs
     assert "s" in knobs
 
 
-def test_canonical_typing_tells_scalar_pins_apart():
+def test_canonical_typing_tells_scalar_pins_apart() -> None:
     """Lowering a scalar knob is a different program, so a different key."""
     exp = _experiment(_SCALAR_SCALED)
     root = canonical_typing(exp, {})
@@ -152,9 +162,9 @@ def test_canonical_typing_tells_scalar_pins_apart():
     assert canonical_typing(exp, {"s": "fp16"}) != canonical_typing(exp, {"s": "fp32"})
 
 
-def test_domain_capped_at_original():
+def test_domain_capped_at_original() -> None:
     @dace.program
-    def half(a: dace.float32[N], c: dace.float32[N]):
+    def half(a: dace.float32[N], c: dace.float32[N]) -> None:
         for i in dace.map[0:N]:
             c[i] = a[i]
 
@@ -165,7 +175,7 @@ def test_domain_capped_at_original():
 # ------------------------------------------------------------------- canonical key
 
 
-def test_canonical_typing_dedups_redundant_pins():
+def test_canonical_typing_dedups_redundant_pins() -> None:
     exp = _experiment(_AXPY)
     root = canonical_typing(exp, {})
     # Pinning to the type propagation already gives is redundant -> same key.
@@ -176,7 +186,7 @@ def test_canonical_typing_dedups_redundant_pins():
     assert canonical_typing(exp, {CONSTANTS_KEY: "fp32"}) != root
 
 
-def test_unpinned_in_place_input_follows_a_lowered_one():
+def test_unpinned_in_place_input_follows_a_lowered_one() -> None:
     """In an in-place stencil, a's interior is computed from b: left unpinned, a
     follows b down to fp32. Only a pin keeps it at fp64, which is why the
     search pins every knob, also those at their highest rung."""
@@ -193,7 +203,7 @@ def test_unpinned_in_place_input_follows_a_lowered_one():
 # --------------------------------------------------------------------- run_search
 
 
-def test_search_tight_budget_keeps_root():
+def test_search_tight_budget_keeps_root() -> None:
     """A budget only fp64 can meet -> the search returns the all-highest root."""
     exp = _experiment(_AXPY)
     # rel_max well below fp32's rounding but above fp64-vs-fp64 (which is exact).
@@ -215,7 +225,7 @@ def test_search_tight_budget_keeps_root():
     assert result.best == highest
 
 
-def test_search_reports_unsatisfiable_when_root_fails():
+def test_search_reports_unsatisfiable_when_root_fails() -> None:
     """A predicate no config can satisfy -> even the root fails -> unsatisfiable."""
     exp = _experiment(_AXPY)
     budget = ErrorBudget(limits={"rel_max": 1.0}, predicate=lambda errs: False)
@@ -233,29 +243,29 @@ def test_search_reports_unsatisfiable_when_root_fails():
     assert result.best is None
 
 
-def test_search_worker_count_does_not_change_result():
+def test_search_worker_count_does_not_change_result() -> None:
     """The result is independent of measure_workers (1 pool worker vs several)."""
     exp = _experiment(_AXPY)
     budget = ErrorBudget(limits={"rel_max": 1e-10})  # only fp64 passes
-    kw = {
-        "experiment": exp,
-        "budget": budget,
-        "reference": "fp64",
-        "n_samples": 1,
-        "n_warmup": 1,
-        "n_reps": 2,
-        "objective": "total",
-    }
-    one = run_search(SelectionSearchConfig(measure_workers=1, **kw))
-    many = run_search(SelectionSearchConfig(measure_workers=4, **kw))
+    base = SelectionSearchConfig(
+        experiment=exp,
+        budget=budget,
+        reference="fp64",
+        n_samples=1,
+        n_warmup=1,
+        n_reps=2,
+        objective="total",
+    )
+    one = run_search(replace(base, measure_workers=1))
+    many = run_search(replace(base, measure_workers=4))
     # One config between the heap and the slot at a time: fully sequential.
-    serial = run_search(SelectionSearchConfig(compile_ahead=1, **kw))
+    serial = run_search(replace(base, compile_ahead=1))
     assert not many.unsatisfiable
     assert many.best == one.best == serial.best  # nothing lowered, all three
     assert many.n_pruned == one.n_pruned
 
 
-def test_search_records_candidates_and_persists(tmp_path):
+def test_search_records_candidates_and_persists(tmp_path: Path) -> None:
     """Feasible configs are recorded (root included) and the result is stored."""
     exp = _experiment(_AXPY)
     budget = ErrorBudget(limits={"rel_max": 1e-10})  # only the root passes
@@ -287,34 +297,42 @@ def test_search_records_candidates_and_persists(tmp_path):
 class _InlinePool:
     """A drop-in ``ProcessPoolExecutor`` that runs every task in this process."""
 
-    def __init__(self, max_workers, mp_context=None, initializer=None, initargs=()):
+    def __init__(
+        self,
+        max_workers: int | None,
+        mp_context: object = None,
+        initializer: Callable[..., object] | None = None,
+        initargs: tuple[Any, ...] = (),
+    ) -> None:
         if initializer is not None:
             initializer(*initargs)
 
-    def submit(self, fn, *args, **kwargs):
-        fut = cf.Future()
+    def submit(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> cf.Future[Any]:
+        fut: cf.Future[Any] = cf.Future()
         try:
             fut.set_result(fn(*args, **kwargs))
         except BaseException as exc:  # noqa: BLE001
             fut.set_exception(exc)
         return fut
 
-    def shutdown(self, wait=True):
+    def shutdown(self, wait: bool = True) -> None:
         pass
 
 
-def test_search_skips_configs_that_fail_to_build(monkeypatch):
+def test_search_skips_configs_that_fail_to_build(monkeypatch: pytest.MonkeyPatch) -> None:
     """A config DaCe cannot compile is recorded and skipped, not fatal."""
     log = 'Compiler failure:\nerror: no instance of function template "ITE"'
     original = search._compile_task
 
-    def _compile(pin_map):
+    def _compile(pin_map: PrecisionMap) -> tuple[str, dict[str, int] | None]:
         if pin_map.get("a") == "fp32":
             raise CompilationError(log)
         return original(pin_map)
 
     monkeypatch.setattr(search, "_compile_task", _compile)
-    monkeypatch.setattr(search.cf, "ProcessPoolExecutor", _InlinePool)
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
 
     result = run_search(
         SelectionSearchConfig(
@@ -343,18 +361,20 @@ def test_search_skips_configs_that_fail_to_build(monkeypatch):
 
 
 @pytest.mark.parametrize("keep", [False, True])
-def test_search_deletes_graded_build_folders(monkeypatch, tmp_path, keep):
+def test_search_deletes_graded_build_folders(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, keep: bool
+) -> None:
     """Every graded candidate's build folder is deleted unless keep_builds is set."""
     built: list[str] = []
     original = search._compile_task
 
-    def _compile(pin_map):
+    def _compile(pin_map: PrecisionMap) -> tuple[str, dict[str, int] | None]:
         folder, mix = original(pin_map)
         built.append(folder)
         return folder, mix
 
     monkeypatch.setattr(search, "_compile_task", _compile)
-    monkeypatch.setattr(search.cf, "ProcessPoolExecutor", _InlinePool)
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
 
     with dace.config.set_temporary("default_build_folder", value=str(tmp_path)):
         run_search(
@@ -376,14 +396,14 @@ def test_search_deletes_graded_build_folders(monkeypatch, tmp_path, keep):
     assert [os.path.isdir(f) for f in built] == [keep] * len(built)
 
 
-def test_search_build_failure_of_the_root_is_fatal(monkeypatch):
+def test_search_build_failure_of_the_root_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without the root there is no baseline, so its build failure propagates."""
 
-    def _compile(pin_map):
+    def _compile(pin_map: PrecisionMap) -> NoReturn:
         raise CompilationError("boom")
 
     monkeypatch.setattr(search, "_compile_task", _compile)
-    monkeypatch.setattr(search.cf, "ProcessPoolExecutor", _InlinePool)
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
 
     with pytest.raises(CompilationError, match="boom"):
         run_search(
@@ -397,7 +417,7 @@ def test_search_build_failure_of_the_root_is_fatal(monkeypatch):
         )
 
 
-def test_search_no_knobs_raises():
+def test_search_no_knobs_raises() -> None:
     exp = _experiment(_AXPY)
     with pytest.raises(ValueError, match="No knobs in scope"):
         run_search(
@@ -409,18 +429,18 @@ def test_search_no_knobs_raises():
         )
 
 
-def test_search_pins_every_knob(monkeypatch):
+def test_search_pins_every_knob(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every config is built with all knobs pinned, so lowering b alone is its
     own program, not a dedup hit on lowering a and b."""
-    built: list[dict] = []
+    built: list[dict[str, str]] = []
     original = search._compile_task
 
-    def _compile(pin_map):
+    def _compile(pin_map: PrecisionMap) -> tuple[str, dict[str, int] | None]:
         built.append(dict(pin_map))
         return original(pin_map)
 
     monkeypatch.setattr(search, "_compile_task", _compile)
-    monkeypatch.setattr(search.cf, "ProcessPoolExecutor", _InlinePool)
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
     result = run_search(
         SelectionSearchConfig(
             experiment=_experiment(_PINGPONG),
@@ -438,10 +458,11 @@ def test_search_pins_every_knob(monkeypatch):
     alone = by_pins[(("b", "fp32"),)]
     both = by_pins[(("a", "fp32"), ("b", "fp32"))]
     assert not alone.cached and not both.cached
+    assert alone.errors is not None and both.errors is not None
     assert alone.errors["a"] != both.errors["a"]
 
 
-def test_search_imports_without_vectorization_passes():
+def test_search_imports_without_vectorization_passes() -> None:
     """spcl's dace main has no vectorization passes: fp_arena.search still imports
     and gpu_vectorize is a no-op with a warning."""
     code = """

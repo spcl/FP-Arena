@@ -1,12 +1,16 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe annotations name symbols and sizes (dace.float64[N, 8]): valid DaCe, not type expressions.
+# pyright: reportInvalidTypeForm=false, reportGeneralTypeIssues=false
 import re
 
 import dace
 import numpy as np
 import pytest
 from dace.libraries.standard.nodes import FillLibraryNode
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.dataflow import MapFusion
 
 import fp_arena
@@ -19,7 +23,9 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 )
 
 
-def _tasklet_chain(n_states: int, transient_intermediates: bool = True):
+def _tasklet_chain(
+    n_states: int, transient_intermediates: bool = True
+) -> tuple[dace.SDFG, list[str]]:
     """
     Build an SDFG with a linear chain of states:
       A -> [T0 -> B0] -> [T1 -> B1] -> ... -> [T_{n-1} -> B_{n-1}]
@@ -50,7 +56,11 @@ def _tasklet_chain(n_states: int, transient_intermediates: bool = True):
     return sdfg, arr_names
 
 
-def _const_sdfg(tasklet_code: str, dtype=dace.float32, language=dace.Language.Python):
+def _const_sdfg(
+    tasklet_code: str,
+    dtype: dace.dtypes.typeclass = dace.float32,
+    language: dace.Language = dace.Language.Python,
+) -> dace.SDFG:
     """A -> t('x' -> 'y', tasklet_code) -> B, both non-transient, same dtype."""
     sdfg = dace.SDFG("const_test")
     sdfg.add_array("A", [1], dtype, transient=False)
@@ -67,7 +77,7 @@ def _const_sdfg(tasklet_code: str, dtype=dace.float32, language=dace.Language.Py
 # ---------------------------------------------------------------------------
 
 
-def test_transient_intermediate_propagates():
+def test_transient_intermediate_propagates() -> None:
     """Type propagates from a non-transient input through a transient intermediate to the output."""
     sdfg = dace.SDFG("test")
     sdfg.add_array("A", [1], dace.float32, transient=False)
@@ -103,7 +113,7 @@ def test_transient_intermediate_propagates():
     # sdfg.compile() TO
 
 
-def test_unpreserved_interface_takes_the_new_type():
+def test_unpreserved_interface_takes_the_new_type() -> None:
     """``preserve_interface=False``: the arguments themselves change type, no cast wrapper is added, and
     the program computes on the caller's fp16 data."""
     sdfg = dace.SDFG("unpreserved")
@@ -130,7 +140,7 @@ def test_unpreserved_interface_takes_the_new_type():
     np.testing.assert_array_equal(b, 2 * a)
 
 
-def test_all_nontransient_interface_preserved():
+def test_all_nontransient_interface_preserved() -> None:
     """All non-transient: all arrays get cast wrappers, none change dtype externally."""
     sdfg = dace.SDFG("test_state_order")
     sdfg.add_array("A", [1], dace.float32)
@@ -166,7 +176,7 @@ def test_all_nontransient_interface_preserved():
     sdfg.compile()
 
 
-def test_mixed_precision_promotes():
+def test_mixed_precision_promotes() -> None:
     """When a f16 and f32 array feed the same tasklet, the output is f32"""
     sdfg = dace.SDFG("mixed")
     sdfg.add_array("A", [1], dace.float32, transient=False)
@@ -188,7 +198,7 @@ def test_mixed_precision_promotes():
     sdfg.compile()
 
 
-def test_map_passthrough():
+def test_map_passthrough() -> None:
     """Type flows through MapEntry and MapExit connectors."""
     sdfg = dace.SDFG("map_test")
     sdfg.add_array("A", [4], dace.float32, transient=False)
@@ -218,7 +228,9 @@ def test_map_passthrough():
     sdfg.compile()
 
 
-def _conditional_write_sdfg(n=8, dtype=dace.float64):
+def _conditional_write_sdfg(
+    n: int = 8, dtype: dace.dtypes.typeclass = dace.float64
+) -> dace.SDFG:
     """
     ``B[i] = 3*A[i] where A[i] < 0.5``, in the shape the DaCe frontend lowers a
     boolean-masked assignment (``B[I] = ...``) to: the tasklet performs the
@@ -243,7 +255,7 @@ def _conditional_write_sdfg(n=8, dtype=dace.float64):
     return sdfg
 
 
-def test_conditional_write_connector_stays_a_pointer():
+def test_conditional_write_connector_stays_a_pointer() -> None:
     """
     A dynamic output memlet means the tasklet writes the container itself, so
     codegen emits no copy-out; the connector must stay a pointer or the write
@@ -266,7 +278,7 @@ def test_conditional_write_connector_stays_a_pointer():
     sdfg.validate()
 
 
-def test_conditional_write_survives_retyping():
+def test_conditional_write_survives_retyping() -> None:
     """End to end: the masked write still happens after a precision change."""
 
     n = 8
@@ -283,14 +295,11 @@ def test_conditional_write_survives_retyping():
     np.testing.assert_allclose(B, np.where(A < 0.5, 3.0 * A, 0.0), rtol=1e-6)
 
 
-def test_conditional_block_states_are_visited():
+def test_conditional_block_states_are_visited() -> None:
     """
     The states inside a ConditionalBlock's branches are retyped too. Its branches
     are not nodes of a graph, so they cannot be visited by a topological sort.
     """
-    from dace.properties import CodeBlock
-    from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
-
     sdfg = dace.SDFG("cond_block")
     sdfg.add_array("A", [1], dace.float64, transient=False)
     sdfg.add_array("B", [1], dace.float64, transient=False)
@@ -318,7 +327,7 @@ def test_conditional_block_states_are_visited():
     sdfg.validate()
 
 
-def test_reduce_node():
+def test_reduce_node() -> None:
     """Type propagates through a Reduce library node."""
     sdfg = dace.SDFG("reduce_test")
     sdfg.add_array("A", [4], dace.float32, transient=False)
@@ -340,7 +349,7 @@ def test_reduce_node():
     sdfg.compile()
 
 
-def test_initial_type_pinned():
+def test_initial_type_pinned() -> None:
     """An array listed in initial_types keeps that type even if higher-precision data flows into it."""
     sdfg = dace.SDFG("pinned")
     sdfg.add_array("A", [1], dace.float64, transient=False)
@@ -360,7 +369,7 @@ def test_initial_type_pinned():
     sdfg.compile()
 
 
-def test_long_chain_convergence():
+def test_long_chain_convergence() -> None:
     """Fixpoint converges for a longer state chain without hitting the iteration cap."""
     sdfg, arr_names = _tasklet_chain(n_states=5, transient_intermediates=True)
 
@@ -375,7 +384,7 @@ def test_long_chain_convergence():
     sdfg.compile()
 
 
-def test_unconnected_array_unchanged():
+def test_unconnected_array_unchanged() -> None:
     """Arrays with no data-flow path from initial_types are not modified."""
     sdfg = dace.SDFG("unconnected")
     sdfg.add_array("A", [1], dace.float32, transient=False)
@@ -404,7 +413,7 @@ def test_unconnected_array_unchanged():
     sdfg.compile()
 
 
-def test_interface_copy_in_also_for_outputs():
+def test_interface_copy_in_also_for_outputs() -> None:
     """Output-only arrays get a copy-in too: the kernel may overwrite them
     only partially, and untouched regions must round-trip the caller's
     pre-call contents (the pass cannot prove a full overwrite)."""
@@ -436,7 +445,7 @@ def test_interface_copy_in_also_for_outputs():
     np.testing.assert_allclose(B, [1.0, 0.5])
 
 
-def test_interface_copies_survive_simplify():
+def test_interface_copies_survive_simplify() -> None:
     """The fusion barriers keep the copy-in and copy-out states apart from the
     kernel through a later simplify (the timers time each phase by its state)."""
     sdfg = _const_sdfg("y = x * 2.0", dtype=dace.float64)
@@ -449,7 +458,7 @@ def test_interface_copies_survive_simplify():
     assert len(labels) == 3
 
 
-def test_requires_two_fixpoint_passes():
+def test_requires_two_fixpoint_passes() -> None:
     """
     Verify that the fixpoint loop runs at least two passes. In the first pass, B is promoted to f32 due to the write from E; in the second pass, C is promoted to f32 due to the read from B.
     """
@@ -496,7 +505,7 @@ def test_requires_two_fixpoint_passes():
     sdfg.compile()
 
 
-def test_three_level_lattice():
+def test_three_level_lattice() -> None:
     """With three precision levels, each array takes the widest (join) of its producers."""
     sdfg = dace.SDFG("three_level")
     sdfg.add_array("A", [1], dace.float32, transient=False)  # pinned f16
@@ -534,7 +543,7 @@ def test_three_level_lattice():
     sdfg.compile()
 
 
-def test_cyclic_dependency_terminates():
+def test_cyclic_dependency_terminates() -> None:
     """A dependency cycle that no seed reaches keeps original precision and terminates."""
     sdfg = dace.SDFG("cycle")
     sdfg.add_array("P", [1], dace.float64, transient=True)
@@ -561,7 +570,7 @@ def test_cyclic_dependency_terminates():
     sdfg.compile()
 
 
-def test_end_to_end_float32_runs():
+def test_end_to_end_float32_runs() -> None:
     """Full pipeline: transform (f64->f32), compile, run, and check numerics."""
 
     n = 8
@@ -605,11 +614,11 @@ def test_end_to_end_float32_runs():
     np.testing.assert_allclose(C, A * 4.0)
 
 
-def test_default_rules_used_and_not_merged():
+def test_default_rules_used_and_not_merged() -> None:
     """promotion_rules=None falls back to DEFAULT_PROMOTION_RULES; an explicit
     dict is used as-is, so omitting a needed pair still raises."""
 
-    def _build():
+    def _build() -> dace.SDFG:
         sdfg = dace.SDFG("default_rules")
         sdfg.add_array("A", [1], dace.float64, transient=False)  # pinned f16
         sdfg.add_array("B", [1], dace.float64, transient=False)  # source f64
@@ -636,7 +645,7 @@ def test_default_rules_used_and_not_merged():
         change_and_propagate_fp_types(sdfg, {"A": dace.float16}, incomplete)
 
 
-def test_end_to_end_demoted_written_array_runs():
+def test_end_to_end_demoted_written_array_runs() -> None:
     """A *written* array is demoted below the precision of the f64 computation that produces it.
 
     Chain A(f64) -> B -> C with B pinned to f32. The producer of B reads A (f64),
@@ -690,13 +699,13 @@ def test_end_to_end_demoted_written_array_runs():
     np.testing.assert_allclose(C, A * 4.0, rtol=1e-6)
 
 
-def test_boundary_cast_inserted_for_fusion():
+def test_boundary_cast_inserted_for_fusion() -> None:
     """Regression: a fused map with mixed precision compiles via a map-boundary cast."""
 
     M = dace.symbol("M")
 
     @dace.program
-    def prog(A: dace.float64[M], B: dace.float64[M]):
+    def prog(A: dace.float64[M], B: dace.float64[M]) -> None:
         B[:] = A * 2.0
         A[:] = B * 3.0
 
@@ -726,7 +735,7 @@ def test_boundary_cast_inserted_for_fusion():
     np.testing.assert_allclose(A, 18.0)
 
 
-def test_constant_type_default_leaves_literals_untouched():
+def test_constant_type_default_leaves_literals_untouched() -> None:
     """Without constant_type (the default), float literals are emitted as-is."""
     sdfg = _const_sdfg("y = x + 0.5")
     change_and_propagate_fp_types(sdfg, {})
@@ -735,7 +744,7 @@ def test_constant_type_default_leaves_literals_untouched():
     assert "float(0.5)" not in code, code
 
 
-def test_constant_type_casts_float_literals():
+def test_constant_type_casts_float_literals() -> None:
     """constant_type wraps every float literal in a functional cast to that type."""
     sdfg = _const_sdfg("y = x + 0.5")
     change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
@@ -746,7 +755,7 @@ def test_constant_type_casts_float_literals():
     sdfg.compile()
 
 
-def test_constant_type_leaves_int_literals():
+def test_constant_type_leaves_int_literals() -> None:
     """Only float literals are cast; integer literals are left alone."""
     sdfg = _const_sdfg("y = x * 2 + 0.5")
     change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
@@ -755,7 +764,7 @@ def test_constant_type_leaves_int_literals():
     assert "float(2)" not in code, code
 
 
-def test_constant_type_only_touches_python_tasklets():
+def test_constant_type_only_touches_python_tasklets() -> None:
     """A C++ tasklet's constants are left untouched (only Python bodies are rewritten)."""
     sdfg = _const_sdfg("y = x + 0.5;", language=dace.Language.CPP)
     change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
@@ -785,7 +794,9 @@ def _literal_flow_sdfg(first_code: str, with_input: bool) -> dace.SDFG:
 @pytest.mark.parametrize(
     "code, with_input", [("y = x * 0.5", True), ("y = 275.0", False)]
 )
-def test_wider_constant_type_widens_what_literals_flow_into(code, with_input):
+def test_wider_constant_type_widens_what_literals_flow_into(
+    code: str, with_input: bool
+) -> None:
     """An mpfr literal cannot be stored in a double: data it flows into widens."""
     mpfr128 = mpfr(128)
     sdfg = _literal_flow_sdfg(code, with_input)
@@ -796,14 +807,14 @@ def test_wider_constant_type_widens_what_literals_flow_into(code, with_input):
     assert sdfg.arrays["B"].dtype == dace.float64
 
 
-def test_narrower_constant_type_leaves_what_literals_flow_into():
+def test_narrower_constant_type_leaves_what_literals_flow_into() -> None:
     """A float32 literal fits a double, so double data it is combined with keeps its type."""
     sdfg = _literal_flow_sdfg("y = x * 0.5", with_input=True)
     change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
     assert sdfg.arrays["T"].dtype == dace.float64
 
 
-def test_literal_only_transient_takes_constant_type():
+def test_literal_only_transient_takes_constant_type() -> None:
     """A transient only a literal writes is a constant: it takes the constant type,
     and the interface output is cast back."""
     sdfg = _literal_flow_sdfg("y = 275.0", with_input=False)
@@ -812,7 +823,7 @@ def test_literal_only_transient_takes_constant_type():
     assert sdfg.arrays["B"].dtype == dace.float64
 
 
-def test_literal_only_transient_stays_double_without_constant_type():
+def test_literal_only_transient_stays_double_without_constant_type() -> None:
     """Without the constants knob a literal is a double, and so is what it writes."""
     sdfg = _literal_flow_sdfg("y = 275.0", with_input=False)
     change_and_propagate_fp_types(sdfg, {"B": dace.float32})
@@ -835,7 +846,7 @@ def _symbol_sdfg() -> dace.SDFG:
     return sdfg
 
 
-def test_constant_type_lowers_literal_symbols_but_not_data_copies():
+def test_constant_type_lowers_literal_symbols_but_not_data_copies() -> None:
     """The constants knob retypes symbols computed from literals; a symbol that
     copies an array element is data and keeps its type."""
     sdfg = _symbol_sdfg()
@@ -845,7 +856,7 @@ def test_constant_type_lowers_literal_symbols_but_not_data_copies():
     assert sdfg.symbols["d"] == dace.float64
 
 
-def test_wider_constant_type_retypes_every_float_symbol():
+def test_wider_constant_type_retypes_every_float_symbol() -> None:
     """An MPFR constant type (a reference) puts every float symbol at that precision."""
     mpfr128 = mpfr(128)
     sdfg = _symbol_sdfg()
@@ -862,7 +873,7 @@ def _assigned_types(sdfg: dace.SDFG) -> dict[str, dace.dtypes.typeclass]:
     return types
 
 
-def test_literal_symbols_stay_double_without_constant_type():
+def test_literal_symbols_stay_double_without_constant_type() -> None:
     """Without the constants knob, literal symbols are doubles; a symbol copying
     an array element follows that array."""
     sdfg = _symbol_sdfg()
@@ -872,7 +883,7 @@ def test_literal_symbols_stay_double_without_constant_type():
     assert sdfg.symbols["d"] == dace.float32
 
 
-def test_symbols_end_to_end_float32():
+def test_symbols_end_to_end_float32() -> None:
     """With the arrays and the constants at float32, every symbol is a float and
     the tasklet computes in float32."""
     sdfg = _symbol_sdfg()
@@ -909,7 +920,9 @@ def _two_definition_sdfg() -> dace.SDFG:
 @pytest.mark.parametrize(
     "c_type, expected", [(dace.float64, dace.float64), (dace.float32, dace.float32)]
 )
-def test_symbol_takes_join_of_its_definitions(c_type, expected):
+def test_symbol_takes_join_of_its_definitions(
+    c_type: dace.dtypes.typeclass, expected: dace.dtypes.typeclass
+) -> None:
     """A symbol assigned in several places is the join of what each definition reads."""
     sdfg = _two_definition_sdfg()
     pins = {"A": dace.float32, "B": dace.float32}
@@ -919,7 +932,7 @@ def test_symbol_takes_join_of_its_definitions(c_type, expected):
     assert sdfg.symbols["d"] == expected
 
 
-def test_double_symbol_widens_the_tasklet_reading_it():
+def test_double_symbol_widens_the_tasklet_reading_it() -> None:
     """A float32 input combined with a double symbol is computed in double; the
     input is cast up and the result cast back down into the pinned output."""
     sdfg = _two_definition_sdfg()
@@ -967,7 +980,7 @@ def _nested_symbol_sdfg(outer_value: str) -> dace.SDFG:
     return sdfg
 
 
-def test_nested_symbol_follows_its_mapping():
+def test_nested_symbol_follows_its_mapping() -> None:
     """An inner symbol mapped from a symbol that copies a float32 array is float32."""
     sdfg = _nested_symbol_sdfg("d")
     inner = next(sd for sd in sdfg.all_sdfgs_recursive() if sd.name == "inner")
@@ -982,7 +995,7 @@ def test_nested_symbol_follows_its_mapping():
     np.testing.assert_array_equal(B, np.float64(x * x))
 
 
-def test_interface_symbol_lowered_through_a_copy():
+def test_interface_symbol_lowered_through_a_copy() -> None:
     """A float interface symbol keeps its type in the signature; the body reads a
     copy at the constant type, also through a nested-SDFG mapping."""
     sdfg = _nested_symbol_sdfg("alpha")
@@ -1006,7 +1019,7 @@ def test_interface_symbol_lowered_through_a_copy():
     np.testing.assert_array_equal(B, np.float64(np.float32(0.1) * np.float32(0.3)))
 
 
-def test_interface_symbol_stays_double_without_constant_type():
+def test_interface_symbol_stays_double_without_constant_type() -> None:
     sdfg = _nested_symbol_sdfg("alpha")
     inner = next(sd for sd in sdfg.all_sdfgs_recursive() if sd.name == "inner")
     change_and_propagate_fp_types(sdfg, {"A": dace.float32, "B": dace.float32})
@@ -1014,7 +1027,7 @@ def test_interface_symbol_stays_double_without_constant_type():
     assert inner.symbols["s"] == dace.float64
 
 
-def test_literal_in_interstate_min_takes_constant_type():
+def test_literal_in_interstate_min_takes_constant_type() -> None:
     """A symbol defined by min() of a literal and float32 data takes the constant
     type."""
     sdfg = dace.SDFG("interstate_min")
@@ -1038,7 +1051,7 @@ def test_literal_in_interstate_min_takes_constant_type():
     assert B[0] == np.float64(np.float32(0.5) * np.float32(0.1))
 
 
-def test_literal_in_nested_control_flow_takes_constant_type():
+def test_literal_in_nested_control_flow_takes_constant_type() -> None:
     """A symbol defined from a literal on a nested SDFG's interstate edge takes the
     constant type too."""
     inner = dace.SDFG("inner_min")
@@ -1067,17 +1080,17 @@ def test_literal_in_nested_control_flow_takes_constant_type():
     assert B[0] == np.float64(np.float32(0.1))
 
 
-def _scalar_input_program():
+def _scalar_input_program() -> dace.SDFG:
     n = 8
 
     @dace.program
-    def prog(A: dace.float64[n], B: dace.float64[n], s: dace.float64):
+    def prog(A: dace.float64[n], B: dace.float64[n], s: dace.float64) -> None:
         B[:] = A * s
 
     return prog.to_sdfg(simplify=True)
 
 
-def test_scalar_input_takes_constant_type():
+def test_scalar_input_takes_constant_type() -> None:
     """A read-only float scalar input is a constant: it is lowered through an
     internal copy, and the interface keeps its type."""
     sdfg = _scalar_input_program()
@@ -1096,7 +1109,7 @@ def test_scalar_input_takes_constant_type():
     np.testing.assert_array_equal(B, ref.astype(np.float64))
 
 
-def test_explicit_pin_beats_constant_type_for_scalars():
+def test_explicit_pin_beats_constant_type_for_scalars() -> None:
     sdfg = _scalar_input_program()
     change_and_propagate_fp_types(
         sdfg,
@@ -1107,7 +1120,7 @@ def test_explicit_pin_beats_constant_type_for_scalars():
     assert not any(name.startswith("fp_casted_s") for name in sdfg.arrays)
 
 
-def test_written_and_unread_scalars_are_not_constants():
+def test_written_and_unread_scalars_are_not_constants() -> None:
     """A scalar the program writes is an output, and an unread one is unused:
     neither is lowered by the constant type."""
     sdfg = dace.SDFG("scalar_kinds")
@@ -1155,7 +1168,9 @@ def _fill_sdfg() -> dace.SDFG:
 @pytest.mark.parametrize(
     "constant_type, expected", [(None, dace.float64), (dace.float32, dace.float32)]
 )
-def test_constant_fill_takes_constant_type(constant_type, expected):
+def test_constant_fill_takes_constant_type(
+    constant_type: dace.dtypes.typeclass | None, expected: dace.dtypes.typeclass
+) -> None:
     """A transient a constant Fill writes is a constant: double without the
     constants knob, the constant type with it."""
     sdfg = _fill_sdfg()
@@ -1170,13 +1185,13 @@ def test_constant_fill_takes_constant_type(constant_type, expected):
     np.testing.assert_allclose(B, A + 2.0, rtol=1e-6)
 
 
-def test_constant_type_end_to_end_float32_precision():
+def test_constant_type_end_to_end_float32_precision() -> None:
     """The constant is evaluated in the requested precision at runtime."""
 
     n = 64
 
     @dace.program
-    def prog(A: dace.float64[n], B: dace.float64[n]):
+    def prog(A: dace.float64[n], B: dace.float64[n]) -> None:
         B[:] = A + 0.1
 
     sdfg = prog.to_sdfg(simplify=True)
@@ -1196,7 +1211,7 @@ def test_constant_type_end_to_end_float32_precision():
     np.testing.assert_array_equal(B, ref)
 
 
-def test_heat3d_no_fp64_in_generated_code():
+def test_heat3d_no_fp64_in_generated_code() -> None:
     """heat3d (fp_arena/corpus/heat3d.py) lowered from fp64 to fp16: the generated
     C++ contains fp64 only at the preserved A/B interface."""
 
@@ -1226,7 +1241,7 @@ def test_heat3d_no_fp64_in_generated_code():
     assert not leaks, "fp64 leaked into the computation:\n" + "\n".join(leaks)
 
 
-def test_direct_copy_cast_inserted():
+def test_direct_copy_cast_inserted() -> None:
     """
     A direct AccessNode->AccessNode copy between differently-typed arrays
     is replaced by an elementwise cast map, including subset copies with
@@ -1267,7 +1282,7 @@ def test_direct_copy_cast_inserted():
     np.testing.assert_allclose(B, ref, rtol=1e-7)
 
 
-def test_direct_copy_cast_degenerate_dims():
+def test_direct_copy_cast_degenerate_dims() -> None:
     """Copies whose degenerate (size-1) dimensions do not line up positionally
     -- a row copied into a column, and a rank-changing single element -- pair
     the non-degenerate dimensions instead of zipping dims positionally."""
@@ -1328,18 +1343,18 @@ def test_direct_copy_cast_degenerate_dims():
 # ---------------------------------------------------------------------------
 
 
-def test_nested_uniform_pin_no_boundary_casts():
+def test_nested_uniform_pin_no_boundary_casts() -> None:
     """Pinning both outer arrays retypes the nested level through the boundary,
     without inserting any cast at the NestedSDFG boundary (unification), and
     the result is numerically correct through the preserved fp64 interface."""
 
     @dace.program
-    def _inner_double(x: dace.float64[8], y: dace.float64[8]):
+    def _inner_double(x: dace.float64[8], y: dace.float64[8]) -> None:
         for i in dace.map[0:8]:
             y[i] = x[i] * 2.0
 
     @dace.program
-    def prog(a: dace.float64[8], b: dace.float64[8]):
+    def prog(a: dace.float64[8], b: dace.float64[8]) -> None:
         _inner_double(a, b)
 
     sdfg = prog.to_sdfg(simplify=False)
@@ -1382,17 +1397,17 @@ def test_nested_uniform_pin_no_boundary_casts():
     np.testing.assert_allclose(b, a * 2.0)
 
 
-def test_nested_pin_propagates_through_boundary():
+def test_nested_pin_propagates_through_boundary() -> None:
     """A single outer pin flows into the nested computation and back out to
     the (unpinned) outer output through the out-connector."""
 
     @dace.program
-    def _inner_double(x: dace.float64[8], y: dace.float64[8]):
+    def _inner_double(x: dace.float64[8], y: dace.float64[8]) -> None:
         for i in dace.map[0:8]:
             y[i] = x[i] * 2.0
 
     @dace.program
-    def prog(a: dace.float64[8], b: dace.float64[8]):
+    def prog(a: dace.float64[8], b: dace.float64[8]) -> None:
         _inner_double(a, b)
 
     sdfg = prog.to_sdfg(simplify=False)
@@ -1414,17 +1429,17 @@ def test_nested_pin_propagates_through_boundary():
     np.testing.assert_allclose(b, a * 2.0)  # small ints: exact in fp16
 
 
-def test_nested_inout_connector():
+def test_nested_inout_connector() -> None:
     """An in-place update (inout connector) unifies the inner array with both
     the outer input and output; the update runs at the pinned precision."""
 
     @dace.program
-    def _inner_acc(x: dace.float64[8]):
+    def _inner_acc(x: dace.float64[8]) -> None:
         for i in dace.map[0:8]:
             x[i] = x[i] + 1.0
 
     @dace.program
-    def prog(a: dace.float64[8]):
+    def prog(a: dace.float64[8]) -> None:
         _inner_acc(a)
 
     sdfg = prog.to_sdfg(simplify=False)
@@ -1444,17 +1459,17 @@ def test_nested_inout_connector():
     np.testing.assert_allclose(a, np.arange(2, 10, dtype=np.float64))
 
 
-def test_nested_mixed_precision_promotes():
+def test_nested_mixed_precision_promotes() -> None:
     """f16 and f32 outer pins meeting inside a nested SDFG promote its output
     (and the unified outer output) to f32."""
 
     @dace.program
-    def _inner_add(x: dace.float64[8], y: dace.float64[8], z: dace.float64[8]):
+    def _inner_add(x: dace.float64[8], y: dace.float64[8], z: dace.float64[8]) -> None:
         for i in dace.map[0:8]:
             z[i] = x[i] + y[i]
 
     @dace.program
-    def prog(a: dace.float64[8], b: dace.float64[8], c: dace.float64[8]):
+    def prog(a: dace.float64[8], b: dace.float64[8], c: dace.float64[8]) -> None:
         _inner_add(a, b, c)
 
     sdfg = prog.to_sdfg(simplify=False)
@@ -1471,20 +1486,20 @@ def test_nested_mixed_precision_promotes():
     assert sdfg.arrays["fp_casted_c_float32"].dtype == dace.float32
 
 
-def test_nested_two_levels():
+def test_nested_two_levels() -> None:
     """Pins propagate through two levels of nesting."""
 
     @dace.program
-    def _lvl2(x: dace.float64[8]):
+    def _lvl2(x: dace.float64[8]) -> None:
         for i in dace.map[0:8]:
             x[i] = x[i] * 2.0
 
     @dace.program
-    def _lvl1(x: dace.float64[8]):
+    def _lvl1(x: dace.float64[8]) -> None:
         _lvl2(x)
 
     @dace.program
-    def prog(a: dace.float64[8]):
+    def prog(a: dace.float64[8]) -> None:
         _lvl1(a)
 
     sdfg = prog.to_sdfg(simplify=False)
@@ -1509,16 +1524,16 @@ def test_nested_two_levels():
     np.testing.assert_allclose(a, np.arange(1, 9, dtype=np.float64) * 2.0)
 
 
-def test_nested_constant_type_reaches_inner_tasklets():
+def test_nested_constant_type_reaches_inner_tasklets() -> None:
     """constant_type rewrites float literals inside nested Python tasklets."""
 
     @dace.program
-    def _inner_double(x: dace.float64[8], y: dace.float64[8]):
+    def _inner_double(x: dace.float64[8], y: dace.float64[8]) -> None:
         for i in dace.map[0:8]:
             y[i] = x[i] * 2.0
 
     @dace.program
-    def prog(a: dace.float64[8], b: dace.float64[8]):
+    def prog(a: dace.float64[8], b: dace.float64[8]) -> None:
         _inner_double(a, b)
 
     sdfg = prog.to_sdfg(simplify=False)
@@ -1541,7 +1556,7 @@ def test_nested_constant_type_reaches_inner_tasklets():
     sdfg.validate()
 
 
-def test_shared_nested_sdfg_rejected():
+def test_shared_nested_sdfg_rejected() -> None:
     """One inner SDFG object referenced by two NestedSDFG nodes must be
     rejected, not silently retyped at both call sites."""
     inner = dace.SDFG("shared_inner")
@@ -1565,7 +1580,9 @@ def test_shared_nested_sdfg_rejected():
         change_and_propagate_fp_types(outer, {"a": dace.float32})
 
 
-def _doubling_maps(names, n=8, dtype=dace.float64):
+def _doubling_maps(
+    names: list[str], n: int = 8, dtype: dace.dtypes.typeclass = dace.float64
+) -> dace.SDFG:
     """A chain of one-map states, each ``dst[i] = src[i] * 2.0``, over *names*.
 
     The first and last array are non-transient, the rest transient.
@@ -1596,7 +1613,7 @@ def _doubling_maps(names, n=8, dtype=dace.float64):
     return sdfg
 
 
-def test_narrowing_write_becomes_an_explicit_cast():
+def test_narrowing_write_becomes_an_explicit_cast() -> None:
     """A tasklet that computes in f64 but stores into an f32 array keeps the
     narrowing in a cast tasklet of its own, not inside the body."""
 
@@ -1638,7 +1655,7 @@ def test_narrowing_write_becomes_an_explicit_cast():
     np.testing.assert_array_equal(C, c_ref.astype(np.float64))
 
 
-def test_widening_write_also_becomes_an_explicit_cast():
+def test_widening_write_also_becomes_an_explicit_cast() -> None:
     """A pin *above* the computation's precision is spliced out too: the body
     still evaluates at the join of what it reads, and the widening to the
     destination is its own node (a tile op may not widen on the store either)."""
@@ -1658,7 +1675,7 @@ def test_widening_write_also_becomes_an_explicit_cast():
     assert bodies[0].out_connectors["y"] == dace.float16
 
 
-def test_mixed_operands_are_cast_to_the_join():
+def test_mixed_operands_are_cast_to_the_join() -> None:
     """Two arrays of different precision feeding one tasklet: the narrower
     operand is widened by a cast node, so the body reads a single dtype."""
 
@@ -1698,7 +1715,7 @@ def test_mixed_operands_are_cast_to_the_join():
     assert body.out_connectors["z"] == dace.float32, body.out_connectors
 
 
-def test_narrowing_write_survives_gpu_vectorization():
+def test_narrowing_write_survives_gpu_vectorization() -> None:
     """Regression (heat3d 'overrides' search): DaCe's GPU vectorizer turns a
     tasklet into a typed tile op, whose operands may only widen to the output
     dtype. An implicit narrowing inside the body fails its validation."""
@@ -1709,7 +1726,7 @@ def test_narrowing_write_survives_gpu_vectorization():
     sdfg.validate()
 
 
-def _half_ternary_sdfg():
+def _half_ternary_sdfg() -> dace.SDFG:
     """``y = x if x > 0 else 0.5`` with x retyped to half: a half arm beside a double literal."""
     sdfg = dace.SDFG("half_ternary")
     sdfg.add_array("A", [8], dace.float64)
@@ -1726,7 +1743,7 @@ def _half_ternary_sdfg():
     return sdfg
 
 
-def test_half_ternary_arms_are_cast():
+def test_half_ternary_arms_are_cast() -> None:
     """``k ? half : double`` is ambiguous in CUDA, so both arms are cast to their common type."""
     sdfg = _half_ternary_sdfg()
     body = next(
@@ -1740,7 +1757,7 @@ def test_half_ternary_arms_are_cast():
 
 
 @pytest.mark.gpu
-def test_half_ternary_compiles_on_gpu():
+def test_half_ternary_compiles_on_gpu() -> None:
     sdfg = _half_ternary_sdfg()
     apply_target(sdfg, "gpu", gpu_block_size=(256, 1, 1))
     sdfg.compile()
@@ -1750,18 +1767,18 @@ _VN = 8
 
 
 @dace.program
-def _double_row(x: dace.float64[_VN], y: dace.float64[_VN]):
+def _double_row(x: dace.float64[_VN], y: dace.float64[_VN]) -> None:
     y[:] = x * 2.0
 
 
 @dace.program
-def _row_views(A: dace.float64[_VN, _VN], B: dace.float64[_VN, _VN]):
+def _row_views(A: dace.float64[_VN, _VN], B: dace.float64[_VN, _VN]) -> None:
     for i in range(_VN):
         _double_row(A[i], B[i])
     B[1] = A[2, :] + B[3]
 
 
-def _assert_views_intact(sdfg):
+def _assert_views_intact(sdfg: dace.SDFG) -> int:
     """Every View is still bound to a container of its own dtype."""
     n_views = 0
     for sd in sdfg.all_sdfgs_recursive():
@@ -1776,7 +1793,7 @@ def _assert_views_intact(sdfg):
     return n_views
 
 
-def test_frontend_views_follow_viewed_array():
+def test_frontend_views_follow_viewed_array() -> None:
     """Row slices passed to a nested program become Views; they must take the
     precision of the array they view, not get a cast of their own."""
     sdfg = _row_views.to_sdfg(simplify=False)
@@ -1798,7 +1815,7 @@ def test_frontend_views_follow_viewed_array():
     np.testing.assert_allclose(B, ref, rtol=1e-6)
 
 
-def test_write_through_view_into_pinned_array():
+def test_write_through_view_into_pinned_array() -> None:
     """A float64 result written through a View into a float32-pinned array is
     narrowed by a cast before the View; the View edge itself stays a View."""
     n = 8
@@ -1835,7 +1852,7 @@ def test_write_through_view_into_pinned_array():
     np.testing.assert_allclose(C, ref, rtol=1e-6)
 
 
-def test_reinterpreting_view_rejected():
+def test_reinterpreting_view_rejected() -> None:
     """A View whose dtype differs from its viewed array reinterprets memory;
     the pass refuses to pick one precision for both."""
     sdfg = dace.SDFG("reinterpret_view")
@@ -1853,7 +1870,7 @@ def test_reinterpreting_view_rejected():
         change_and_propagate_fp_types(sdfg, {})
 
 
-def test_reference_rejected():
+def test_reference_rejected() -> None:
     sdfg = dace.SDFG("reference")
     sdfg.add_array("A", [4], dace.float64, transient=False)
     sdfg.add_reference("r", [4], dace.float64)
@@ -1890,7 +1907,7 @@ def _product_sdfg(n: int) -> dace.SDFG:
     return sdfg
 
 
-def test_storage_only_computes_at_the_original_type():
+def test_storage_only_computes_at_the_original_type() -> None:
     """Inputs stored as fp16, product computed and kept in fp64."""
     n = 64
     sdfg = _product_sdfg(n)
@@ -1915,7 +1932,7 @@ def test_storage_only_computes_at_the_original_type():
     assert not np.array_equal(C, (A16 * B16).astype(np.float64))
 
 
-def test_storage_only_rounds_stores():
+def test_storage_only_rounds_stores() -> None:
     """A pinned output is rounded on store; the transient feeding it stays fp64."""
     n = 64
     sdfg = _product_sdfg(n)
@@ -1931,7 +1948,7 @@ def test_storage_only_rounds_stores():
     np.testing.assert_array_equal(C, (A * B).astype(np.float16).astype(np.float64))
 
 
-def test_storage_only_rejects_library_node_on_retyped_data():
+def test_storage_only_rejects_library_node_on_retyped_data() -> None:
     """A Reduce would read the fp16 array in place and sum at fp16."""
     sdfg = dace.SDFG("storage_only_reduce")
     sdfg.add_array("A", [4], dace.float64)
@@ -1948,7 +1965,7 @@ def test_storage_only_rejects_library_node_on_retyped_data():
         change_and_propagate_fp_types(sdfg, {"A": dace.float16}, storage_only=True)
 
 
-def test_float16sr_widens_with_double():
+def test_float16sr_widens_with_double() -> None:
     """float16sr joined with fp64 gives float64sr."""
     n = 8
     sdfg = _product_sdfg(n)
@@ -1956,7 +1973,7 @@ def test_float16sr_widens_with_double():
     assert sdfg.arrays["T"].dtype == fp_arena.float64sr
 
 
-def test_float16sr_end_to_end():
+def test_float16sr_end_to_end() -> None:
     """Pinned float16sr inputs: the product is a half within one half ulp of the exact one."""
     n = 64
     sdfg = _product_sdfg(n)
@@ -2022,7 +2039,7 @@ def _mixed_storage_args() -> dict[str, np.ndarray | float]:
     }
 
 
-def test_mixed_storage_inputs_compute_in_fp64():
+def test_mixed_storage_inputs_compute_in_fp64() -> None:
     """A stored as fp16, B as fp32, C as fp64; scalars and every operation stay fp64."""
     sdfg = _mixed_storage_sdfg()
     change_and_propagate_fp_types(
@@ -2040,11 +2057,13 @@ def test_mixed_storage_inputs_compute_in_fp64():
 
     args = _mixed_storage_args()
     sdfg(**args)
-    A64 = args["A"].astype(np.float64)
-    B64 = args["B"].astype(np.float64)
+    A64 = np.asarray(args["A"], dtype=np.float64)
+    B64 = np.asarray(args["B"], dtype=np.float64)
     # Every intermediate is exact in fp64, so the result is too.
     np.testing.assert_array_equal(args["D"], A64 * B64 + args["C"] * 2.0)
-    fp32_product = (args["A"].astype(np.float32) * args["B"]).astype(np.float64)
+    fp32_product = (
+        np.asarray(args["A"], dtype=np.float32) * np.asarray(args["B"])
+    ).astype(np.float64)
     assert not np.array_equal(args["D"], fp32_product + args["C"] * 2.0)
 
 
