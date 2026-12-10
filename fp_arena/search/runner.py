@@ -16,10 +16,12 @@ from typing import Any
 
 import dace
 import numpy as np
+from dace.codegen.compiled_sdfg import CompiledSDFG
 from tqdm.auto import tqdm
 
 from fp_arena.search.config import (
     ErrorAnalysisConfig,
+    ExperimentConfig,
     PerformanceAnalysisConfig,
     PerturbationAnalysisConfig,
     PrecisionMap,
@@ -96,7 +98,7 @@ def _new_acc() -> dict[str, float]:
 
 
 def _merge_moments(
-    n: int, mean: float, m2: float, n_b: int, mean_b: float, m2_b: float
+    n: float, mean: float, m2: float, n_b: int, mean_b: float, m2_b: float
 ) -> tuple[float, float]:
     """Mean and sum of squared deviations of two merged samples (sizes ``n``, ``n_b``)."""
     total = n + n_b
@@ -209,7 +211,9 @@ def _output_arrays(sdfg: dace.SDFG) -> list[str]:
     )
 
 
-def _checked_outputs(experiment, sdfg: dace.SDFG | None = None) -> list[str]:
+def _checked_outputs(
+    experiment: ExperimentConfig, sdfg: dace.SDFG | None = None
+) -> list[str]:
     """The written arrays of ``sdfg`` (default: the program) plus the experiment's derived outputs."""
     written = _output_arrays(sdfg if sdfg is not None else experiment.program)
     clash = set(written) & set(experiment.derived_outputs)
@@ -219,7 +223,7 @@ def _checked_outputs(experiment, sdfg: dace.SDFG | None = None) -> list[str]:
 
 
 def _collect_outputs(
-    experiment, args: dict[str, Any], names: list[str]
+    experiment: ExperimentConfig, args: dict[str, Any], names: list[str]
 ) -> dict[str, Any]:
     """``names``' values after a run: written arrays from ``args``, derived ones computed from it."""
     derived = experiment.derived_outputs
@@ -252,7 +256,9 @@ def _distinguish(sdfg: dace.SDFG, tag: str) -> None:
     sdfg.name = f"{sdfg.name}_{safe}_{unique}"
 
 
-def compile_reference(experiment, reference):
+def compile_reference(
+    experiment: ExperimentConfig, reference: str | dict[str, str]
+) -> CompiledSDFG:
     """Build and compile the high-precision reference SDFG once."""
     sdfg = fresh_sdfg(experiment)
     apply_reference(sdfg, reference, experiment.promotion_rules)
@@ -268,7 +274,7 @@ def compile_reference(experiment, reference):
     return sdfg.compile()
 
 
-def build_candidate_sdfg(experiment, pin_map: PrecisionMap) -> dace.SDFG:
+def build_candidate_sdfg(experiment: ExperimentConfig, pin_map: PrecisionMap) -> dace.SDFG:
     """
     Retarget one precision point into its own SDFG (unique build folder).
 
@@ -289,16 +295,18 @@ def build_candidate_sdfg(experiment, pin_map: PrecisionMap) -> dace.SDFG:
     return sdfg
 
 
-def compile_candidate(experiment, pin_map: PrecisionMap):
+def compile_candidate(
+    experiment: ExperimentConfig, pin_map: PrecisionMap
+) -> CompiledSDFG:
     """Build and compile one precision point."""
     return build_candidate_sdfg(experiment, pin_map).compile()
 
 
 def measure(
     sdfg: dace.SDFG,
-    csdfg,
+    csdfg: CompiledSDFG,
     categories: list[str],
-    experiment,
+    experiment: ExperimentConfig,
     n_warmup: int,
     n_reps: int,
     rng: np.random.Generator,

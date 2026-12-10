@@ -15,6 +15,8 @@ from fp_arena.dtypes import (
     Float32sr,
     Float64sr,
     StorageFloat,
+    StorageOnly,
+    Weak,
     float16sr,
     float32sr,
     float64sr,
@@ -28,6 +30,8 @@ from fp_arena.dtypes import (
     sfloat_e8m10,
     sfloat_e8m23,
     storage_float,
+    storage_only,
+    weak,
 )
 from fp_arena.environments import INCLUDE_DIR, MPFR, FPArenaSR, FPArenaStorage
 from fp_arena.extensions import (
@@ -63,6 +67,8 @@ __all__ = [
     "STORAGE_FLOAT_PRESETS",
     "StorageFloat",
     "StorageFormat",
+    "StorageOnly",
+    "Weak",
     "Float16sr",
     "Float32sr",
     "Float64sr",
@@ -89,4 +95,6 @@ __all__ = [
     "sfloat_e8m23",
     "storage_float",
     "uses_fp_arena_types",
+    "storage_only",
+    "weak",
 ]

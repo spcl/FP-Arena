@@ -37,6 +37,7 @@ checked by ``validate()`` + CUDA code generation instead.
 
 import copy
 from collections.abc import Iterable
+from typing import Any
 
 import dace
 from dace import data, dtypes, subsets, symbolic
@@ -44,6 +45,7 @@ from dace.config import Config
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.writeset_underapproximation import UnderapproximateWrites
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation.passes.analysis.analysis import (
@@ -53,6 +55,9 @@ from dace.transformation.passes.analysis.analysis import (
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
 )
+
+#: ``state.scope_dict()``: each node's enclosing map entry, ``None`` at the top level.
+ScopeDict = dict[nodes.Node, nodes.EntryNode | None]
 
 #: Symbols whose appearance in a map's range marks it as the host-side per-block orchestrator. The
 #: CloudSC Fortran driver loops ``DO IBL = 1, NBLOCKS``; the GPU SCC k-caching driver loops
@@ -321,7 +326,7 @@ def is_block_map(entry: nodes.MapEntry, block_symbols: frozenset[str]) -> bool:
 
 
 def enclosed_by_kernel(
-    node: nodes.Node, sdict: dict, block_symbols: frozenset[str]
+    node: nodes.Node, sdict: ScopeDict, block_symbols: frozenset[str]
 ) -> bool:
     """True iff some enclosing map of ``node`` was offloaded, i.e. is a non-block map."""
     parent = sdict[node]
@@ -434,7 +439,7 @@ def constant_offload_data(
 
 
 def fully_written(
-    state: SDFGState, node: nodes.AccessNode, desc: data.Data, approximation: dict
+    state: SDFGState, node: nodes.AccessNode, desc: data.Data, approximation: dict[MultiConnectorEdge[Memlet], Memlet]
 ) -> bool:
     """True iff the incoming edges provably write the whole of ``desc``.
 
@@ -468,8 +473,9 @@ def elementwise_writes_cover(
     the count is bounded by the number of edges, so nothing is enumerated that the graph does not
     already spell out. Anything else (symbolic index, multi-element subset, symbolic shape) refuses.
     """
-    shape = [as_constant(dim) for dim in desc.shape]
-    if any(dim is None for dim in shape):
+    maybe_shape = [as_constant(dim) for dim in desc.shape]
+    shape = [dim for dim in maybe_shape if dim is not None]
+    if len(shape) != len(maybe_shape):
         return False
     total = 1
     for dim in shape:
@@ -485,8 +491,9 @@ def elementwise_writes_cover(
         for member in members:
             if member.num_elements() != 1 or member.dims() != len(shape):
                 return False
-            index = tuple(as_constant(begin) for begin, _, _ in member.ranges)
-            if any(i is None for i in index):
+            maybe_index = [as_constant(begin) for begin, _, _ in member.ranges]
+            index = tuple(i for i in maybe_index if i is not None)
+            if len(index) != len(maybe_index):
                 return False
             if any(not 0 <= i < dim for i, dim in zip(index, shape)):
                 return False
@@ -494,7 +501,7 @@ def elementwise_writes_cover(
     return len(covered) == total
 
 
-def as_constant(expression) -> int | None:
+def as_constant(expression: Any) -> int | None:
     """``expression`` as a Python int, or None if it is not a compile-time constant."""
     value = symbolic.simplify(symbolic.pystr_to_symbolic(expression))
     return int(value) if value.is_Integer else None
@@ -600,14 +607,14 @@ def arrays_needing_gpu_mirror(sdfg: dace.SDFG) -> set[str]:
 def is_device_boundary(node: nodes.Node) -> bool:
     """A Map/Library boundary node scheduled on ``GPU_Device`` -- data crossing it is device data."""
     if isinstance(node, (nodes.MapEntry, nodes.MapExit)):
-        return node.map.schedule == dtypes.ScheduleType.GPU_Device
+        return bool(node.map.schedule == dtypes.ScheduleType.GPU_Device)
     if isinstance(node, nodes.LibraryNode):
-        return node.schedule == dtypes.ScheduleType.GPU_Device
+        return bool(node.schedule == dtypes.ScheduleType.GPU_Device)
     return False
 
 
 def touches_device(
-    node: nodes.Node, state: SDFGState, sdict: dict, in_kernel: bool = False
+    node: nodes.Node, state: SDFGState, sdict: ScopeDict, in_kernel: bool = False
 ) -> bool:
     """True iff ``node`` executes on the device: already inside a kernel (``in_kernel``, carried across
     NestedSDFG boundaries), inside a ``GPU_Device`` scope, or staged at top level directly against a
@@ -745,7 +752,7 @@ def sdfgs_inside_kernels(
     return out
 
 
-def device_facing(node: nodes.Node, state: SDFGState, sdict: dict) -> bool:
+def device_facing(node: nodes.Node, state: SDFGState, sdict: ScopeDict) -> bool:
     """True iff ``node`` runs device code, or is a NestedSDFG whose interior may. The NestedSDFG case is
     deliberately conservative -- its inner storage is settled by
     :func:`propagate_gpu_storage_into_nested_sdfgs`, not here."""
@@ -754,7 +761,7 @@ def device_facing(node: nodes.Node, state: SDFGState, sdict: dict) -> bool:
     return touches_device(node, state, sdict)
 
 
-def is_kernel_side(node: nodes.AccessNode, state: SDFGState, sdict: dict) -> bool:
+def is_kernel_side(node: nodes.AccessNode, state: SDFGState, sdict: ScopeDict) -> bool:
     """True iff this access is produced or consumed on the device, resolved along the memlet PATH so a
     map's pass-through connector cannot hide the real endpoint.
 
@@ -776,7 +783,10 @@ def is_kernel_side(node: nodes.AccessNode, state: SDFGState, sdict: dict) -> boo
 
 
 def edge_is_kernel_side(
-    edge, state: SDFGState, sdict: dict, retargeted: set[int]
+    edge: MultiConnectorEdge[Memlet],
+    state: SDFGState,
+    sdict: ScopeDict,
+    retargeted: set[int]
 ) -> bool:
     """Kernel-side iff an endpoint was retargeted, or the memlet path this edge lies on ends in device
     code. Edges between two host-side nodes keep the original name."""

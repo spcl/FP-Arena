@@ -15,7 +15,7 @@ As a default, any read array is sampled from a uniform distribution on [0, 1] wi
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -41,7 +41,7 @@ _DEFAULT_INPUT = _stats.uniform(0.0, 1.0)
 class SupportsRVS(Protocol):
     """Structural type for SciPy distributions: a ``rvs`` sampling method."""
 
-    def rvs(self, *args, **kwargs) -> Any: ...
+    def rvs(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 class InputDistribution:
@@ -60,7 +60,9 @@ class _ScipyDistribution(InputDistribution):
 
     dist: SupportsRVS
 
-    def sample(self, shape, dtype, rng):
+    def sample(
+        self, shape: Sequence[int], dtype: np.dtype, rng: np.random.Generator
+    ) -> np.ndarray:
         return np.asarray(self.dist.rvs(size=tuple(shape), random_state=rng)).astype(
             dtype
         )
@@ -72,7 +74,9 @@ class _CallableDistribution(InputDistribution):
 
     fn: Callable[[Sequence[int], np.random.Generator], np.ndarray]
 
-    def sample(self, shape, dtype, rng):
+    def sample(
+        self, shape: Sequence[int], dtype: np.dtype, rng: np.random.Generator
+    ) -> np.ndarray:
         return np.asarray(self.fn(tuple(shape), rng)).astype(dtype)
 
 
@@ -128,18 +132,20 @@ class Noise:
 
     def apply(self, arr: np.ndarray, rng: np.random.Generator) -> np.ndarray:
         out = np.array(arr, copy=True)
-        if self.relative:
+        if self.relative and self.relative_dist is not None:
             draw = as_distribution(self.relative_dist).sample(out.shape, out.dtype, rng)
             out = out + self.relative * np.abs(out) * draw
-        if self.absolute:
+        if self.absolute and self.absolute_dist is not None:
             draw = as_distribution(self.absolute_dist).sample(out.shape, out.dtype, rng)
             out = out + self.absolute * draw
         return out
 
 
-def materialize_shape(shape, symbols: dict[str, int]) -> tuple:
+def materialize_shape(
+    shape: Sequence[Any], symbols: Mapping[str, float]
+) -> tuple[int, ...]:
     """Resolve a (possibly symbolic) shape to a tuple of ints using ``symbols``."""
-    out = []
+    out: list[int] = []
     for dim in shape:
         if isinstance(dim, (int, np.integer)):
             out.append(int(dim))
@@ -155,7 +161,7 @@ def materialize_shape(shape, symbols: dict[str, int]) -> tuple:
 
 
 def _in_layout(
-    arr: np.ndarray, desc: dace.data.Array, symbols: dict[str, int]
+    arr: np.ndarray, desc: dace.data.Array, symbols: Mapping[str, float]
 ) -> np.ndarray:
     """
     ``arr``'s values in the memory layout of ``desc.strides``: the SDFG indexes
@@ -170,7 +176,7 @@ def _in_layout(
         return arr
 
     view = np.empty([arr.shape[d] for d in order], arr.dtype).transpose(
-        np.argsort(order)
+        tuple(np.argsort(order).tolist())
     )
     out = np.empty_like(view, order="K")
     if tuple(s // arr.itemsize for s in out.strides) != strides:

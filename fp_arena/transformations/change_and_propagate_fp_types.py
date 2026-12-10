@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict, deque
-from typing import ClassVar
+from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Set as AbstractSet
+from typing import Any, ClassVar
 
 import dace
 import dace.library
@@ -12,6 +14,7 @@ from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, type_inference
 from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -21,10 +24,18 @@ from dace.sdfg.state import (
 from dace.transformation.transformation import ExpandTransformation
 from tqdm.auto import tqdm
 
-from fp_arena.dtypes import StorageFloat, float16sr, float32sr, float64sr, mpfr
+from fp_arena.dtypes import (
+    StorageFloat,
+    StorageOnly,
+    Weak,
+    float16sr,
+    float32sr,
+    float64sr,
+    mpfr,
+)
 
 # Default promotion rules for the standard float/SR types.
-DEFAULT_PROMOTION_RULES: dict[frozenset, dace.dtypes.typeclass] = {
+DEFAULT_PROMOTION_RULES: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass] = {
     # Exact IEEE floats: widen.
     frozenset({dace.float16, dace.float32}): dace.float32,
     frozenset({dace.float16, dace.float64}): dace.float64,
@@ -55,6 +66,8 @@ QKey = tuple[int, str]
 def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
     if tc is None:
         return False
+    if isinstance(tc, StorageOnly):
+        return _is_fp(tc.base)
     if isinstance(tc, (dace.mpfr, StorageFloat)):
         return True
     return tc in (
@@ -71,7 +84,7 @@ def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
 def _promote(
     t1: dace.dtypes.typeclass | None,
     t2: dace.dtypes.typeclass | None,
-    rules: dict[frozenset, dace.dtypes.typeclass],
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
 ) -> dace.dtypes.typeclass | None:
     if t1 is None:
         return t2
@@ -84,6 +97,12 @@ def _promote(
         t1 = t1.compute_typeclass
     if isinstance(t2, StorageFloat):
         t2 = t2.compute_typeclass
+    # A storage-only type only stores: it is the identity of the join, so the strong
+    # side decides; two storage-only types join their bases.
+    if isinstance(t1, StorageOnly) or isinstance(t2, StorageOnly):
+        if isinstance(t1, StorageOnly) and isinstance(t2, StorageOnly):
+            return StorageOnly(_promote(t1.base, t2.base, rules))
+        return t2 if isinstance(t1, StorageOnly) else t1
     if t1 == t2:
         return t1
     key = frozenset({t1, t2})
@@ -109,7 +128,7 @@ def _types_equal(
 
 
 # Returns states using topological_sort, visiting nested regions recursively
-def _states_in_order(cfg: AbstractControlFlowRegion):
+def _states_in_order(cfg: AbstractControlFlowRegion) -> Iterator[SDFGState]:
     if isinstance(cfg, ConditionalBlock):
         # Its branches are not graph nodes (no edges): visit them in branch order.
         for _, branch in cfg.branches:
@@ -321,7 +340,7 @@ def _infer_types(
     consumers: dict[QKey, set[QKey]],
     initial_types: dict[QKey, dace.dtypes.typeclass],
     original_types: dict[QKey, dace.dtypes.typeclass],
-    rules: dict[frozenset, dace.dtypes.typeclass],
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
 ) -> dict[QKey, dace.dtypes.typeclass]:
 
     seeds = {
@@ -492,28 +511,56 @@ def _input_join(
     state: dace.SDFGState,
     node: nodes.Tasklet,
     sdfg: dace.SDFG,
-    rules: dict[frozenset, dace.dtypes.typeclass],
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
     compute_types: dict[str, dace.dtypes.typeclass],
     strict: bool = False,
+    storage_types: AbstractSet[str] = frozenset(),
 ) -> dace.dtypes.typeclass | None:
-    """With ``strict`` a missing promotion rule raises instead of giving ``None``."""
-    in_types = [
-        compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype)
+    """With ``strict`` a missing promotion rule raises instead of giving ``None``.
+
+    A container in *storage_types* has a storage-only type: it contributes no compute
+    type, so the use computes at the join of the other inputs, or at the join of all
+    inputs (the site's original type) when there is no other input. If that fallback
+    join is itself storage-only (or empty), the use has no representable compute type and a
+    ``ValueError`` is raised rather than computing at the storage type.
+    """
+    inputs = [
+        (e.data.data, compute_types.get(e.data.data, sdfg.arrays[e.data.data].dtype))
         for e in state.in_edges(node)
         if e.dst_conn is not None and e.data is not None and e.data.data is not None
     ]
-    in_types += [sdfg.symbols[name] for name in _tasklet_symbols(sdfg, node)]
-    join: dace.dtypes.typeclass | None = None
-    for dtype in in_types:
-        if not _is_fp(dtype):
-            continue
-        try:
-            join = _promote(join, dtype, rules)
-        except ValueError:
-            if strict:
-                raise
-            return None
-    return join
+    symbols = [sdfg.symbols[name] for name in _tasklet_symbols(sdfg, node)]
+
+    def join(types: Iterable[dace.dtypes.typeclass]) -> dace.dtypes.typeclass | None:
+        result: dace.dtypes.typeclass | None = None
+        for dtype in types:
+            if not _is_fp(dtype):
+                continue
+            try:
+                result = _promote(result, dtype, rules)
+            except ValueError:
+                if strict:
+                    raise
+                return None
+        return result
+
+    strong = join([t for name, t in inputs if name not in storage_types] + symbols)
+    if strong is not None and not isinstance(strong, StorageOnly):
+        return strong
+    if not any(name in storage_types for name, _ in inputs):
+        # No storage-only input: nothing determines a compute type (e.g. an integer-only
+        # tasklet), so leave the use alone as before.
+        return None
+    # The use reads storage-only data and nothing strong. Joining the pre-pass
+    # originals would only give the StorageOnly back, and unwrapping it to its base
+    # would silently compute at the storage type: reject instead.
+    fallback = join([t for _, t in inputs] + symbols)
+    if fallback is None or isinstance(fallback, StorageOnly):
+        raise ValueError(
+            "the use reads only storage-only types and no strong input determines "
+            "its compute type"
+        )
+    return fallback
 
 
 # Whether a float value crosses one of *node*'s connectors as a pointer: the
@@ -577,11 +624,21 @@ def _cast_reads_in_expr(
     expr: str, retyped: set[str], original: dict[str, dace.dtypes.typeclass]
 ) -> str:
     tree = ast.parse(expr)
-    if not {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & retyped:
+    reads = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & retyped
+    if not reads:
         return expr
+    # Decoding to the original type is only possible when it is a compute type:
+    # for a container that was already storage-only there is none, and casting to its
+    # base would silently compute at the storage type.
+    storage_only_reads = {name for name in reads if isinstance(original[name], StorageOnly)}
+    if storage_only_reads:
+        raise ValueError(
+            f"storage_only: control flow reads storage-only container(s) {sorted(storage_only_reads)}; "
+            "no strong compute type is available to decode them"
+        )
 
     class _Wrap(ast.NodeTransformer):
-        def _cast(self, node, name):
+        def _cast(self, node: ast.expr, name: str) -> ast.Call:
             call = ast.Call(
                 func=ast.Name(id=original[name].to_string(), ctx=ast.Load()),
                 args=[node],
@@ -589,13 +646,13 @@ def _cast_reads_in_expr(
             )
             return ast.copy_location(call, node)
 
-        def visit_Subscript(self, node):
+        def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
             if isinstance(node.value, ast.Name) and node.value.id in retyped:
                 node.slice = self.visit(node.slice)
                 return self._cast(node, node.value.id)
             return self.generic_visit(node)
 
-        def visit_Name(self, node):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
             if node.id in retyped and isinstance(node.ctx, ast.Load):
                 return self._cast(node, node.id)
             return node
@@ -632,7 +689,7 @@ def _cast_control_flow_reads(
             region.init_statement = cast_code(region.init_statement)
             region.update_statement = cast_code(region.update_statement)
         elif isinstance(region, ConditionalBlock):
-            region._branches = [
+            region.branches[:] = [
                 (cast_code(cond), body) for cond, body in region.branches
             ]
 
@@ -641,7 +698,7 @@ def _cast_control_flow_reads(
 def _cast_before(
     state: dace.SDFGState,
     sdfg: dace.SDFG,
-    e,
+    e: MultiConnectorEdge[dace.Memlet],
     dtype: dace.dtypes.typeclass,
 ) -> None:
     src_name = e.data.data
@@ -663,7 +720,7 @@ def _cast_before(
 def _cast_after(
     state: dace.SDFGState,
     sdfg: dace.SDFG,
-    e,
+    e: MultiConnectorEdge[dace.Memlet],
     dtype: dace.dtypes.typeclass,
 ) -> None:
     dst_name = e.data.data
@@ -687,11 +744,12 @@ def _cast_after(
 # from it lives in a cast tasklet.
 def _homogenize_tasklet_dtypes(
     sdfg: dace.SDFG,
-    rules: dict[frozenset, dace.dtypes.typeclass],
-    constant_tasklets: set[int] = frozenset(),
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
+    constant_tasklets: AbstractSet[int] = frozenset(),
     constant_type: dace.dtypes.typeclass | None = None,
     compute_types: dict[str, dace.dtypes.typeclass] | None = None,
-    retyped: set[str] = frozenset(),
+    retyped: AbstractSet[str] = frozenset(),
+    storage_types: AbstractSet[str] = frozenset(),
 ) -> None:
     compute_types = compute_types or {}
     for state in _states_in_order(sdfg):
@@ -700,10 +758,16 @@ def _homogenize_tasklet_dtypes(
                 continue
             touched = {
                 e.data.data for e in state.all_edges(node) if e.data.data is not None
-            } & set(retyped)
+            } & (set(retyped) | set(storage_types))
             try:
                 join = _input_join(
-                    state, node, sdfg, rules, compute_types, strict=bool(touched)
+                    state,
+                    node,
+                    sdfg,
+                    rules,
+                    compute_types,
+                    strict=bool(touched),
+                    storage_types=storage_types,
                 )
             except ValueError as err:
                 # Skipping the tasklet would leave it computing on storage floats.
@@ -711,9 +775,12 @@ def _homogenize_tasklet_dtypes(
                     f"storage_only: {node.label!r} reads or writes {sorted(touched)} but its "
                     f"compute type cannot be determined: {err}"
                 ) from err
-            # The tasklet's literals take part in the operation at the
-            # constant type too (see _add_constant_sources).
-            if join is not None and id(node) in constant_tasklets:
+            if id(node) in constant_tasklets and isinstance(constant_type, Weak):
+                # Weak literals take the operation's type and never widen it.
+                _cast_tasklet_literals(node, constant_type.base if join is None else join)
+            elif join is not None and id(node) in constant_tasklets:
+                # The tasklet's literals take part in the operation at the
+                # constant type too (see _add_constant_sources).
                 join = _promote(join, constant_type, rules)
             if join is None or _has_bulk_fp_connector(state, node, sdfg):
                 continue
@@ -836,7 +903,9 @@ def _insert_edge_casts(sdfg: dace.SDFG) -> None:
                 map_exit.add_in_connector(f"IN_{dst_name}")
                 map_exit.add_out_connector(f"OUT_{dst_name}")
 
-                def _elem_idx(subset, nondegenerate):
+                def _elem_idx(
+                    subset: subsets.Range, nondegenerate: list[tuple[int, Any]]
+                ) -> str:
                     param_of = {d: f"_i{k}" for k, (d, _) in enumerate(nondegenerate)}
                     return ", ".join(
                         f"({rb}) + ({rs})*{param_of[d]}" if d in param_of else f"{rb}"
@@ -964,10 +1033,15 @@ def _add_copy_map(
 
 @dace.library.expansion
 class _ExpandFusionBarrier(ExpandTransformation):
-    environments: ClassVar[list] = []
+    environments: ClassVar[list[str]] = []
 
     @staticmethod
-    def expansion(node, parent_state, parent_sdfg, **kwargs):
+    def expansion(
+        node: nodes.LibraryNode,
+        parent_state: dace.SDFGState,
+        parent_sdfg: dace.SDFG,
+        **kwargs: Any,
+    ) -> nodes.Tasklet:
         return nodes.Tasklet(
             node.name,
             set(),
@@ -982,13 +1056,15 @@ class _ExpandFusionBarrier(ExpandTransformation):
 class FusionBarrier(nodes.LibraryNode):
     """Empty, side-effecting library node used to prevent state fusion."""
 
-    implementations: ClassVar[dict] = {"pure": _ExpandFusionBarrier}
+    implementations: ClassVar[dict[str, type]] = {"pure": _ExpandFusionBarrier}
     default_implementation = "pure"
 
-    def __init__(self, name="fusion_barrier", *args, **kwargs):
+    def __init__(
+        self, name: str = "fusion_barrier", *args: Any, **kwargs: Any
+    ) -> None:
         super().__init__(name, *args, inputs=set(), outputs=set(), **kwargs)
 
-    def has_side_effects(self, sdfg) -> bool:
+    def has_side_effects(self, sdfg: dace.SDFG) -> bool:
         return True
 
 
@@ -1019,28 +1095,28 @@ class _FloatConstantCaster(ast.NodeTransformer):
         return _dace_cast(node, self._typename)
 
 
+# Casts the float literals in the body of *node*, if a Python tasklet, to *dtype*.
+def _cast_tasklet_literals(node: nodes.Node, dtype: dace.dtypes.typeclass) -> None:
+    if not (isinstance(node, nodes.Tasklet) and node.language == dace.Language.Python):
+        return
+    caster = _FloatConstantCaster(dtype.to_string())
+    tree = ast.fix_missing_locations(caster.visit(ast.parse(node.code.as_string)))
+    node.code = CodeBlock(ast.unparse(tree), dace.Language.Python)
+
+
 # Casts all float literals in Python tasklet bodies to *dtype*.
 def _cast_float_constants(sdfgs: list[dace.SDFG], dtype: dace.dtypes.typeclass) -> None:
-    caster = _FloatConstantCaster(dtype.to_string())
     for sd in sdfgs:
         for state in sd.states():
             for node in state.nodes():
-                if not (
-                    isinstance(node, nodes.Tasklet)
-                    and node.language == dace.Language.Python
-                ):
-                    continue
-                tree = ast.fix_missing_locations(
-                    caster.visit(ast.parse(node.code.as_string))
-                )
-                node.code = CodeBlock(ast.unparse(tree), dace.Language.Python)
+                _cast_tasklet_literals(node, dtype)
 
 
 # ``k ? half : double`` is ambiguous in C++ (a half converts to and from every
 # built-in, and ``?:`` cannot be overloaded), so both arms of a conditional with
 # a half arm and an arm of another type are cast to their common type.
 class _HalfTernaryCaster(ast.NodeTransformer):
-    def __init__(self, symbols: dict) -> None:
+    def __init__(self, symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._symbols = symbols
 
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
@@ -1062,27 +1138,31 @@ class _HalfTernaryCaster(ast.NodeTransformer):
 
 # ``pow(half, double)`` is ambiguous on the CPU
 class _HalfPowCaster(ast.NodeTransformer):
-    def __init__(self, symbols: dict) -> None:
+    def __init__(self, symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._symbols = symbols
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
         if not isinstance(node.op, ast.Pow):
             return node
-        for side in ("left", "right"):
-            operand = getattr(node, side)
-            try:
-                dtype = type_inference.infer_expr_type(
-                    ast.unparse(operand), self._symbols
-                )
-            except Exception:
-                continue
-            if dtype == dace.float16:
-                setattr(node, side, _dace_cast(operand, "float32"))
+        node.left = self.widen_half(node.left)
+        node.right = self.widen_half(node.right)
         return node
 
+    def widen_half(self, operand: ast.expr) -> ast.expr:
+        """``operand``, cast to float32 if it is a half."""
+        try:
+            dtype = type_inference.infer_expr_type(ast.unparse(operand), self._symbols)
+        except Exception:
+            return operand
+        return _dace_cast(operand, "float32") if dtype == dace.float16 else operand
 
-def _cast_half_operands(sdfg: dace.SDFG, needle: str, make_caster) -> None:
+
+def _cast_half_operands(
+    sdfg: dace.SDFG,
+    needle: str,
+    make_caster: Callable[[dict[str, dace.dtypes.typeclass]], ast.NodeTransformer],
+) -> None:
     for state in sdfg.states():
         for node in state.nodes():
             if not (
@@ -1174,7 +1254,7 @@ def _declare_interstate_symbols(sdfgs: list[dace.SDFG]) -> None:
 
 # Whether *dtype* is strictly wider than double under *rules* (e.g. MPFR).
 def _widens_double(
-    dtype: dace.dtypes.typeclass, rules: dict[frozenset, dace.dtypes.typeclass]
+    dtype: dace.dtypes.typeclass, rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass]
 ) -> bool:
     if _types_equal(dtype, dace.float64):
         return False
@@ -1386,206 +1466,61 @@ def _add_symbol_classes(
                             link(_sym(sd, name), out)
 
 
-# Main entry point to change and propagate fp types through an SDFG.
-def change_and_propagate_fp_types(
-    sdfg: dace.SDFG,
-    initial_types: dict[str, dace.dtypes.typeclass],
-    promotion_rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass]
-    | None = None,
-    constant_type: dace.dtypes.typeclass | None = None,
-    report: bool = False,
-    preserve_interface: bool = True,
-    storage_only: bool = False,
-) -> None:
-    """Retarget the floating-point types of ``sdfg``: pin ``initial_types`` (top-level array name ->
-    type), propagate them through the dataflow under ``promotion_rules`` and insert the casts the result
-    needs.
+# The StorageOnly type inside *dtype* (itself or behind pointers), if any.
+def find_storage_only(dtype: Any) -> StorageOnly | None:
+    while isinstance(dtype, dace.dtypes.pointer):
+        dtype = dtype.base_type
+    return dtype if isinstance(dtype, StorageOnly) else None
 
-    With ``preserve_interface`` (the default) a non-transient array of the root SDFG whose type changed
-    keeps its type for the caller: the program works on a transient ``fp_casted_<name>_<type>`` copied
-    in at the start and out at the end. Without it the argument itself takes the new type, and the
-    caller passes (and reads back) data of that type.
 
-    With ``storage_only`` only the pinned containers change type: nothing propagates, and every
-    tasklet computes at the join of the types its inputs had before the pass. A value stored in a
-    pinned container is converted on store and widened back on load, e.g. pinning the fp64 inputs to
-    fp16 keeps every operation in fp64 and only rounds the stored data.
-    """
-
-    # Use default promotion rules if none are provided.
-    rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
-
-    if isinstance(constant_type, StorageFloat):
+# Final invariant: a storage-only type is storage, never a computation type, so none may
+# survive lowering. Every level is checked -- descriptors, constants, symbols and
+# node connectors (pointer element types included) -- because a leftover StorageOnly
+# would fail late in C++ codegen, or worse, compute at the narrow storage type.
+def check_no_storage_only_left(sdfgs: list[dace.SDFG]) -> None:
+    def reject(where: str, dtype: dace.dtypes.typeclass) -> None:
         raise ValueError(
-            f"constant_type {constant_type} is a storage-only type; constants must compute"
+            f"storage_only: storage-only type {dtype} survived lowering in {where}; "
+            "the SDFG must only hold its base type"
         )
 
-    sdfgs = _collect_sdfgs(sdfg)
-
-    _declare_interstate_symbols(sdfgs)
-
-    # Optionally give the constants of the computation a fixed precision.
-    initial_types = dict(initial_types)
-    literal_tasklets: set[int] = set()
-    widens = constant_type is not None and _widens_double(constant_type, rules)
-    constant_symbols: set[str] = set()
-    if constant_type is not None:
-        if not widens:
-            constant_symbols = _lower_interface_symbols(sdfg, constant_type)
-            for name in _constant_scalars(sdfg):
-                initial_types.setdefault(name, constant_type)
-        _cast_float_constants(sdfgs, constant_type)
-        literal_tasklets = _tasklets_with_literals(sdfgs)
-        for sd in sdfgs:
-            for desc, _value in sd.constants_prop.values():
-                if _is_fp(getattr(desc, "dtype", None)):
-                    desc.dtype = constant_type
-
-    # Unify the two sides of every NestedSDFG boundary, then resolve classes.
-    uf = _unify_nested_boundaries(sdfgs)
-    _unify_views(sdfgs, uf)
-    members, original_types = _class_types(sdfgs, uf)
-
-    # Resolve pins (top-level array names) to classes.
-    pins: dict[QKey, dace.dtypes.typeclass] = {}
-    for name, dtype in initial_types.items():
-        if name not in sdfg.arrays:
-            raise ValueError(
-                f"Pinned array {name!r} not found in the top-level SDFG "
-                f"{sdfg.name!r} (nested-only arrays cannot be pinned directly)"
-            )
-        if not _is_fp(sdfg.arrays[name].dtype):
-            raise ValueError(f"Pinned array {name!r} is not a floating-point array")
-        if not _is_fp(dtype):
-            raise ValueError(
-                f"Pinned type {dtype} for array {name!r} is not a floating-point type"
-            )
-        if isinstance(dtype, StorageFloat) and not storage_only:
-            raise ValueError(
-                f"Pinned type {dtype} for array {name!r} is a storage-only type; "
-                "pass storage_only=True"
-            )
-        rep = uf.find((id(sdfg), name))
-        if rep in pins and not _types_equal(pins[rep], dtype):
-            raise ValueError(
-                f"Conflicting pins for arrays sharing a NestedSDFG boundary "
-                f"(class of {name!r}): {pins[rep]} vs {dtype}"
-            )
-        pins[rep] = dtype
-
-    original_nontransients: dict[str, dace.dtypes.typeclass] = {
-        name: desc.dtype for name, desc in sdfg.arrays.items() if not desc.transient
-    }
-
-    # Build the array-level dataflow graph and solve the precision fixed point.
-    producers, consumers = _build_dataflow(sdfgs, uf)
-    if constant_type is not None:
-        members[_LITERAL] = []
-        original_types[_LITERAL] = constant_type
-        pins[_LITERAL] = constant_type
-        _add_constant_sources(
-            sdfgs, uf, literal_tasklets, original_types, producers, consumers
-        )
-    _add_symbol_classes(
-        sdfgs,
-        uf,
-        members,
-        original_types,
-        producers,
-        consumers,
-        literal=constant_type is not None,
-    )
-    # Symbols with a fixed type: the interface (the caller passes it) and its
-    # copies at the constant type keep their declared type; with a constant type
-    # wider than double (a reference) every other float symbol takes it.
-    fixed = set(map(str, sdfg.free_symbols)) | constant_symbols
     for sd in sdfgs:
+        for name, desc in sd.arrays.items():
+            leftover = find_storage_only(desc.dtype)
+            if leftover is not None:
+                reject(f"descriptor {name!r} of SDFG {sd.name!r}", leftover)
+        for name, (desc, _value) in sd.constants_prop.items():
+            leftover = find_storage_only(desc) or find_storage_only(desc.dtype)
+            if leftover is not None:
+                reject(f"constant {name!r} of SDFG {sd.name!r}", leftover)
         for name, stype in sd.symbols.items():
-            if not _is_fp(stype):
-                continue
-            if sd is sdfg and name in fixed:
-                pins[_sym(sd, name)] = stype
-            elif widens:
-                pins[_sym(sd, name)] = constant_type
+            leftover = find_storage_only(stype)
+            if leftover is not None:
+                reject(f"symbol {name!r} of SDFG {sd.name!r}", leftover)
+        for state in sd.states():
+            for node in state.nodes():
+                for direction, connectors in (
+                    ("in", node.in_connectors),
+                    ("out", node.out_connectors),
+                ):
+                    for conn, ctype in (connectors or {}).items():
+                        leftover = find_storage_only(ctype)
+                        if leftover is not None:
+                            reject(
+                                f"{direction} connector {conn!r} of {node.label!r} in "
+                                f"state {state.label!r} of SDFG {sd.name!r}",
+                                leftover,
+                            )
 
-    if storage_only:
-        inferred = {rep: pins.get(rep, original_types[rep]) for rep in members}
-    else:
-        inferred = _infer_types(
-            members,
-            producers,
-            consumers,
-            pins,
-            original_types,
-            rules,
-        )
 
-    # Optional report, with level-qualified names (the root level stays unqualified).
-    if report:
-        report_orig: dict[str, dace.dtypes.typeclass] = {}
-        report_final: dict[str, dace.dtypes.typeclass] = {}
-        for i, sd in enumerate(sdfgs):
-            prefix = "" if i == 0 else f"{sd.name}@{i}/"
-            for name, desc in sd.arrays.items():
-                report_orig[prefix + name] = desc.dtype
-                report_final[prefix + name] = inferred[uf.find((id(sd), name))]
-            for name, stype in sd.symbols.items():
-                if _is_fp(stype):
-                    report_orig[f"{prefix}sym:{name}"] = stype
-                    report_final[f"{prefix}sym:{name}"] = inferred[_sym(sd, name)]
-        _print_type_report(report_orig, report_final)
-
-    # Apply inferred dtypes to the symbols, arrays and connectors of every level.
-    for sd in sdfgs:
-        for name, stype in list(sd.symbols.items()):
-            if _is_fp(stype):
-                _set_symbol_type(sd, name, inferred[_sym(sd, name)])
-    _cast_symbol_definitions(sdfgs)
-
-    for sd in sdfgs:
-        level_inferred = {name: inferred[uf.find((id(sd), name))] for name in sd.arrays}
-        level_original = {name: desc.dtype for name, desc in sd.arrays.items()}
-        for name, dtype in level_inferred.items():
-            if sd.arrays[name].dtype != dtype:
-                sd.arrays[name].dtype = dtype
-
-        _apply_connector_types(sd, level_inferred)
-        retyped = {
-            name
-            for name, dtype in level_inferred.items()
-            if not _types_equal(dtype, level_original[name])
-        }
-        if storage_only:
-            _check_storage_only(sd, retyped)
-            _cast_control_flow_reads(sd, retyped, level_original)
-
-        # Give every conversion a node of its own: first the ones a tasklet body
-        # would otherwise hide, then those on edges between differently-typed
-        # containers.
-        _homogenize_tasklet_dtypes(
-            sd,
-            rules,
-            literal_tasklets,
-            constant_type,
-            level_original if storage_only else None,
-            retyped if storage_only else frozenset(),
-        )
-        _insert_edge_casts(sd)
-        _cast_mixed_half_ternaries(sd)
-        _cast_half_powers(sd)
-
-    # Preserve the external interface: non-transient arrays of the *root* SDFG
-    # that changed type are renamed to an internal transient. Nested levels
-    # need no interface preservation: Inner names and connectors are untouched
-    # by the root-level rename.
-    changed_interface = {
-        name
-        for name, orig_dtype in original_nontransients.items()
-        if sdfg.arrays[name].dtype != orig_dtype
-    }
-    if not changed_interface or not preserve_interface:
-        return
-
+# Preserves the external interface of *sdfg*: each non-transient array in
+# *changed_interface* is renamed to an internal transient, and copy maps convert
+# it to and from an original-typed argument at the boundaries.
+def wrap_interface(
+    sdfg: dace.SDFG,
+    changed_interface: set[str],
+    original_nontransients: dict[str, dace.dtypes.typeclass],
+) -> None:
     repl_dict = {
         name: f"fp_casted_{name}_{sdfg.arrays[name].dtype.to_string()}"
         for name in changed_interface
@@ -1643,3 +1578,247 @@ def change_and_propagate_fp_types(
             casted_name,
             sdfg.arrays[casted_name],
         )
+
+
+# Main entry point to change and propagate fp types through an SDFG.
+def change_and_propagate_fp_types(
+    sdfg: dace.SDFG,
+    initial_types: dict[str, dace.dtypes.typeclass],
+    promotion_rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass]
+    | None = None,
+    constant_type: dace.dtypes.typeclass | None = None,
+    report: bool = False,
+    preserve_interface: bool = True,
+    storage_only: bool = False,
+) -> None:
+    """Retarget the floating-point types of ``sdfg``: pin ``initial_types`` (top-level array name ->
+    type), propagate them through the dataflow under ``promotion_rules`` and insert the casts the result
+    needs.
+
+    With ``preserve_interface`` (the default) a non-transient array of the root SDFG whose type changed
+    keeps its type for the caller: the program works on a transient ``fp_casted_<name>_<type>`` copied
+    in at the start and out at the end. Without it the argument itself takes the new type, and the
+    caller passes (and reads back) data of that type.
+
+    With ``storage_only`` only the pinned containers change type: nothing propagates, and every
+    tasklet computes at the join of the types its inputs had before the pass. A value stored in a
+    pinned container is converted on store and widened back on load, e.g. pinning the fp64 inputs to
+    fp16 keeps every operation in fp64 and only rounds the stored data. Pin an array with
+    ``storage_only(<type>)`` to keep its type out of the compute type of the uses that read it.
+
+    ``constant_type`` types the float literals of Python tasklets. A plain type is strong: it joins
+    each operation's type, so ``constant_type=dace.float64`` widens ``0.5 * a`` to fp64. ``weak(<type>)``
+    makes the literals weak: each takes the type of its operation, or ``<type>`` when the operation
+    has no float operand.
+    """
+
+    # Use default promotion rules if none are provided.
+    rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
+
+    if isinstance(constant_type, (StorageFloat, StorageOnly)):
+        raise ValueError(
+            f"constant_type {constant_type} is a storage-only type; constants must compute"
+        )
+    if isinstance(constant_type, Weak) and not _is_fp(constant_type.base):
+        raise ValueError(f"constant_type {constant_type} is not a floating-point type")
+    # Weak literals are typed per operation in _homogenize_tasklet_dtypes; they
+    # pin nothing and take no part in inference.
+    strong_constant = None if isinstance(constant_type, Weak) else constant_type
+
+    sdfgs = _collect_sdfgs(sdfg)
+
+    if not storage_only:
+        for sd in sdfgs:
+            for name, desc in sd.arrays.items():
+                if isinstance(desc.dtype, StorageOnly):
+                    raise ValueError(
+                        f"Array {name!r} in SDFG {sd.name!r} has storage-only type "
+                        f"{desc.dtype}; pass storage_only=True"
+                    )
+
+    _declare_interstate_symbols(sdfgs)
+
+    # Optionally give the constants of the computation a fixed precision.
+    initial_types = dict(initial_types)
+    literal_tasklets: set[int] = set()
+    widens = strong_constant is not None and _widens_double(strong_constant, rules)
+    constant_symbols: set[str] = set()
+    if isinstance(constant_type, Weak):
+        literal_tasklets = _tasklets_with_literals(sdfgs)
+    if strong_constant is not None:
+        if not widens:
+            constant_symbols = _lower_interface_symbols(sdfg, strong_constant)
+            for name in _constant_scalars(sdfg):
+                initial_types.setdefault(name, strong_constant)
+        _cast_float_constants(sdfgs, strong_constant)
+        literal_tasklets = _tasklets_with_literals(sdfgs)
+        for sd in sdfgs:
+            for desc, _value in sd.constants_prop.values():
+                if _is_fp(getattr(desc, "dtype", None)):
+                    desc.dtype = strong_constant
+
+    # Unify the two sides of every NestedSDFG boundary, then resolve classes.
+    uf = _unify_nested_boundaries(sdfgs)
+    _unify_views(sdfgs, uf)
+    members, original_types = _class_types(sdfgs, uf)
+
+    # Resolve pins (top-level array names) to classes.
+    pins: dict[QKey, dace.dtypes.typeclass] = {}
+    for name, dtype in initial_types.items():
+        if name not in sdfg.arrays:
+            raise ValueError(
+                f"Pinned array {name!r} not found in the top-level SDFG "
+                f"{sdfg.name!r} (nested-only arrays cannot be pinned directly)"
+            )
+        if not _is_fp(sdfg.arrays[name].dtype):
+            raise ValueError(f"Pinned array {name!r} is not a floating-point array")
+        if not _is_fp(dtype):
+            raise ValueError(
+                f"Pinned type {dtype} for array {name!r} is not a floating-point type"
+            )
+        if isinstance(dtype, (StorageFloat, StorageOnly)) and not storage_only:
+            raise ValueError(
+                f"Pinned type {dtype} for array {name!r} is a storage-only type; "
+                "pass storage_only=True"
+            )
+        rep = uf.find((id(sdfg), name))
+        if rep in pins and not _types_equal(pins[rep], dtype):
+            raise ValueError(
+                f"Conflicting pins for arrays sharing a NestedSDFG boundary "
+                f"(class of {name!r}): {pins[rep]} vs {dtype}"
+            )
+        pins[rep] = dtype
+
+    original_nontransients: dict[str, dace.dtypes.typeclass] = {
+        name: desc.dtype.base if isinstance(desc.dtype, StorageOnly) else desc.dtype
+        for name, desc in sdfg.arrays.items()
+        if not desc.transient
+    }
+
+    # Build the array-level dataflow graph and solve the precision fixed point.
+    producers, consumers = _build_dataflow(sdfgs, uf)
+    if strong_constant is not None:
+        members[_LITERAL] = []
+        original_types[_LITERAL] = strong_constant
+        pins[_LITERAL] = strong_constant
+        _add_constant_sources(
+            sdfgs, uf, literal_tasklets, original_types, producers, consumers
+        )
+    _add_symbol_classes(
+        sdfgs,
+        uf,
+        members,
+        original_types,
+        producers,
+        consumers,
+        literal=strong_constant is not None,
+    )
+    # Symbols with a fixed type: the interface (the caller passes it) and its
+    # copies at the constant type keep their declared type; with a constant type
+    # wider than double (a reference) every other float symbol takes it.
+    fixed = set(map(str, sdfg.free_symbols)) | constant_symbols
+    for sd in sdfgs:
+        for name, stype in sd.symbols.items():
+            if not _is_fp(stype):
+                continue
+            if sd is sdfg and name in fixed:
+                pins[_sym(sd, name)] = stype
+            elif widens:
+                pins[_sym(sd, name)] = strong_constant
+
+    storage_only_classes: set[QKey] = set()
+    if storage_only:
+        # A storage-only pin is storage: the descriptor takes its base type and the class
+        # contributes no compute type (handled per use in _homogenize_tasklet_dtypes).
+        inferred = {}
+        for rep in members:
+            dtype = pins.get(rep, original_types[rep])
+            if isinstance(dtype, StorageOnly):
+                storage_only_classes.add(rep)
+                dtype = dtype.base
+            inferred[rep] = dtype
+    else:
+        inferred = _infer_types(
+            members,
+            producers,
+            consumers,
+            pins,
+            original_types,
+            rules,
+        )
+
+    # Containers of storage-only classes, per SDFG level: they never join into a
+    # use's compute type.
+    storage_only_names: dict[int, set[str]] = {
+        id(sd): {name for name in sd.arrays if uf.find((id(sd), name)) in storage_only_classes}
+        for sd in sdfgs
+    }
+
+    # Optional report, with level-qualified names (the root level stays unqualified).
+    if report:
+        report_orig: dict[str, dace.dtypes.typeclass] = {}
+        report_final: dict[str, dace.dtypes.typeclass] = {}
+        for i, sd in enumerate(sdfgs):
+            prefix = "" if i == 0 else f"{sd.name}@{i}/"
+            for name, desc in sd.arrays.items():
+                report_orig[prefix + name] = desc.dtype
+                report_final[prefix + name] = inferred[uf.find((id(sd), name))]
+            for name, stype in sd.symbols.items():
+                if _is_fp(stype):
+                    report_orig[f"{prefix}sym:{name}"] = stype
+                    report_final[f"{prefix}sym:{name}"] = inferred[_sym(sd, name)]
+        _print_type_report(report_orig, report_final)
+
+    # Apply inferred dtypes to the symbols, arrays and connectors of every level.
+    for sd in sdfgs:
+        for name, stype in list(sd.symbols.items()):
+            if _is_fp(stype):
+                _set_symbol_type(sd, name, inferred[_sym(sd, name)])
+    _cast_symbol_definitions(sdfgs)
+
+    for sd in sdfgs:
+        level_inferred = {name: inferred[uf.find((id(sd), name))] for name in sd.arrays}
+        level_original = {name: desc.dtype for name, desc in sd.arrays.items()}
+        for name, dtype in level_inferred.items():
+            if sd.arrays[name].dtype != dtype:
+                sd.arrays[name].dtype = dtype
+
+        _apply_connector_types(sd, level_inferred)
+        retyped = {
+            name
+            for name, dtype in level_inferred.items()
+            if not _types_equal(dtype, level_original[name])
+        }
+        if storage_only:
+            _check_storage_only(sd, retyped)
+            _cast_control_flow_reads(sd, retyped, level_original)
+
+        # Give every conversion a node of its own: first the ones a tasklet body
+        # would otherwise hide, then those on edges between differently-typed
+        # containers.
+        _homogenize_tasklet_dtypes(
+            sd,
+            rules,
+            literal_tasklets,
+            constant_type,
+            level_original if storage_only else None,
+            retyped if storage_only else frozenset(),
+            storage_only_names[id(sd)] if storage_only else frozenset(),
+        )
+        _insert_edge_casts(sd)
+        _cast_mixed_half_ternaries(sd)
+        _cast_half_powers(sd)
+
+    # Preserve the external interface: non-transient arrays of the *root* SDFG
+    # that changed type are renamed to an internal transient. Nested levels
+    # need no interface preservation: Inner names and connectors are untouched
+    # by the root-level rename.
+    changed_interface = {
+        name
+        for name, orig_dtype in original_nontransients.items()
+        if sdfg.arrays[name].dtype != orig_dtype
+    }
+    if changed_interface and preserve_interface:
+        wrap_interface(sdfg, changed_interface, original_nontransients)
+
+    check_no_storage_only_left(sdfgs)

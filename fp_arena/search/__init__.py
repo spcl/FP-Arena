@@ -26,15 +26,15 @@ from fp_arena.search.results import (
     Metric,
     PerfResult,
     PerturbationResult,
+    SearchCandidate,
+    SearchEvaluation,
+    SearchFailure,
+    SearchResult,
 )
 from fp_arena.search.retarget import candidate_fp_arrays
 from fp_arena.search.runner import run_error, run_performance, run_perturbation
 from fp_arena.search.screening import Screening, screen
 from fp_arena.search.search import (
-    SearchCandidate,
-    SearchEvaluation,
-    SearchFailure,
-    SearchResult,
     SelectionSearchConfig,
     format_search,
     run_search,

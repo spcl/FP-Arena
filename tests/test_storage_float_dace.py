@@ -1,4 +1,6 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe annotations name symbols (dace.float64[N]): valid DaCe, not type expressions.
+# pyright: reportInvalidTypeForm=false
 """Storage floats in DaCe: the C++ template against the numpy reference, and storage-only retyping."""
 
 import pickle
@@ -6,9 +8,11 @@ import pickle
 import dace
 import numpy as np
 import pytest
+from dace.sdfg.nodes import full_class_path
 
 import fp_arena
 from fp_arena import StorageFormat, change_and_propagate_fp_types, storage_float
+from fp_arena.search import registry
 from fp_arena.storage import decode, encode, quantize
 
 FORMATS = [
@@ -24,7 +28,7 @@ FORMATS = [
 ]
 
 
-def _codec_sdfg(fmt: StorageFormat, src, n: int, suffix: str = "") -> dace.SDFG:
+def _codec_sdfg(fmt: StorageFormat, src: dace.dtypes.typeclass, n: int, suffix: str = "") -> dace.SDFG:
     """``S[i] = sfloat(X[i])`` (raw bits out) and ``D[i] = double(B[i])`` (raw bits in)."""
     tc = storage_float(fmt.e, fmt.m, fmt.signed)
     # Every SDFG gets its own name: same-named SDFGs share a build folder.
@@ -75,7 +79,7 @@ def _inputs(fmt: StorageFormat) -> np.ndarray:
 
 
 @pytest.mark.parametrize("fmt", FORMATS, ids=lambda f: f.key)
-def test_cpp_matches_reference(fmt):
+def test_cpp_matches_reference(fmt: StorageFormat) -> None:
     xs = _inputs(fmt)
     bits = (
         np.arange(1 << fmt.total_bits).astype(fmt.storage_dtype)
@@ -93,7 +97,7 @@ def test_cpp_matches_reference(fmt):
 
 
 @pytest.mark.parametrize("fmt", [StorageFormat(5, 2), StorageFormat(8, 7)], ids=lambda f: f.key)
-def test_cpp_float_input(fmt):
+def test_cpp_float_input(fmt: StorageFormat) -> None:
     """The float32 constructor (a float path, or via double) rounds once, like the reference."""
     xs = _inputs(fmt).astype(np.float32)
     n = len(xs)
@@ -106,7 +110,7 @@ def test_cpp_float_input(fmt):
 
 def _product_sdfg(n: int, name: str) -> dace.SDFG:
     @dace.program
-    def product(A: dace.float64[n], B: dace.float64[n], C: dace.float64[n]):
+    def product(A: dace.float64[n], B: dace.float64[n], C: dace.float64[n]) -> None:
         T = np.ndarray([n], dace.float64)
         T[:] = A * B
         C[:] = T
@@ -116,7 +120,7 @@ def _product_sdfg(n: int, name: str) -> dace.SDFG:
     return sdfg
 
 
-def test_storage_only_computes_at_the_original_type():
+def test_storage_only_computes_at_the_original_type() -> None:
     n = 64
     sdfg = _product_sdfg(n, "product_storage_only")
     e5m2 = fp_arena.sfloat_e5m2
@@ -133,7 +137,7 @@ def test_storage_only_computes_at_the_original_type():
     np.testing.assert_array_equal(C, quantize(A, fmt) * quantize(B, fmt))
 
 
-def test_storage_only_rounds_stores_without_preserving_the_interface():
+def test_storage_only_rounds_stores_without_preserving_the_interface() -> None:
     n = 64
     sdfg = _product_sdfg(n, "product_raw_bits")
     tc = storage_float(4, 3)
@@ -146,11 +150,11 @@ def test_storage_only_rounds_stores_without_preserving_the_interface():
     np.testing.assert_array_equal(C, encode(A * B, tc.format))
 
 
-def test_storage_only_with_float32_original_computes_in_float32():
+def test_storage_only_with_float32_original_computes_in_float32() -> None:
     n = 32
 
     @dace.program
-    def scale(A: dace.float32[n], C: dace.float32[n]):
+    def scale(A: dace.float32[n], C: dace.float32[n]) -> None:
         C[:] = A * np.float32(3.0)
 
     sdfg = scale.to_sdfg(simplify=True)
@@ -162,11 +166,11 @@ def test_storage_only_with_float32_original_computes_in_float32():
     np.testing.assert_array_equal(C, quantize(A, tc.format).astype(np.float32) * np.float32(3.0))
 
 
-def test_storage_only_mixed_with_fp64_scalars_and_literals():
+def test_storage_only_mixed_with_fp64_scalars_and_literals() -> None:
     n = 16
 
     @dace.program
-    def axpy(A: dace.float64[n], C: dace.float64[n], alpha: dace.float64):
+    def axpy(A: dace.float64[n], C: dace.float64[n], alpha: dace.float64) -> None:
         C[:] = alpha * A + 0.1
 
     sdfg = axpy.to_sdfg(simplify=True)
@@ -178,11 +182,11 @@ def test_storage_only_mixed_with_fp64_scalars_and_literals():
     np.testing.assert_array_equal(C, 1.7 * quantize(A, tc.format) + 0.1)
 
 
-def test_storage_only_float16_original_casts_through_double():
+def test_storage_only_float16_original_casts_through_double() -> None:
     n = 16
 
     @dace.program
-    def double_it(A: dace.float16[n], C: dace.float16[n]):
+    def double_it(A: dace.float16[n], C: dace.float16[n]) -> None:
         C[:] = A + A
 
     sdfg = double_it.to_sdfg(simplify=True)
@@ -195,7 +199,7 @@ def test_storage_only_float16_original_casts_through_double():
     np.testing.assert_array_equal(C, q + q)
 
 
-def test_storage_only_interstate_read_is_decoded():
+def test_storage_only_interstate_read_is_decoded() -> None:
     n = 8
     sdfg = dace.SDFG("interstate_read")
     sdfg.add_array("A", [n], dace.float64)
@@ -217,7 +221,7 @@ def test_storage_only_interstate_read_is_decoded():
     assert C[0] == 2 * quantize(A[2], tc.format)
 
 
-def test_storage_float_requires_storage_only():
+def test_storage_float_requires_storage_only() -> None:
     sdfg = _product_sdfg(8, "product_requires_storage_only")
     with pytest.raises(ValueError, match="storage-only"):
         change_and_propagate_fp_types(sdfg, {"A": fp_arena.sfloat_e5m2})
@@ -225,11 +229,11 @@ def test_storage_float_requires_storage_only():
         change_and_propagate_fp_types(_product_sdfg(8, "product_constant_type"), {}, constant_type=fp_arena.sfloat_e5m2)
 
 
-def test_storage_only_missing_promotion_rule_raises():
+def test_storage_only_missing_promotion_rule_raises() -> None:
     n = 8
 
     @dace.program
-    def mixed(A: dace.float64[n], B: dace.float32[n], C: dace.float64[n]):
+    def mixed(A: dace.float64[n], B: dace.float32[n], C: dace.float64[n]) -> None:
         C[:] = A * B
 
     sdfg = mixed.to_sdfg(simplify=True)
@@ -239,11 +243,11 @@ def test_storage_only_missing_promotion_rule_raises():
         )
 
 
-def test_storage_only_integer_store():
+def test_storage_only_integer_store() -> None:
     n = 8
 
     @dace.program
-    def iota(C: dace.float64[n]):
+    def iota(C: dace.float64[n]) -> None:
         for i in dace.map[0:n]:
             C[i] = i
 
@@ -255,7 +259,7 @@ def test_storage_only_integer_store():
     np.testing.assert_array_equal(C, quantize(np.arange(n), tc.format))
 
 
-def test_typeclass_identity_serialization_and_pickle():
+def test_typeclass_identity_serialization_and_pickle() -> None:
     tc = storage_float(5, 2)
     assert tc is fp_arena.sfloat_e5m2 is dace.sfloat_e5m2
     assert storage_float(3, 4, signed=False).ctype == "fp_arena::storage_float<3, 4, false>"
@@ -271,26 +275,24 @@ def test_typeclass_identity_serialization_and_pickle():
     assert clone.arrays["fp_casted_A_sfloat_e5m2"].dtype is tc
 
 
-def test_registry_keys():
-    from fp_arena.search import registry
-
+def test_registry_keys() -> None:
     assert registry.to_typeclass("e5m2") is fp_arena.sfloat_e5m2
     assert registry.to_typeclass("e3m4u") is storage_float(3, 4, False)
     assert registry.key_of(storage_float(10, 40)) == "e10m40"
     assert registry.is_storage("e5m2") and not registry.is_storage("fp16")
 
 
-def test_storage_only_keeps_default_compiler_flags():
+def test_storage_only_keeps_default_compiler_flags() -> None:
     sdfg = _product_sdfg(8, "product_flags")
     change_and_propagate_fp_types(sdfg, {"A": fp_arena.sfloat_e5m2}, storage_only=True)
     envs = fp_arena.required_environments(sdfg)
-    assert fp_arena.FPArenaStorage.full_class_path() in envs
-    assert fp_arena.FPArenaSR.full_class_path() not in envs
+    assert full_class_path(fp_arena.FPArenaStorage) in envs
+    assert full_class_path(fp_arena.FPArenaSR) not in envs
     assert not fp_arena.needs_precise_math(sdfg)
 
 
 @pytest.mark.gpu
-def test_cpp_matches_reference_on_gpu():
+def test_cpp_matches_reference_on_gpu() -> None:
     fmt = StorageFormat(5, 2)
     xs = _inputs(fmt)
     bits = np.resize(np.arange(256).astype(np.uint8), len(xs)).copy()

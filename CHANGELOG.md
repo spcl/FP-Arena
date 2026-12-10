@@ -14,6 +14,13 @@
   compared.
 - `fp_arena.storage`: `StorageFormat`, and numpy `encode` / `decode` / `quantize` for storage float bits.
 - Search keys `e<E>m<M>` (and `e<E>m<M>u` without a sign bit) for storage-only experiments.
+- Storage-only types: `fp_arena.storage_only(<type>)` (class `StorageOnly`) marks a pinned array as storage only.
+  With `change_and_propagate_fp_types(..., storage_only=True)` the array is stored as the base type and every use
+  computes at the join of the other inputs (or at the site's original type), so a value can be kept narrow while
+  all arithmetic runs wide. A storage-only pin without `storage_only=True` is rejected.
+- Weak literals: `constant_type=fp_arena.weak(<type>)` (class `Weak`) makes every float literal take the type of
+  the operation it appears in, as JAX's weak types do: `0.5 * a` is fp16 for fp16 `a` and fp64 for fp64 `a`. A
+  literal with no float operand takes the base type. A strong `constant_type` still widens the operation.
 
 ### Changed
 

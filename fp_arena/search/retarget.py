@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import copy
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import dace
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
@@ -29,6 +29,7 @@ from fp_arena.search.config import (
     SCALARS_KEY,
     ExperimentConfig,
     PrecisionMap,
+    PromotionRules,
 )
 from fp_arena.search.instruction_mix import embed_ptx
 from fp_arena.transformations.change_and_propagate_fp_types import (
@@ -127,7 +128,7 @@ def _validate_pins(sdfg: dace.SDFG, pin_map: PrecisionMap) -> None:
 def apply_precision(
     sdfg: dace.SDFG,
     pin_map: PrecisionMap,
-    promotion_rules,
+    promotion_rules: PromotionRules | None,
     storage_only: bool = False,
 ) -> None:
     """
@@ -153,7 +154,11 @@ def apply_precision(
     )
 
 
-def apply_reference(sdfg: dace.SDFG, reference, promotion_rules) -> None:
+def apply_reference(
+    sdfg: dace.SDFG,
+    reference: str | dict[str, str],
+    promotion_rules: PromotionRules | None,
+) -> None:
     """
     Lower ``sdfg`` in place to the reference precision (a single key for every fp array, or a per-array ``{name: key}`` map).
 
@@ -176,7 +181,7 @@ _GPU_STORAGE = (
 )
 
 
-def _transfer_direction(sdfg: dace.SDFG, state) -> str | None:
+def _transfer_direction(sdfg: dace.SDFG, state: dace.SDFGState) -> str | None:
     """``"h2d"``/``"d2h"`` if ``state`` copies across the host/device boundary, else ``None``."""
     has_host = has_dev = dev_written = host_written = False
     for node in state.data_nodes():
@@ -199,8 +204,10 @@ def _transfer_direction(sdfg: dace.SDFG, state) -> str | None:
 
 def default_gpu_vectorize_config() -> VectorizeConfig:
     """:returns: the config used when ``gpu_vectorize`` is on but no config is given."""
-    return VectorizeConfig(
-        widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL
+    # Both names are bound whenever HAS_VECTORIZATION.
+    return VectorizeConfig(  # pyright: ignore[reportPossiblyUnboundVariable]
+        widths=(2,),
+        remainder_strategy=RemainderStrategy.BRANCHED_TAIL,  # pyright: ignore[reportPossiblyUnboundVariable]
     )
 
 
@@ -220,7 +227,7 @@ def resolve_vectorize_config(
     return gpu_vectorize_config or default_gpu_vectorize_config()
 
 
-def _set_gpu_block_size(sdfg: dace.SDFG, gpu_block_size: list[int]) -> None:
+def _set_gpu_block_size(sdfg: dace.SDFG, gpu_block_size: Sequence[int]) -> None:
     """
     Set ``gpu_block_size`` on every GPU kernel map of ``sdfg``.
     """
@@ -240,7 +247,7 @@ def _set_gpu_block_size(sdfg: dace.SDFG, gpu_block_size: list[int]) -> None:
 def apply_target(
     sdfg: dace.SDFG,
     target: str,
-    gpu_block_size: list[int] | None = None,
+    gpu_block_size: Sequence[int] | None = None,
     gpu_vectorize: bool = False,
     gpu_vectorize_config: VectorizeConfig | None = None,
     gpu_offload: Callable[[dace.SDFG], None] | None = None,
@@ -264,7 +271,7 @@ def apply_target(
             sdfg.simplify()
         config = resolve_vectorize_config(target, gpu_vectorize, gpu_vectorize_config)
         if config is not None:
-            VectorizeGPU(config).apply_pass(sdfg, {})
+            VectorizeGPU(config).apply_pass(sdfg, {})  # pyright: ignore[reportPossiblyUnboundVariable]  # config exists only with vectorization
         if gpu_block_size is not None:
             _set_gpu_block_size(sdfg, gpu_block_size)
         return
