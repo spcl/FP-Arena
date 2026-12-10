@@ -26,12 +26,12 @@ from tqdm.auto import tqdm
 
 from fp_arena.dtypes import (
     StorageFloat,
+    StorageOnly,
     Weak,
     float16sr,
     float32sr,
     float64sr,
     mpfr,
-    weak,
 )
 
 # Default promotion rules for the standard float/SR types.
@@ -66,7 +66,7 @@ QKey = tuple[int, str]
 def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
     if tc is None:
         return False
-    if isinstance(tc, Weak):
+    if isinstance(tc, StorageOnly):
         return _is_fp(tc.base)
     if isinstance(tc, (dace.mpfr, StorageFloat)):
         return True
@@ -97,12 +97,12 @@ def _promote(
         t1 = t1.compute_typeclass
     if isinstance(t2, StorageFloat):
         t2 = t2.compute_typeclass
-    # A weak type is storage-only: it is the identity of the join, so the strong
-    # side decides; two weak types join their bases.
-    if isinstance(t1, Weak) or isinstance(t2, Weak):
-        if isinstance(t1, Weak) and isinstance(t2, Weak):
-            return weak(_promote(t1.base, t2.base, rules))
-        return t2 if isinstance(t1, Weak) else t1
+    # A storage-only type only stores: it is the identity of the join, so the strong
+    # side decides; two storage-only types join their bases.
+    if isinstance(t1, StorageOnly) or isinstance(t2, StorageOnly):
+        if isinstance(t1, StorageOnly) and isinstance(t2, StorageOnly):
+            return StorageOnly(_promote(t1.base, t2.base, rules))
+        return t2 if isinstance(t1, StorageOnly) else t1
     if t1 == t2:
         return t1
     key = frozenset({t1, t2})
@@ -518,10 +518,10 @@ def _input_join(
 ) -> dace.dtypes.typeclass | None:
     """With ``strict`` a missing promotion rule raises instead of giving ``None``.
 
-    A container in *storage_types* is a weak storage type: it contributes no compute
+    A container in *storage_types* has a storage-only type: it contributes no compute
     type, so the use computes at the join of the other inputs, or at the join of all
     inputs (the site's original type) when there is no other input. If that fallback
-    join is itself weak (or empty), the use has no representable compute type and a
+    join is itself storage-only (or empty), the use has no representable compute type and a
     ``ValueError`` is raised rather than computing at the storage type.
     """
     inputs = [
@@ -545,19 +545,19 @@ def _input_join(
         return result
 
     strong = join([t for name, t in inputs if name not in storage_types] + symbols)
-    if strong is not None and not isinstance(strong, Weak):
+    if strong is not None and not isinstance(strong, StorageOnly):
         return strong
     if not any(name in storage_types for name, _ in inputs):
-        # No weak input: nothing determines a compute type (e.g. an integer-only
+        # No storage-only input: nothing determines a compute type (e.g. an integer-only
         # tasklet), so leave the use alone as before.
         return None
-    # The use reads weak storage and nothing strong. Joining the pre-pass
-    # originals would only give the Weak back, and unwrapping it to its base
+    # The use reads storage-only data and nothing strong. Joining the pre-pass
+    # originals would only give the StorageOnly back, and unwrapping it to its base
     # would silently compute at the storage type: reject instead.
     fallback = join([t for _, t in inputs] + symbols)
-    if fallback is None or isinstance(fallback, Weak):
+    if fallback is None or isinstance(fallback, StorageOnly):
         raise ValueError(
-            "the use reads only weak storage types and no strong input determines "
+            "the use reads only storage-only types and no strong input determines "
             "its compute type"
         )
     return fallback
@@ -628,12 +628,12 @@ def _cast_reads_in_expr(
     if not reads:
         return expr
     # Decoding to the original type is only possible when it is a compute type:
-    # for a container that was already weak there is none, and casting to its
+    # for a container that was already storage-only there is none, and casting to its
     # base would silently compute at the storage type.
-    weak_reads = {name for name in reads if isinstance(original[name], Weak)}
-    if weak_reads:
+    storage_only_reads = {name for name in reads if isinstance(original[name], StorageOnly)}
+    if storage_only_reads:
         raise ValueError(
-            f"storage_only: control flow reads weak container(s) {sorted(weak_reads)}; "
+            f"storage_only: control flow reads storage-only container(s) {sorted(storage_only_reads)}; "
             "no strong compute type is available to decode them"
         )
 
@@ -775,9 +775,12 @@ def _homogenize_tasklet_dtypes(
                     f"storage_only: {node.label!r} reads or writes {sorted(touched)} but its "
                     f"compute type cannot be determined: {err}"
                 ) from err
-            # The tasklet's literals take part in the operation at the
-            # constant type too (see _add_constant_sources).
-            if join is not None and id(node) in constant_tasklets:
+            if id(node) in constant_tasklets and isinstance(constant_type, Weak):
+                # Weak literals take the operation's type and never widen it.
+                _cast_tasklet_literals(node, constant_type.base if join is None else join)
+            elif join is not None and id(node) in constant_tasklets:
+                # The tasklet's literals take part in the operation at the
+                # constant type too (see _add_constant_sources).
                 join = _promote(join, constant_type, rules)
             if join is None or _has_bulk_fp_connector(state, node, sdfg):
                 continue
@@ -1092,21 +1095,21 @@ class _FloatConstantCaster(ast.NodeTransformer):
         return _dace_cast(node, self._typename)
 
 
+# Casts the float literals in the body of *node*, if a Python tasklet, to *dtype*.
+def _cast_tasklet_literals(node: nodes.Node, dtype: dace.dtypes.typeclass) -> None:
+    if not (isinstance(node, nodes.Tasklet) and node.language == dace.Language.Python):
+        return
+    caster = _FloatConstantCaster(dtype.to_string())
+    tree = ast.fix_missing_locations(caster.visit(ast.parse(node.code.as_string)))
+    node.code = CodeBlock(ast.unparse(tree), dace.Language.Python)
+
+
 # Casts all float literals in Python tasklet bodies to *dtype*.
 def _cast_float_constants(sdfgs: list[dace.SDFG], dtype: dace.dtypes.typeclass) -> None:
-    caster = _FloatConstantCaster(dtype.to_string())
     for sd in sdfgs:
         for state in sd.states():
             for node in state.nodes():
-                if not (
-                    isinstance(node, nodes.Tasklet)
-                    and node.language == dace.Language.Python
-                ):
-                    continue
-                tree = ast.fix_missing_locations(
-                    caster.visit(ast.parse(node.code.as_string))
-                )
-                node.code = CodeBlock(ast.unparse(tree), dace.Language.Python)
+                _cast_tasklet_literals(node, dtype)
 
 
 # ``k ? half : double`` is ambiguous in C++ (a half converts to and from every
@@ -1463,35 +1466,35 @@ def _add_symbol_classes(
                             link(_sym(sd, name), out)
 
 
-# The Weak type inside *dtype* (itself or behind pointers), if any.
-def find_weak(dtype: Any) -> Weak | None:
+# The StorageOnly type inside *dtype* (itself or behind pointers), if any.
+def find_storage_only(dtype: Any) -> StorageOnly | None:
     while isinstance(dtype, dace.dtypes.pointer):
         dtype = dtype.base_type
-    return dtype if isinstance(dtype, Weak) else None
+    return dtype if isinstance(dtype, StorageOnly) else None
 
 
-# Final invariant: a weak type is storage, never a computation type, so none may
+# Final invariant: a storage-only type is storage, never a computation type, so none may
 # survive lowering. Every level is checked -- descriptors, constants, symbols and
-# node connectors (pointer element types included) -- because a leftover Weak
+# node connectors (pointer element types included) -- because a leftover StorageOnly
 # would fail late in C++ codegen, or worse, compute at the narrow storage type.
-def check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
+def check_no_storage_only_left(sdfgs: list[dace.SDFG]) -> None:
     def reject(where: str, dtype: dace.dtypes.typeclass) -> None:
         raise ValueError(
-            f"storage_only: weak type {dtype} survived lowering in {where}; "
+            f"storage_only: storage-only type {dtype} survived lowering in {where}; "
             "the SDFG must only hold its base type"
         )
 
     for sd in sdfgs:
         for name, desc in sd.arrays.items():
-            leftover = find_weak(desc.dtype)
+            leftover = find_storage_only(desc.dtype)
             if leftover is not None:
                 reject(f"descriptor {name!r} of SDFG {sd.name!r}", leftover)
         for name, (desc, _value) in sd.constants_prop.items():
-            leftover = find_weak(desc) or find_weak(desc.dtype)
+            leftover = find_storage_only(desc) or find_storage_only(desc.dtype)
             if leftover is not None:
                 reject(f"constant {name!r} of SDFG {sd.name!r}", leftover)
         for name, stype in sd.symbols.items():
-            leftover = find_weak(stype)
+            leftover = find_storage_only(stype)
             if leftover is not None:
                 reject(f"symbol {name!r} of SDFG {sd.name!r}", leftover)
         for state in sd.states():
@@ -1501,7 +1504,7 @@ def check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
                     ("out", node.out_connectors),
                 ):
                     for conn, ctype in (connectors or {}).items():
-                        leftover = find_weak(ctype)
+                        leftover = find_storage_only(ctype)
                         if leftover is not None:
                             reject(
                                 f"{direction} connector {conn!r} of {node.label!r} in "
@@ -1600,25 +1603,36 @@ def change_and_propagate_fp_types(
     With ``storage_only`` only the pinned containers change type: nothing propagates, and every
     tasklet computes at the join of the types its inputs had before the pass. A value stored in a
     pinned container is converted on store and widened back on load, e.g. pinning the fp64 inputs to
-    fp16 keeps every operation in fp64 and only rounds the stored data.
+    fp16 keeps every operation in fp64 and only rounds the stored data. Pin an array with
+    ``storage_only(<type>)`` to keep its type out of the compute type of the uses that read it.
+
+    ``constant_type`` types the float literals of Python tasklets. A plain type is strong: it joins
+    each operation's type, so ``constant_type=dace.float64`` widens ``0.5 * a`` to fp64. ``weak(<type>)``
+    makes the literals weak: each takes the type of its operation, or ``<type>`` when the operation
+    has no float operand.
     """
 
     # Use default promotion rules if none are provided.
     rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
 
-    if isinstance(constant_type, (StorageFloat, Weak)):
+    if isinstance(constant_type, (StorageFloat, StorageOnly)):
         raise ValueError(
             f"constant_type {constant_type} is a storage-only type; constants must compute"
         )
+    if isinstance(constant_type, Weak) and not _is_fp(constant_type.base):
+        raise ValueError(f"constant_type {constant_type} is not a floating-point type")
+    # Weak literals are typed per operation in _homogenize_tasklet_dtypes; they
+    # pin nothing and take no part in inference.
+    strong_constant = None if isinstance(constant_type, Weak) else constant_type
 
     sdfgs = _collect_sdfgs(sdfg)
 
     if not storage_only:
         for sd in sdfgs:
             for name, desc in sd.arrays.items():
-                if isinstance(desc.dtype, Weak):
+                if isinstance(desc.dtype, StorageOnly):
                     raise ValueError(
-                        f"Array {name!r} in SDFG {sd.name!r} has weak type "
+                        f"Array {name!r} in SDFG {sd.name!r} has storage-only type "
                         f"{desc.dtype}; pass storage_only=True"
                     )
 
@@ -1627,19 +1641,21 @@ def change_and_propagate_fp_types(
     # Optionally give the constants of the computation a fixed precision.
     initial_types = dict(initial_types)
     literal_tasklets: set[int] = set()
-    widens = constant_type is not None and _widens_double(constant_type, rules)
+    widens = strong_constant is not None and _widens_double(strong_constant, rules)
     constant_symbols: set[str] = set()
-    if constant_type is not None:
+    if isinstance(constant_type, Weak):
+        literal_tasklets = _tasklets_with_literals(sdfgs)
+    if strong_constant is not None:
         if not widens:
-            constant_symbols = _lower_interface_symbols(sdfg, constant_type)
+            constant_symbols = _lower_interface_symbols(sdfg, strong_constant)
             for name in _constant_scalars(sdfg):
-                initial_types.setdefault(name, constant_type)
-        _cast_float_constants(sdfgs, constant_type)
+                initial_types.setdefault(name, strong_constant)
+        _cast_float_constants(sdfgs, strong_constant)
         literal_tasklets = _tasklets_with_literals(sdfgs)
         for sd in sdfgs:
             for desc, _value in sd.constants_prop.values():
                 if _is_fp(getattr(desc, "dtype", None)):
-                    desc.dtype = constant_type
+                    desc.dtype = strong_constant
 
     # Unify the two sides of every NestedSDFG boundary, then resolve classes.
     uf = _unify_nested_boundaries(sdfgs)
@@ -1660,7 +1676,7 @@ def change_and_propagate_fp_types(
             raise ValueError(
                 f"Pinned type {dtype} for array {name!r} is not a floating-point type"
             )
-        if isinstance(dtype, (StorageFloat, Weak)) and not storage_only:
+        if isinstance(dtype, (StorageFloat, StorageOnly)) and not storage_only:
             raise ValueError(
                 f"Pinned type {dtype} for array {name!r} is a storage-only type; "
                 "pass storage_only=True"
@@ -1674,17 +1690,17 @@ def change_and_propagate_fp_types(
         pins[rep] = dtype
 
     original_nontransients: dict[str, dace.dtypes.typeclass] = {
-        name: desc.dtype.base if isinstance(desc.dtype, Weak) else desc.dtype
+        name: desc.dtype.base if isinstance(desc.dtype, StorageOnly) else desc.dtype
         for name, desc in sdfg.arrays.items()
         if not desc.transient
     }
 
     # Build the array-level dataflow graph and solve the precision fixed point.
     producers, consumers = _build_dataflow(sdfgs, uf)
-    if constant_type is not None:
+    if strong_constant is not None:
         members[_LITERAL] = []
-        original_types[_LITERAL] = constant_type
-        pins[_LITERAL] = constant_type
+        original_types[_LITERAL] = strong_constant
+        pins[_LITERAL] = strong_constant
         _add_constant_sources(
             sdfgs, uf, literal_tasklets, original_types, producers, consumers
         )
@@ -1695,7 +1711,7 @@ def change_and_propagate_fp_types(
         original_types,
         producers,
         consumers,
-        literal=constant_type is not None,
+        literal=strong_constant is not None,
     )
     # Symbols with a fixed type: the interface (the caller passes it) and its
     # copies at the constant type keep their declared type; with a constant type
@@ -1708,17 +1724,17 @@ def change_and_propagate_fp_types(
             if sd is sdfg and name in fixed:
                 pins[_sym(sd, name)] = stype
             elif widens:
-                pins[_sym(sd, name)] = constant_type
+                pins[_sym(sd, name)] = strong_constant
 
-    weak_classes: set[QKey] = set()
+    storage_only_classes: set[QKey] = set()
     if storage_only:
-        # A weak pin is storage: the descriptor takes its base type and the class
+        # A storage-only pin is storage: the descriptor takes its base type and the class
         # contributes no compute type (handled per use in _homogenize_tasklet_dtypes).
         inferred = {}
         for rep in members:
             dtype = pins.get(rep, original_types[rep])
-            if isinstance(dtype, Weak):
-                weak_classes.add(rep)
+            if isinstance(dtype, StorageOnly):
+                storage_only_classes.add(rep)
                 dtype = dtype.base
             inferred[rep] = dtype
     else:
@@ -1731,10 +1747,10 @@ def change_and_propagate_fp_types(
             rules,
         )
 
-    # Containers of weak storage classes, per SDFG level: they never join into a
+    # Containers of storage-only classes, per SDFG level: they never join into a
     # use's compute type.
-    weak_names: dict[int, set[str]] = {
-        id(sd): {name for name in sd.arrays if uf.find((id(sd), name)) in weak_classes}
+    storage_only_names: dict[int, set[str]] = {
+        id(sd): {name for name in sd.arrays if uf.find((id(sd), name)) in storage_only_classes}
         for sd in sdfgs
     }
 
@@ -1787,7 +1803,7 @@ def change_and_propagate_fp_types(
             constant_type,
             level_original if storage_only else None,
             retyped if storage_only else frozenset(),
-            weak_names[id(sd)] if storage_only else frozenset(),
+            storage_only_names[id(sd)] if storage_only else frozenset(),
         )
         _insert_edge_casts(sd)
         _cast_mixed_half_ternaries(sd)
@@ -1805,4 +1821,4 @@ def change_and_propagate_fp_types(
     if changed_interface and preserve_interface:
         wrap_interface(sdfg, changed_interface, original_nontransients)
 
-    check_no_weak_left(sdfgs)
+    check_no_storage_only_left(sdfgs)

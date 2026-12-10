@@ -223,17 +223,17 @@ STORAGE_FLOAT_PRESETS = {
 }
 
 
-class Weak(typeclass):
-    """Storage-only wrapper around *base*: ``weak(dace.float16)`` stores fp16.
+class StorageOnly(typeclass):
+    """Storage-only wrapper around *base*: ``storage_only(dace.float16)`` stores fp16.
 
-    A weak type is the identity element of the promotion join: ``weak(X) join T == T``
-    for every strong T, and ``weak(X) join weak(Y) == weak(X join Y)``. Its descriptor
+    A storage-only type is the identity element of the promotion join: ``storage_only(X) join T == T``
+    for every strong T, and ``storage_only(X) join storage_only(Y) == storage_only(X join Y)``. Its descriptor
     allocates and copies like ``base``; only the lowering turns it into ``base`` + casts.
     """
 
     def __init__(self, base: typeclass) -> None:
         self.base = base
-        self.typename = f"weak_{base.to_string()}"
+        self.typename = f"storage_only_{base.to_string()}"
 
     @property
     def type(self) -> Any:
@@ -265,16 +265,16 @@ class Weak(typeclass):
         return self.typename
 
     def to_json(self) -> dict[str, Any]:
-        return {"type": "weak", "base": self.base.to_json()}
+        return {"type": "storage_only", "base": self.base.to_json()}
 
     @staticmethod
-    def from_json(json_obj: dict[str, Any], context: Any = None) -> "Weak":
-        if json_obj["type"] != "weak":
-            raise TypeError("Invalid type for Weak")
-        return weak(dace_dtypes.json_to_typeclass(json_obj["base"], context))
+    def from_json(json_obj: dict[str, Any], context: Any = None) -> "StorageOnly":
+        if json_obj["type"] != "storage_only":
+            raise TypeError("Invalid type for StorageOnly")
+        return storage_only(dace_dtypes.json_to_typeclass(json_obj["base"], context))
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, Weak) and self.base == other.base
+        return isinstance(other, StorageOnly) and self.base == other.base
 
     def __ne__(self, other: object) -> bool:
         return not self == other
@@ -285,13 +285,49 @@ class Weak(typeclass):
     def __repr__(self) -> str:
         return f"fp_arena.{self.typename}"
 
-    def __reduce__(self) -> tuple[Callable[[typeclass], "Weak"], tuple[typeclass]]:
-        return (weak, (self.base,))
+    def __reduce__(self) -> tuple[Callable[[typeclass], "StorageOnly"], tuple[typeclass]]:
+        return (storage_only, (self.base,))
+
+
+@functools.cache
+def storage_only(base: typeclass) -> StorageOnly:
+    """The storage-only wrapper of *base*, e.g. ``storage_only(dace.float16)``; cached per base."""
+    return StorageOnly(base)
+
+
+class Weak(typeclass):
+    """Weakly typed float literals: pass ``weak(dace.float64)`` as ``constant_type``.
+
+    A weak literal adopts the type of the operation it appears in, as a Python scalar
+    does in JAX: in ``0.5 * a`` the literal is fp16 when ``a`` is fp16 and fp64 when
+    ``a`` is fp64. It is the identity of the promotion join, so it never widens an
+    operation. A literal with no floating-point operand (``b = 0.5``) takes ``base``.
+    Only literals are weak; an array or symbol cannot take this type.
+    """
+
+    def __init__(self, base: typeclass) -> None:
+        self.base = base
+        self.typename = f"weak_{base.to_string()}"
+
+    def to_string(self) -> str:
+        return self.typename
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Weak) and self.base == other.base
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    def __hash__(self) -> int:
+        return hash(("weak", self.base))
+
+    def __repr__(self) -> str:
+        return f"fp_arena.{self.typename}"
 
 
 @functools.cache
 def weak(base: typeclass) -> Weak:
-    """The storage-only wrapper of *base*, e.g. ``weak(dace.float16)``; cached per base."""
+    """Weak literals falling back to *base*, e.g. ``weak(dace.float64)``; cached per base."""
     return Weak(base)
 
 
@@ -307,7 +343,7 @@ def register() -> dict[str, SRFloat]:
     inject("mpfr", mpfr)
 
     dace_serialize._DACE_SERIALIZE_TYPES.setdefault("StorageFloat", StorageFloat)
-    dace_serialize._DACE_SERIALIZE_TYPES.setdefault("weak", Weak)
+    dace_serialize._DACE_SERIALIZE_TYPES.setdefault("storage_only", StorageOnly)
     for name, tc in STORAGE_FLOAT_PRESETS.items():
         inject(name, tc)
 
