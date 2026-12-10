@@ -29,7 +29,13 @@ CASES = [
     [(i, *case) for i, case in enumerate(CASES)],
     ids=[case[0] for case in CASES],
 )
-def test_half_mixed_tasklet_compiles(index, name, inputs, out_dtype, code):
+def test_half_mixed_tasklet_compiles(
+    index: int,
+    name: str,
+    inputs: dict[str, dace.dtypes.typeclass],
+    out_dtype: dace.dtypes.typeclass,
+    code: str,
+) -> None:
     sdfg = dace.SDFG(f"half_case_{index}")
     state = sdfg.add_state()
     for conn, dtype in {**inputs, "c": out_dtype}.items():

@@ -34,7 +34,7 @@ def _cast_sdfg_without_enable(n: int) -> dace.SDFG:
     return sdfg
 
 
-def test_auto_enable_runs_without_explicit_enable():
+def test_auto_enable_runs_without_explicit_enable() -> None:
     n = 4096
     sdfg = _cast_sdfg_without_enable(n)
     A = np.full(n, 0.5, np.float64)  # exactly representable in float32
@@ -43,7 +43,7 @@ def test_auto_enable_runs_without_explicit_enable():
     assert np.all(C == np.float32(0.5))
 
 
-def test_headers_included_at_codegen_not_compile():
+def test_headers_included_at_codegen_not_compile() -> None:
     # Attaching the environment is a codegen concern: invoking codegen directly
     # (no compile) must already contain the FP-Arena includes, by a path
     # relative to the environment's include root rather than an absolute one.
@@ -53,7 +53,7 @@ def test_headers_included_at_codegen_not_compile():
     assert fp_arena.INCLUDE_DIR not in generated
 
 
-def test_environment_attached_to_code_nodes():
+def test_environment_attached_to_code_nodes() -> None:
     sdfg = _cast_sdfg_without_enable(8)
     assert fp_arena.required_environments(sdfg) == {"fp_arena.environments.FPArenaSR"}
 
@@ -65,14 +65,14 @@ def test_environment_attached_to_code_nodes():
     assert all("fp_arena.environments.FPArenaSR" in n.environments for n in tasklets)
 
 
-def test_mpfr_environment_carries_the_link_flag():
+def test_mpfr_environment_carries_the_link_flag() -> None:
     sdfg = dace.SDFG("mpfr_env")
     sdfg.add_array("A", [8], dace.mpfr(128))
     assert fp_arena.required_environments(sdfg) == {"fp_arena.environments.MPFR"}
     assert fp_arena.MPFR.cmake_libraries == ["mpfr;gmp"]
 
 
-def test_uses_fp_arena_types_detection():
+def test_uses_fp_arena_types_detection() -> None:
     assert fp_arena.uses_fp_arena_types(_cast_sdfg_without_enable(8)) is True
 
     plain = dace.SDFG("plain")
@@ -80,7 +80,7 @@ def test_uses_fp_arena_types_detection():
     assert fp_arena.uses_fp_arena_types(plain) is False
 
 
-def test_disabling_auto_skips_injection():
+def test_disabling_auto_skips_injection() -> None:
     # With auto disabled and no explicit enable, the headers are absent and
     # compilation of an FP-Arena SDFG must fail (unknown type).
     fp_arena.disable_auto_extensions()

@@ -54,6 +54,10 @@ class ErrorStats:
     snr: float
     snr_var: float
 
+    def metric(self, name: str) -> float:
+        """:returns: the value of the metric ``name`` (a field of this class)."""
+        return float(vars(self)[name])
+
 
 def proportional(floor: float, factor: float) -> float:
     """``factor`` times the error, for a metric that is linear in the error."""
@@ -133,6 +137,11 @@ class PerfResult:
     cast_out_times: list[float] = field(default_factory=list)  # output precision cast
     kernel_times: list[float] = field(default_factory=list)  # compute
     seed: int = 0
+
+    def times(self, phase: str) -> list[float]:
+        """:returns: the repetition timings of ``phase`` (``total``, ``kernel``, ...)."""
+        times: list[float] = vars(self)[f"{phase}_times"]
+        return times
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

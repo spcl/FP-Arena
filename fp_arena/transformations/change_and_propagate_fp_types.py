@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict, deque
-from typing import ClassVar
+from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Set as AbstractSet
+from typing import Any, ClassVar
 
 import dace
 import dace.library
@@ -12,6 +14,7 @@ from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, type_inference
 from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     ConditionalBlock,
@@ -32,7 +35,7 @@ from fp_arena.dtypes import (
 )
 
 # Default promotion rules for the standard float/SR types.
-DEFAULT_PROMOTION_RULES: dict[frozenset, dace.dtypes.typeclass] = {
+DEFAULT_PROMOTION_RULES: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass] = {
     # Exact IEEE floats: widen.
     frozenset({dace.float16, dace.float32}): dace.float32,
     frozenset({dace.float16, dace.float64}): dace.float64,
@@ -81,7 +84,7 @@ def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
 def _promote(
     t1: dace.dtypes.typeclass | None,
     t2: dace.dtypes.typeclass | None,
-    rules: dict[frozenset, dace.dtypes.typeclass],
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
 ) -> dace.dtypes.typeclass | None:
     if t1 is None:
         return t2
@@ -125,7 +128,7 @@ def _types_equal(
 
 
 # Returns states using topological_sort, visiting nested regions recursively
-def _states_in_order(cfg: AbstractControlFlowRegion):
+def _states_in_order(cfg: AbstractControlFlowRegion) -> Iterator[SDFGState]:
     if isinstance(cfg, ConditionalBlock):
         # Its branches are not graph nodes (no edges): visit them in branch order.
         for _, branch in cfg.branches:
@@ -337,7 +340,7 @@ def _infer_types(
     consumers: dict[QKey, set[QKey]],
     initial_types: dict[QKey, dace.dtypes.typeclass],
     original_types: dict[QKey, dace.dtypes.typeclass],
-    rules: dict[frozenset, dace.dtypes.typeclass],
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
 ) -> dict[QKey, dace.dtypes.typeclass]:
 
     seeds = {
@@ -508,10 +511,10 @@ def _input_join(
     state: dace.SDFGState,
     node: nodes.Tasklet,
     sdfg: dace.SDFG,
-    rules: dict[frozenset, dace.dtypes.typeclass],
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
     compute_types: dict[str, dace.dtypes.typeclass],
     strict: bool = False,
-    storage_types: frozenset[str] | set[str] = frozenset(),
+    storage_types: AbstractSet[str] = frozenset(),
 ) -> dace.dtypes.typeclass | None:
     """With ``strict`` a missing promotion rule raises instead of giving ``None``.
 
@@ -528,7 +531,7 @@ def _input_join(
     ]
     symbols = [sdfg.symbols[name] for name in _tasklet_symbols(sdfg, node)]
 
-    def join(types) -> dace.dtypes.typeclass | None:
+    def join(types: Iterable[dace.dtypes.typeclass]) -> dace.dtypes.typeclass | None:
         result: dace.dtypes.typeclass | None = None
         for dtype in types:
             if not _is_fp(dtype):
@@ -635,7 +638,7 @@ def _cast_reads_in_expr(
         )
 
     class _Wrap(ast.NodeTransformer):
-        def _cast(self, node, name):
+        def _cast(self, node: ast.expr, name: str) -> ast.Call:
             call = ast.Call(
                 func=ast.Name(id=original[name].to_string(), ctx=ast.Load()),
                 args=[node],
@@ -643,13 +646,13 @@ def _cast_reads_in_expr(
             )
             return ast.copy_location(call, node)
 
-        def visit_Subscript(self, node):
+        def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
             if isinstance(node.value, ast.Name) and node.value.id in retyped:
                 node.slice = self.visit(node.slice)
                 return self._cast(node, node.value.id)
             return self.generic_visit(node)
 
-        def visit_Name(self, node):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
             if node.id in retyped and isinstance(node.ctx, ast.Load):
                 return self._cast(node, node.id)
             return node
@@ -686,7 +689,7 @@ def _cast_control_flow_reads(
             region.init_statement = cast_code(region.init_statement)
             region.update_statement = cast_code(region.update_statement)
         elif isinstance(region, ConditionalBlock):
-            region._branches = [
+            region.branches[:] = [
                 (cast_code(cond), body) for cond, body in region.branches
             ]
 
@@ -695,7 +698,7 @@ def _cast_control_flow_reads(
 def _cast_before(
     state: dace.SDFGState,
     sdfg: dace.SDFG,
-    e,
+    e: MultiConnectorEdge[dace.Memlet],
     dtype: dace.dtypes.typeclass,
 ) -> None:
     src_name = e.data.data
@@ -717,7 +720,7 @@ def _cast_before(
 def _cast_after(
     state: dace.SDFGState,
     sdfg: dace.SDFG,
-    e,
+    e: MultiConnectorEdge[dace.Memlet],
     dtype: dace.dtypes.typeclass,
 ) -> None:
     dst_name = e.data.data
@@ -741,12 +744,12 @@ def _cast_after(
 # from it lives in a cast tasklet.
 def _homogenize_tasklet_dtypes(
     sdfg: dace.SDFG,
-    rules: dict[frozenset, dace.dtypes.typeclass],
-    constant_tasklets: set[int] | frozenset[int] = frozenset(),
+    rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
+    constant_tasklets: AbstractSet[int] = frozenset(),
     constant_type: dace.dtypes.typeclass | None = None,
     compute_types: dict[str, dace.dtypes.typeclass] | None = None,
-    retyped: set[str] | frozenset[str] = frozenset(),
-    storage_types: frozenset[str] | set[str] = frozenset(),
+    retyped: AbstractSet[str] = frozenset(),
+    storage_types: AbstractSet[str] = frozenset(),
 ) -> None:
     compute_types = compute_types or {}
     for state in _states_in_order(sdfg):
@@ -897,7 +900,9 @@ def _insert_edge_casts(sdfg: dace.SDFG) -> None:
                 map_exit.add_in_connector(f"IN_{dst_name}")
                 map_exit.add_out_connector(f"OUT_{dst_name}")
 
-                def _elem_idx(subset, nondegenerate):
+                def _elem_idx(
+                    subset: subsets.Range, nondegenerate: list[tuple[int, Any]]
+                ) -> str:
                     param_of = {d: f"_i{k}" for k, (d, _) in enumerate(nondegenerate)}
                     return ", ".join(
                         f"({rb}) + ({rs})*{param_of[d]}" if d in param_of else f"{rb}"
@@ -1025,10 +1030,15 @@ def _add_copy_map(
 
 @dace.library.expansion
 class _ExpandFusionBarrier(ExpandTransformation):
-    environments: ClassVar[list] = []
+    environments: ClassVar[list[str]] = []
 
     @staticmethod
-    def expansion(node, parent_state, parent_sdfg, **kwargs):
+    def expansion(
+        node: nodes.LibraryNode,
+        parent_state: dace.SDFGState,
+        parent_sdfg: dace.SDFG,
+        **kwargs: Any,
+    ) -> nodes.Tasklet:
         return nodes.Tasklet(
             node.name,
             set(),
@@ -1043,13 +1053,15 @@ class _ExpandFusionBarrier(ExpandTransformation):
 class FusionBarrier(nodes.LibraryNode):
     """Empty, side-effecting library node used to prevent state fusion."""
 
-    implementations: ClassVar[dict] = {"pure": _ExpandFusionBarrier}
+    implementations: ClassVar[dict[str, type]] = {"pure": _ExpandFusionBarrier}
     default_implementation = "pure"
 
-    def __init__(self, name="fusion_barrier", *args, **kwargs):
+    def __init__(
+        self, name: str = "fusion_barrier", *args: Any, **kwargs: Any
+    ) -> None:
         super().__init__(name, *args, inputs=set(), outputs=set(), **kwargs)
 
-    def has_side_effects(self, sdfg) -> bool:
+    def has_side_effects(self, sdfg: dace.SDFG) -> bool:
         return True
 
 
@@ -1101,7 +1113,7 @@ def _cast_float_constants(sdfgs: list[dace.SDFG], dtype: dace.dtypes.typeclass) 
 # built-in, and ``?:`` cannot be overloaded), so both arms of a conditional with
 # a half arm and an arm of another type are cast to their common type.
 class _HalfTernaryCaster(ast.NodeTransformer):
-    def __init__(self, symbols: dict) -> None:
+    def __init__(self, symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._symbols = symbols
 
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
@@ -1123,27 +1135,31 @@ class _HalfTernaryCaster(ast.NodeTransformer):
 
 # ``pow(half, double)`` is ambiguous on the CPU
 class _HalfPowCaster(ast.NodeTransformer):
-    def __init__(self, symbols: dict) -> None:
+    def __init__(self, symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._symbols = symbols
 
     def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
         self.generic_visit(node)
         if not isinstance(node.op, ast.Pow):
             return node
-        for side in ("left", "right"):
-            operand = getattr(node, side)
-            try:
-                dtype = type_inference.infer_expr_type(
-                    ast.unparse(operand), self._symbols
-                )
-            except Exception:
-                continue
-            if dtype == dace.float16:
-                setattr(node, side, _dace_cast(operand, "float32"))
+        node.left = self.widen_half(node.left)
+        node.right = self.widen_half(node.right)
         return node
 
+    def widen_half(self, operand: ast.expr) -> ast.expr:
+        """``operand``, cast to float32 if it is a half."""
+        try:
+            dtype = type_inference.infer_expr_type(ast.unparse(operand), self._symbols)
+        except Exception:
+            return operand
+        return _dace_cast(operand, "float32") if dtype == dace.float16 else operand
 
-def _cast_half_operands(sdfg: dace.SDFG, needle: str, make_caster) -> None:
+
+def _cast_half_operands(
+    sdfg: dace.SDFG,
+    needle: str,
+    make_caster: Callable[[dict[str, dace.dtypes.typeclass]], ast.NodeTransformer],
+) -> None:
     for state in sdfg.states():
         for node in state.nodes():
             if not (
@@ -1235,7 +1251,7 @@ def _declare_interstate_symbols(sdfgs: list[dace.SDFG]) -> None:
 
 # Whether *dtype* is strictly wider than double under *rules* (e.g. MPFR).
 def _widens_double(
-    dtype: dace.dtypes.typeclass, rules: dict[frozenset, dace.dtypes.typeclass]
+    dtype: dace.dtypes.typeclass, rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass]
 ) -> bool:
     if _types_equal(dtype, dace.float64):
         return False
@@ -1448,7 +1464,7 @@ def _add_symbol_classes(
 
 
 # The Weak type inside *dtype* (itself or behind pointers), if any.
-def _weak_in(dtype: object) -> Weak | None:
+def find_weak(dtype: Any) -> Weak | None:
     while isinstance(dtype, dace.dtypes.pointer):
         dtype = dtype.base_type
     return dtype if isinstance(dtype, Weak) else None
@@ -1458,7 +1474,7 @@ def _weak_in(dtype: object) -> Weak | None:
 # survive lowering. Every level is checked -- descriptors, constants, symbols and
 # node connectors (pointer element types included) -- because a leftover Weak
 # would fail late in C++ codegen, or worse, compute at the narrow storage type.
-def _check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
+def check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
     def reject(where: str, dtype: dace.dtypes.typeclass) -> None:
         raise ValueError(
             f"storage_only: weak type {dtype} survived lowering in {where}; "
@@ -1467,15 +1483,15 @@ def _check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
 
     for sd in sdfgs:
         for name, desc in sd.arrays.items():
-            leftover = _weak_in(desc.dtype)
+            leftover = find_weak(desc.dtype)
             if leftover is not None:
                 reject(f"descriptor {name!r} of SDFG {sd.name!r}", leftover)
         for name, (desc, _value) in sd.constants_prop.items():
-            leftover = _weak_in(desc) or _weak_in(desc.dtype)
+            leftover = find_weak(desc) or find_weak(desc.dtype)
             if leftover is not None:
                 reject(f"constant {name!r} of SDFG {sd.name!r}", leftover)
         for name, stype in sd.symbols.items():
-            leftover = _weak_in(stype)
+            leftover = find_weak(stype)
             if leftover is not None:
                 reject(f"symbol {name!r} of SDFG {sd.name!r}", leftover)
         for state in sd.states():
@@ -1485,7 +1501,7 @@ def _check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
                     ("out", node.out_connectors),
                 ):
                     for conn, ctype in (connectors or {}).items():
-                        leftover = _weak_in(ctype)
+                        leftover = find_weak(ctype)
                         if leftover is not None:
                             reject(
                                 f"{direction} connector {conn!r} of {node.label!r} in "
@@ -1497,7 +1513,7 @@ def _check_no_weak_left(sdfgs: list[dace.SDFG]) -> None:
 # Preserves the external interface of *sdfg*: each non-transient array in
 # *changed_interface* is renamed to an internal transient, and copy maps convert
 # it to and from an original-typed argument at the boundaries.
-def _preserve_interface(
+def wrap_interface(
     sdfg: dace.SDFG,
     changed_interface: set[str],
     original_nontransients: dict[str, dace.dtypes.typeclass],
@@ -1787,6 +1803,6 @@ def change_and_propagate_fp_types(
         if sdfg.arrays[name].dtype != orig_dtype
     }
     if changed_interface and preserve_interface:
-        _preserve_interface(sdfg, changed_interface, original_nontransients)
+        wrap_interface(sdfg, changed_interface, original_nontransients)
 
-    _check_no_weak_left(sdfgs)
+    check_no_weak_left(sdfgs)

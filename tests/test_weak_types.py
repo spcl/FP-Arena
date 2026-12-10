@@ -16,7 +16,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 )
 
 
-def test_promotion_weak_is_the_join_identity():
+def test_promotion_weak_is_the_join_identity() -> None:
     """A weak type contributes nothing to a join with a strong type, on either side."""
     assert (
         _promote(weak(dace.float16), dace.float64, DEFAULT_PROMOTION_RULES)
@@ -32,13 +32,13 @@ def test_promotion_weak_is_the_join_identity():
     )
 
 
-def test_promotion_two_weak_types_join_their_bases():
+def test_promotion_two_weak_types_join_their_bases() -> None:
     joined = _promote(weak(dace.float16), weak(dace.float32), DEFAULT_PROMOTION_RULES)
     assert isinstance(joined, Weak)
     assert joined == weak(dace.float32)
 
 
-def test_promotion_weak_with_none_keeps_weak():
+def test_promotion_weak_with_none_keeps_weak() -> None:
     assert _promote(weak(dace.float16), None, DEFAULT_PROMOTION_RULES) == weak(
         dace.float16
     )
@@ -47,7 +47,7 @@ def test_promotion_weak_with_none_keeps_weak():
     )
 
 
-def test_weak_factory_is_cached_and_forwards_its_base():
+def test_weak_factory_is_cached_and_forwards_its_base() -> None:
     w = weak(dace.float16)
     assert w is weak(dace.float16)
     assert w.base is dace.float16
@@ -61,14 +61,14 @@ def test_weak_factory_is_cached_and_forwards_its_base():
     assert w.to_string() == "weak_float16"
 
 
-def test_weak_json_roundtrip():
+def test_weak_json_roundtrip() -> None:
     for w in (weak(dace.float16), weak(fp_arena.float16sr), weak(fp_arena.sfloat_e5m2)):
         clone = dace.serialize.loads(dace.serialize.dumps(w))
         assert clone == w
         assert clone is w  # the factory is cached
 
 
-def test_is_fp_accepts_weak():
+def test_is_fp_accepts_weak() -> None:
     assert _is_fp(weak(dace.float16))
     assert _is_fp(weak(fp_arena.sfloat_e5m2))
     assert not _is_fp(weak(dace.int32))
@@ -102,7 +102,7 @@ def _product_sdfg(n: int, name: str) -> dace.SDFG:
     return sdfg
 
 
-def test_weak_requires_storage_only():
+def test_weak_requires_storage_only() -> None:
     sdfg = _product_sdfg(8, "weak_requires_storage_only")
     with pytest.raises(ValueError, match="storage_only=True"):
         change_and_propagate_fp_types(sdfg, {"A": weak(dace.float16)})
@@ -112,7 +112,7 @@ def test_weak_requires_storage_only():
         )
 
 
-def test_weak_storage_only_computes_at_the_original_type():
+def test_weak_storage_only_computes_at_the_original_type() -> None:
     """A, B stored as fp16 through a weak pin: the product is computed in fp64."""
     n = 64
     sdfg = _product_sdfg(n, "weak_storage_only_product")
@@ -140,7 +140,7 @@ def test_weak_storage_only_computes_at_the_original_type():
     assert not np.array_equal(C, (A16 * B16).astype(np.float64))
 
 
-def test_weak_input_computes_at_the_join_of_the_other_inputs():
+def test_weak_input_computes_at_the_join_of_the_other_inputs() -> None:
     """A weak fp16 input (fp64 original) next to an fp32 input: the use computes in fp32,
     the join of the strong inputs, not at A's fp64 original."""
     n = 8
@@ -169,7 +169,7 @@ def test_weak_input_computes_at_the_join_of_the_other_inputs():
     assert mul.out_connectors["t"] == dace.float32
 
 
-def test_control_flow_read_of_a_weak_container_raises():
+def test_control_flow_read_of_a_weak_container_raises() -> None:
     """A weak descriptor read in an interstate condition has no compute type to
     decode to: casting to its base would silently compute narrow."""
     sdfg = dace.SDFG("weak_control_flow")

@@ -14,6 +14,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  typecheck:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-ci') }}
+    runs-on: ubuntu-24.04
+    name: typecheck (mypy, pyright)
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install FP-Arena with DaCe extended and the type checkers
+      run: |
+        rm -f ~/.dace.conf
+        python -m pip install --upgrade pip
+        pip install ".[extended,corpus,testing,typing]"
+
+    - name: mypy
+      run: mypy
+
+    - name: pyright
+      run: pyright
+
   test:
     if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-ci') }}
     runs-on: ubuntu-24.04

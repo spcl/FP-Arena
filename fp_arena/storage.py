@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import numpy as np
+import numpy.typing as npt
 
 _KEY = re.compile(r"^e(\d+)m(\d+)(u?)$")
 
@@ -154,7 +155,7 @@ class StorageFormat:
         return shift, max_src, min_normal_src, half_min_src, rebias
 
 
-def encode(x, fmt: StorageFormat) -> np.ndarray:
+def encode(x: npt.ArrayLike, fmt: StorageFormat) -> np.ndarray:
     """Round ``x`` to ``fmt``; returns the bits as an array of ``fmt.storage_dtype``.
 
     ``x`` is converted to float64 first (exact for float16/float32 inputs), then
@@ -186,7 +187,9 @@ def encode(x, fmt: StorageFormat) -> np.ndarray:
     return bits.astype(fmt.storage_dtype)
 
 
-def decode(bits, fmt: StorageFormat, dtype=None) -> np.ndarray:
+def decode(
+    bits: npt.ArrayLike, fmt: StorageFormat, dtype: npt.DTypeLike | None = None
+) -> np.ndarray:
     """The exact values of storage ``bits`` of ``fmt``, as ``dtype`` (default: ``fmt.compute_dtype``)."""
     s = np.asarray(bits).astype(np.uint64)
     if np.any(s >> np.uint64(fmt.total_bits)):
@@ -202,6 +205,6 @@ def decode(bits, fmt: StorageFormat, dtype=None) -> np.ndarray:
     return values.astype(fmt.compute_dtype if dtype is None else dtype)
 
 
-def quantize(x, fmt: StorageFormat) -> np.ndarray:
+def quantize(x: npt.ArrayLike, fmt: StorageFormat) -> np.ndarray:
     """``x`` rounded to ``fmt`` and back, as float64."""
     return decode(encode(x, fmt), fmt, np.float64)

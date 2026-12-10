@@ -10,7 +10,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 )
 
 
-def main():
+def main() -> None:
     sdfg = heat3d_kernel.to_sdfg(simplify=True)
 
     change_and_propagate_fp_types(
