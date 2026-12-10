@@ -11,13 +11,15 @@ fp_arena`` installs both automatically for exactly those SDFGs; every other SDFG
 builds unchanged.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import dace
 from dace.codegen import codegen
 from dace.config import Config
 from dace.sdfg import nodes
+from dace.sdfg.nodes import full_class_path
 
 from fp_arena.environments import MPFR, FPArenaSR, FPArenaStorage
 
@@ -59,7 +61,7 @@ def required_environments(sdfg: dace.SDFG) -> set[str]:
     """:returns: the class paths of the FP-Arena environments ``sdfg`` needs."""
     strings = list(type_strings(sdfg))
     return {
-        env.full_class_path()
+        full_class_path(env)
         for env, markers in ENVIRONMENTS
         if any(marker in s for s in strings for marker in markers)
     }
@@ -72,7 +74,7 @@ def uses_fp_arena_types(sdfg: dace.SDFG) -> bool:
 
 def needs_precise_math(sdfg: dace.SDFG) -> bool:
     """:returns: whether ``sdfg`` uses an FP-Arena type that must be built without fast-math."""
-    precise = {env.full_class_path() for env in PRECISE_MATH_ENVIRONMENTS}
+    precise = {full_class_path(env) for env in PRECISE_MATH_ENVIRONMENTS}
     return bool(required_environments(sdfg) & precise)
 
 
@@ -106,7 +108,7 @@ def disable_fast_math() -> bool:
 
 
 @contextmanager
-def precise_math():
+def precise_math() -> Iterator[None]:
     """Remove fast-math flags from DaCe's config for the duration of the block."""
     saved = {path: Config.get(*path) for path in COMPILER_ARG_PATHS}
     try:
@@ -126,24 +128,24 @@ def enable_fp_arena_extensions(sdfg: dace.SDFG) -> dace.SDFG:
 
 
 # The automatic setup wraps the codegen entry point (environments) and
-# SDFG.compile (fast-math); these hold the originals while installed.
-original_generate_code = None
-original_compile = None
+# SDFG.compile (fast-math); this holds both originals while installed.
+originals: tuple[Callable[..., Any], Callable[..., Any]] | None = None
 
 
 def enable_auto_extensions() -> None:
     """Install the automatic setup (done by ``import fp_arena``); idempotent."""
-    global original_generate_code, original_compile
-    if original_compile is not None:
+    global originals
+    if originals is not None:
         return
     original_generate_code = codegen.generate_code
     original_compile = dace.SDFG.compile
+    originals = (original_generate_code, original_compile)
 
-    def generate_code(sdfg, *args, **kwargs):
+    def generate_code(sdfg: dace.SDFG, *args: Any, **kwargs: Any) -> Any:
         attach_environments(sdfg)
         return original_generate_code(sdfg, *args, **kwargs)
 
-    def compile_sdfg(self, *args, **kwargs):
+    def compile_sdfg(self: dace.SDFG, *args: Any, **kwargs: Any) -> Any:
         if not needs_precise_math(self):
             return original_compile(self, *args, **kwargs)
         with precise_math():
@@ -155,10 +157,8 @@ def enable_auto_extensions() -> None:
 
 def disable_auto_extensions() -> None:
     """Uninstall the automatic setup; idempotent."""
-    global original_generate_code, original_compile
-    if original_compile is None:
+    global originals
+    if originals is None:
         return
-    codegen.generate_code = original_generate_code
-    dace.SDFG.compile = original_compile
-    original_generate_code = None
-    original_compile = None
+    codegen.generate_code, dace.SDFG.compile = originals
+    originals = None

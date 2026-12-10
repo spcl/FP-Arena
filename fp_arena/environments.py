@@ -22,15 +22,15 @@ class FPArenaSR:
     """
 
     cmake_minimum_version: ClassVar[str | None] = None
-    cmake_packages: ClassVar[list] = []
-    cmake_variables: ClassVar[dict] = {}
-    cmake_includes: ClassVar[list] = [INCLUDE_DIR]
-    cmake_libraries: ClassVar[list] = []
-    cmake_compile_flags: ClassVar[list] = []
-    cmake_link_flags: ClassVar[list] = []
-    cmake_files: ClassVar[list] = []
+    cmake_packages: ClassVar[list[str]] = []
+    cmake_variables: ClassVar[dict[str, str]] = {}
+    cmake_includes: ClassVar[list[str]] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list[str]] = []
+    cmake_compile_flags: ClassVar[list[str]] = []
+    cmake_link_flags: ClassVar[list[str]] = []
+    cmake_files: ClassVar[list[str]] = []
 
-    headers: ClassVar[dict] = {
+    headers: ClassVar[dict[str, list[str]]] = {
         "frame": [
             "fp_arena/float16sr.h",
             "fp_arena/float32sr.h",
@@ -42,10 +42,10 @@ class FPArenaSR:
             "fp_arena/float64sr.h",
         ],
     }
-    state_fields: ClassVar[list] = []
+    state_fields: ClassVar[list[str]] = []
     init_code: ClassVar[str] = ""
     finalize_code: ClassVar[str] = ""
-    dependencies: ClassVar[list] = []
+    dependencies: ClassVar[list[type]] = []
 
 
 @dace.library.environment
@@ -55,22 +55,22 @@ class FPArenaStorage:
     """
 
     cmake_minimum_version: ClassVar[str | None] = None
-    cmake_packages: ClassVar[list] = []
-    cmake_variables: ClassVar[dict] = {}
-    cmake_includes: ClassVar[list] = [INCLUDE_DIR]
-    cmake_libraries: ClassVar[list] = []
-    cmake_compile_flags: ClassVar[list] = []
-    cmake_link_flags: ClassVar[list] = []
-    cmake_files: ClassVar[list] = []
+    cmake_packages: ClassVar[list[str]] = []
+    cmake_variables: ClassVar[dict[str, str]] = {}
+    cmake_includes: ClassVar[list[str]] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list[str]] = []
+    cmake_compile_flags: ClassVar[list[str]] = []
+    cmake_link_flags: ClassVar[list[str]] = []
+    cmake_files: ClassVar[list[str]] = []
 
-    headers: ClassVar[dict] = {
+    headers: ClassVar[dict[str, list[str]]] = {
         "frame": ["fp_arena/storage_float.h"],
         "cuda": ["fp_arena/storage_float.h"],
     }
-    state_fields: ClassVar[list] = []
+    state_fields: ClassVar[list[str]] = []
     init_code: ClassVar[str] = ""
     finalize_code: ClassVar[str] = ""
-    dependencies: ClassVar[list] = []
+    dependencies: ClassVar[list[type]] = []
 
 
 @dace.library.environment
@@ -80,19 +80,19 @@ class MPFR:
     """
 
     cmake_minimum_version: ClassVar[str | None] = None
-    cmake_packages: ClassVar[list] = []
-    cmake_variables: ClassVar[dict] = {}
-    cmake_includes: ClassVar[list] = [INCLUDE_DIR]
-    cmake_libraries: ClassVar[list] = ["mpfr;gmp"]
-    cmake_compile_flags: ClassVar[list] = []
-    cmake_link_flags: ClassVar[list] = []
-    cmake_files: ClassVar[list] = []
+    cmake_packages: ClassVar[list[str]] = []
+    cmake_variables: ClassVar[dict[str, str]] = {}
+    cmake_includes: ClassVar[list[str]] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list[str]] = ["mpfr;gmp"]
+    cmake_compile_flags: ClassVar[list[str]] = []
+    cmake_link_flags: ClassVar[list[str]] = []
+    cmake_files: ClassVar[list[str]] = []
 
-    headers: ClassVar[dict] = {"frame": ["fp_arena/mpfr.h"]}
-    state_fields: ClassVar[list] = []
+    headers: ClassVar[dict[str, list[str]]] = {"frame": ["fp_arena/mpfr.h"]}
+    state_fields: ClassVar[list[str]] = []
     init_code: ClassVar[str] = ""
     finalize_code: ClassVar[str] = ""
-    dependencies: ClassVar[list] = []
+    dependencies: ClassVar[list[type]] = []
 
 
 @dace.library.environment
@@ -103,19 +103,19 @@ class Timers:
     """
 
     cmake_minimum_version: ClassVar[str | None] = None
-    cmake_packages: ClassVar[list] = []
-    cmake_variables: ClassVar[dict] = {}
-    cmake_includes: ClassVar[list] = [INCLUDE_DIR]
-    cmake_libraries: ClassVar[list] = []
-    cmake_compile_flags: ClassVar[list] = []
-    cmake_link_flags: ClassVar[list] = []
-    cmake_files: ClassVar[list] = []
+    cmake_packages: ClassVar[list[str]] = []
+    cmake_variables: ClassVar[dict[str, str]] = {}
+    cmake_includes: ClassVar[list[str]] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list[str]] = []
+    cmake_compile_flags: ClassVar[list[str]] = []
+    cmake_link_flags: ClassVar[list[str]] = []
+    cmake_files: ClassVar[list[str]] = []
 
-    headers: ClassVar[dict] = {"frame": ["fp_arena/timers.h"]}
-    state_fields: ClassVar[list] = []
+    headers: ClassVar[dict[str, list[str]]] = {"frame": ["fp_arena/timers.h"]}
+    state_fields: ClassVar[list[str]] = []
     init_code: ClassVar[str] = ""
     finalize_code: ClassVar[str] = ""
-    dependencies: ClassVar[list] = []
+    dependencies: ClassVar[list[type]] = []
 
 
 @dace.library.environment
@@ -127,16 +127,16 @@ class TimersGPU:
     """
 
     cmake_minimum_version: ClassVar[str | None] = None
-    cmake_packages: ClassVar[list] = []
-    cmake_variables: ClassVar[dict] = {}
-    cmake_includes: ClassVar[list] = [INCLUDE_DIR]
-    cmake_libraries: ClassVar[list] = []
-    cmake_compile_flags: ClassVar[list] = ["-DFP_ARENA_TIMER_GPU"]
-    cmake_link_flags: ClassVar[list] = []
-    cmake_files: ClassVar[list] = []
+    cmake_packages: ClassVar[list[str]] = []
+    cmake_variables: ClassVar[dict[str, str]] = {}
+    cmake_includes: ClassVar[list[str]] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list[str]] = []
+    cmake_compile_flags: ClassVar[list[str]] = ["-DFP_ARENA_TIMER_GPU"]
+    cmake_link_flags: ClassVar[list[str]] = []
+    cmake_files: ClassVar[list[str]] = []
 
-    headers: ClassVar[dict] = {"frame": ["cuda_runtime.h"]}
-    state_fields: ClassVar[list] = []
+    headers: ClassVar[dict[str, list[str]]] = {"frame": ["cuda_runtime.h"]}
+    state_fields: ClassVar[list[str]] = []
     init_code: ClassVar[str] = ""
     finalize_code: ClassVar[str] = ""
-    dependencies: ClassVar[list] = []
+    dependencies: ClassVar[list[type]] = []

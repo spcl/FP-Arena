@@ -41,8 +41,9 @@ import tempfile
 import time
 import uuid
 import warnings
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
+from multiprocessing.queues import Queue
 from pathlib import Path
 from typing import Any
 
@@ -200,24 +201,24 @@ class _PriorityQueue:
     """
 
     def __init__(self) -> None:
-        self._heap: list = []
-        self._rank: dict = {}
+        self._heap: list[tuple[tuple[bool, float], int, Hashable, Any]] = []
+        self._rank: dict[Hashable, tuple[bool, float]] = {}
         self._counter = itertools.count()
 
-    def put(self, ident, rank, item) -> None:
+    def put(self, ident: Hashable, rank: tuple[bool, float], item: Any) -> None:
         if ident in self._rank and self._rank[ident] <= rank:
             return
         self._rank[ident] = rank
         heapq.heappush(self._heap, (rank, next(self._counter), ident, item))
 
-    def pop(self):
+    def pop(self) -> Any:
         while True:
             rank, _, ident, item = heapq.heappop(self._heap)
             if self._rank.get(ident) == rank:
                 del self._rank[ident]
                 return item
 
-    def __contains__(self, ident) -> bool:
+    def __contains__(self, ident: Hashable) -> bool:
         return ident in self._rank
 
     def __len__(self) -> int:
@@ -242,7 +243,7 @@ class _Job:
 
 def _memory_order(arr: np.ndarray) -> np.ndarray:
     """``arr`` with its axes sorted by stride: C-contiguous for any dense layout."""
-    return arr.transpose(np.argsort(arr.strides, kind="stable")[::-1])
+    return arr.transpose(tuple(np.argsort(arr.strides, kind="stable")[::-1].tolist()))
 
 
 def _build_samples(
@@ -366,7 +367,7 @@ class _Slot:
         return errors, perf
 
 
-_WORKER: dict = {}
+_WORKER: dict[str, Any] = {}
 
 
 def _worker_dace_config(experiment: ExperimentConfig) -> None:
@@ -385,7 +386,7 @@ def _init_slot(
     n_warmup: int,
     n_reps: int,
     time_all: bool,
-    device_queue,
+    device_queue: Queue[tuple[int | None, set[int] | None]],
 ) -> None:
     # Pin the device and the CPU cores
     device, cpus = device_queue.get()
@@ -439,11 +440,12 @@ def _partition_cpus(
     devices: list[int | None], per_device: int
 ) -> tuple[list[set[int] | None], set[int] | None]:
     """Cores for each measurement worker and for the compile pool."""
-    if per_device <= 0 or any(d is None for d in devices):
+    gpus = [d for d in devices if d is not None]
+    if per_device <= 0 or len(gpus) != len(devices):
         return [None] * len(devices), None
     allowed = os.sched_getaffinity(0)
     grade: list[set[int] | None] = []
-    for device in devices:
+    for device in gpus:
         local = [c for c in _gpu_local_cpus(device) if c in allowed]
         grade.append(set(local[-per_device:]) or None)
     reserved = set().union(*(g for g in grade if g))
@@ -476,7 +478,10 @@ def _grade_task(
     build_folder: str,
     pin_map: PrecisionMap,
 ) -> tuple[dict[str, ErrorStats], PerfResult | None]:
-    return _WORKER["slot"].grade_and_time(build_folder, pin_map)
+    graded: tuple[dict[str, ErrorStats], PerfResult | None] = _WORKER[
+        "slot"
+    ].grade_and_time(build_folder, pin_map)
+    return graded
 
 
 #: Exceptions that condemn one config, not the search. The config is recorded and skipped.
@@ -544,7 +549,7 @@ def _feasible(
 
 def _objective_ms(perf: PerfResult, objective: str) -> float:
     """Median milliseconds of the objective phase over the timed repetitions."""
-    series = getattr(perf, f"{objective}_times")
+    series = perf.times(objective)
     if not series:
         raise ValueError(
             f"Objective phase {objective!r} was not timed at precision point "
@@ -800,7 +805,9 @@ def run_search(
     ctx = mp.get_context("spawn")
     # Measurement slots: one per device (pinned, exclusive). Compilation runs on a
     # separate pool, pinned to the remaining cores when devices are given.
-    devices = cfg.devices if cfg.devices else [None] * max(1, cfg.measure_workers)
+    devices: list[int | None] = (
+        [*cfg.devices] if cfg.devices else [None] * max(1, cfg.measure_workers)
+    )
     n_slots = len(devices)
     n_compilers = (
         max(1, cfg.compile_workers)
@@ -823,10 +830,12 @@ def run_search(
     # them moves it up.
     jobs: dict[CanonicalKey, _Job] = {}
     job_of: dict[tuple[int, ...], _Job] = {}  # subscribed config -> its job
-    key_futs: dict[cf.Future, Config] = {}
-    compile_futs: dict[cf.Future, _Job] = {}
+    key_futs: dict[cf.Future[CanonicalKey], Config] = {}
+    compile_futs: dict[cf.Future[tuple[str, dict[str, int] | None]], _Job] = {}
     ready = _PriorityQueue()  # built jobs, by key
-    grade_futs: dict[cf.Future, _Job] = {}
+    grade_futs: dict[
+        cf.Future[tuple[dict[str, ErrorStats], PerfResult | None]], _Job
+    ] = {}
 
     def job_rank(job: _Job) -> tuple[bool, float]:
         return min(rank(c) for c in job.configs)
@@ -967,13 +976,13 @@ def run_search(
     # Delete the build folders of configs that were compiled and graded
     cleaner = cf.ThreadPoolExecutor(1, thread_name_prefix="rm-build")
 
-    def discard(folder: str) -> None:
-        if not cfg.keep_builds:
+    def discard(folder: str | None) -> None:
+        if folder is not None and not cfg.keep_builds:
             cleaner.submit(shutil.rmtree, folder, ignore_errors=True)
 
     root_ms = None
 
-    def log_fields() -> dict:
+    def log_fields() -> dict[str, Any]:
         """The :class:`SearchResult` fields that record how the search went."""
         return {
             "evaluations": evaluations,
@@ -1147,8 +1156,9 @@ def run_search(
 
             if not key_futs and not compile_futs and not grade_futs:
                 continue  # nothing in flight: back to the top, which may end the search
+            in_flight: list[cf.Future[Any]] = [*key_futs, *compile_futs, *grade_futs]
             done, _ = cf.wait(
-                list(key_futs) + list(compile_futs) + list(grade_futs),
+                in_flight,
                 return_when=cf.FIRST_COMPLETED,
             )
             for fut in done:

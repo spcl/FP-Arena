@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -73,7 +74,7 @@ class StoredResult:
     experiment: str
     created_at: str
     precision: dict[str, Any]
-    symbols: dict[str, Any]
+    symbols: Mapping[str, Any]
     scalars: dict[str, Any]
     payload: dict[str, Any]
     vectorization: dict[str, Any] | None = None
@@ -101,7 +102,7 @@ class ResultStore:
         | PerturbationResult
         | SearchResult
         | SearchEvaluation,
-        symbols: dict[str, Any] | None = None,
+        symbols: Mapping[str, Any] | None = None,
         scalars: dict[str, Any] | None = None,
         vectorization: VectorizeConfig | None = None,
     ) -> int:
@@ -124,7 +125,9 @@ class ResultStore:
                     json.dumps(result.to_dict()),
                 ),
             )
-            return int(cur.lastrowid)
+            if cur.lastrowid is None:
+                raise RuntimeError("INSERT returned no row id")
+            return cur.lastrowid
 
     def query(
         self, experiment: str | None = None, kind: str | None = None

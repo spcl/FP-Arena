@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe annotations name symbols (dace.float64[N]): valid DaCe, not type expressions.
+# pyright: reportInvalidTypeForm=false
 """
 The horizontal diffusion kernel.
 Adapted from: https://github.com/spcl/npbench/tree/main
@@ -15,7 +17,7 @@ def hdiff(
     in_field: dc.float64[I + 4, J + 4, K],
     out_field: dc.float64[I, J, K],
     coeff: dc.float64[I, J, K],
-):
+) -> None:
     lap_field = 4.0 * in_field[1 : I + 3, 1 : J + 3, :] - (
         in_field[2 : I + 4, 1 : J + 3, :]
         + in_field[0 : I + 2, 1 : J + 3, :]
