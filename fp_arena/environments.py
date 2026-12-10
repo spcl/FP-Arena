@@ -49,6 +49,31 @@ class FPArenaSR:
 
 
 @dace.library.environment
+class FPArenaStorage:
+    """
+    The header-only storage float template (``fp_arena::storage_float<E, M, Signed>``).
+    """
+
+    cmake_minimum_version: ClassVar[str | None] = None
+    cmake_packages: ClassVar[list] = []
+    cmake_variables: ClassVar[dict] = {}
+    cmake_includes: ClassVar[list] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list] = []
+    cmake_compile_flags: ClassVar[list] = []
+    cmake_link_flags: ClassVar[list] = []
+    cmake_files: ClassVar[list] = []
+
+    headers: ClassVar[dict] = {
+        "frame": ["fp_arena/storage_float.h"],
+        "cuda": ["fp_arena/storage_float.h"],
+    }
+    state_fields: ClassVar[list] = []
+    init_code: ClassVar[str] = ""
+    finalize_code: ClassVar[str] = ""
+    dependencies: ClassVar[list] = []
+
+
+@dace.library.environment
 class MPFR:
     """
     The ``dace::mpfr<P>`` wrapper and the ``libmpfr`` it calls into.

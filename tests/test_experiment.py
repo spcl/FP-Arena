@@ -556,6 +556,10 @@ def test_snr_var_edge_cases():
     assert _finalize(acc).snr_var == -np.inf  # non-finite error
 
     acc = _new_acc()
+    _accumulate(acc, np.array([1.0, 2.0]), np.array([1e200, -1e200]))
+    assert _finalize(acc).snr_var == -np.inf  # finite error, variance overflows
+
+    acc = _new_acc()
     _accumulate(acc, np.array([1.0, 2.0]), np.array([1.0, 2.0]))
     assert _finalize(acc).snr_var == np.inf  # exact match
 

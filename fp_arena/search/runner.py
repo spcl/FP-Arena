@@ -165,7 +165,8 @@ def _finalize(acc: dict[str, float]) -> ErrorStats:
 
     err_var = acc["err_m2"] / acc["var_n"] if acc["var_n"] else 0.0
     ref_var = acc["ref_m2"] / acc["var_n"] if acc["var_n"] else 0.0
-    if acc["err_nonfinite"]:
+    if acc["err_nonfinite"] or not math.isfinite(err_var):
+        # A non-finite error, or finite errors whose variance overflows (e.g. near 1e154).
         snr_var = -math.inf
     elif err_var <= 0.0:
         snr_var = math.inf

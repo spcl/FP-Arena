@@ -20,6 +20,11 @@ Both extras install the `dace` package; take one. With your own DaCe checkout, `
 - **Types.** `float16sr`, `float32sr`, `float64sr` store like IEEE fp16/32/64 but round every operation
   stochastically: the result is computed exactly (in `double`, or with error-free transforms for fp64) and rounded
   up with probability equal to its distance from the lower neighbour. `dace.mpfr(bits)` gives arbitrary precision.
+- **Storage floats.** `fp_arena.storage_float(e, m)` (presets such as `fp_arena.sfloat_e5m2`) is a storage-only
+  format with `e` exponent and `m` mantissa bits, held in the smallest unsigned integer that fits. It rounds to
+  nearest-even on store and decodes exactly on load; it has no subnormals, infinities or NaNs (out-of-range values
+  saturate). It never computes, so it can only be pinned with `storage_only=True` (search keys `"e5m2"`, `"e4m3u"`
+  without a sign bit). `fp_arena.storage.encode` / `decode` convert numpy arrays to and from its bits.
 - **Retyping.** `change_and_propagate_fp_types(sdfg, {"A": dace.float16})` pins arrays to a type and propagates it
   through the dataflow with promotion rules, inserting explicit casts. With `storage_only=True` only the pinned
   arrays change: computation and every other array keep the program's precision, values are rounded on store and

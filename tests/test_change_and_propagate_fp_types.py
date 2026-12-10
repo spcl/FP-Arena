@@ -283,6 +283,41 @@ def test_conditional_write_survives_retyping():
     np.testing.assert_allclose(B, np.where(A < 0.5, 3.0 * A, 0.0), rtol=1e-6)
 
 
+def test_conditional_block_states_are_visited():
+    """
+    The states inside a ConditionalBlock's branches are retyped too. Its branches
+    are not nodes of a graph, so they cannot be visited by a topological sort.
+    """
+    from dace.properties import CodeBlock
+    from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+
+    sdfg = dace.SDFG("cond_block")
+    sdfg.add_array("A", [1], dace.float64, transient=False)
+    sdfg.add_array("B", [1], dace.float64, transient=False)
+    sdfg.add_array("T", [1], dace.float64, transient=True)
+    sdfg.add_symbol("flag", dace.int32)
+    first = sdfg.add_state("first", is_start_block=True)
+    t = first.add_tasklet("copy", {"x"}, {"y"}, "y = x")
+    first.add_edge(first.add_read("A"), None, t, "x", dace.Memlet("A[0]"))
+    first.add_edge(t, "y", first.add_write("T"), None, dace.Memlet("T[0]"))
+
+    cond = ConditionalBlock("cond")
+    sdfg.add_node(cond)
+    sdfg.add_edge(first, cond, dace.InterstateEdge())
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    cond.add_branch(CodeBlock("flag > 0"), branch)
+    inner = branch.add_state("inner", is_start_block=True)
+    t2 = inner.add_tasklet("twice", {"x"}, {"y"}, "y = 2 * x")
+    inner.add_edge(inner.add_read("T"), None, t2, "x", dace.Memlet("T[0]"))
+    inner.add_edge(t2, "y", inner.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    assert sdfg.arrays["T"].dtype == dace.float32
+    assert t2.in_connectors["x"] == dace.float32
+    sdfg.validate()
+
+
 def test_reduce_node():
     """Type propagates through a Reduce library node."""
     sdfg = dace.SDFG("reduce_test")

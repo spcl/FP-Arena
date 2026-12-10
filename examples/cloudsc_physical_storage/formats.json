@@ -1,0 +1,871 @@
+{
+  "pt": {
+    "meaning": "temperature",
+    "units": "K",
+    "hi": 350.0,
+    "floor": 100.0,
+    "unc": {
+      "abs": 0.2
+    },
+    "basis": "radiosonde 0.2-0.5 K",
+    "format": "e4m11",
+    "bits": 16,
+    "max": 511.875,
+    "min_normal": 0.015625,
+    "ulp_rel": 0.00048828125,
+    "input_max_abs": 267.57212905220615,
+    "input_below_min_normal": 0.0
+  },
+  "pq": {
+    "meaning": "specific humidity",
+    "units": "kg/kg",
+    "hi": 0.04,
+    "floor": 1e-09,
+    "unc": {
+      "rel": 0.05
+    },
+    "basis": "radiosonde ~5% (lower troposphere)",
+    "format": "e6m5",
+    "bits": 12,
+    "max": 8455716864.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.03125,
+    "input_max_abs": 0.0024358218045027608,
+    "input_below_min_normal": 0.0
+  },
+  "pap": {
+    "meaning": "full-level pressure",
+    "units": "Pa",
+    "hi": 110000.0,
+    "floor": 0.5,
+    "unc": {
+      "rel": 0.0001
+    },
+    "basis": "barometer 10 Pa at 1e5 Pa",
+    "format": "e5m14",
+    "bits": 20,
+    "max": 131068.0,
+    "min_normal": 6.103515625e-05,
+    "ulp_rel": 6.103515625e-05,
+    "input_max_abs": 101254.97084602337,
+    "input_below_min_normal": 0.0
+  },
+  "paph": {
+    "meaning": "half-level pressure",
+    "units": "Pa",
+    "hi": 110000.0,
+    "floor": 0.5,
+    "unc": {
+      "rel": 0.0001
+    },
+    "basis": "barometer 10 Pa at 1e5 Pa",
+    "format": "e5m14",
+    "bits": 20,
+    "max": 131068.0,
+    "min_normal": 6.103515625e-05,
+    "ulp_rel": 6.103515625e-05,
+    "input_max_abs": 101375.10057152908,
+    "input_below_min_normal": 0.0
+  },
+  "pa": {
+    "meaning": "cloud fraction",
+    "units": "1",
+    "hi": 1.0,
+    "floor": 1e-09,
+    "unc": {
+      "abs": 0.1
+    },
+    "basis": "observer okta / satellite ~0.1",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "input_max_abs": 1.0,
+    "input_below_min_normal": 0.0
+  },
+  "pclv": {
+    "meaning": "condensate and vapour mixing ratios (liquid, ice, rain, snow, vapour)",
+    "units": "kg/kg",
+    "hi": 0.05,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.05
+    },
+    "basis": "strictest species: vapour as pq (condensate: factor 2)",
+    "format": "e7m5",
+    "bits": 13,
+    "max": 3.631702739511568e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.03125,
+    "input_max_abs": 4.0253768484705866e-05,
+    "input_below_min_normal": 0.0
+  },
+  "pvervel": {
+    "meaning": "vertical velocity omega",
+    "units": "Pa/s",
+    "hi": 10.0,
+    "floor": 1e-05,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "not observed; ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.20627060482285262,
+    "input_below_min_normal": 0.0
+  },
+  "phrlw": {
+    "meaning": "longwave heating rate",
+    "units": "K/s",
+    "hi": 0.001,
+    "floor": 1e-09,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "radiation 10-20%",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "input_max_abs": 0.00016678085208516417,
+    "input_below_min_normal": 0.0
+  },
+  "phrsw": {
+    "meaning": "shortwave heating rate",
+    "units": "K/s",
+    "hi": 0.001,
+    "floor": 1e-09,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "radiation 10-20%",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "input_max_abs": 4.112083689734362e-20,
+    "input_below_min_normal": 0.0072992700729927005
+  },
+  "plsm": {
+    "meaning": "land-sea mask",
+    "units": "1",
+    "hi": 1.0,
+    "floor": 0.01,
+    "unc": {
+      "abs": 0.1
+    },
+    "basis": "fractional mask, ~0.1",
+    "format": "e5m4",
+    "bits": 10,
+    "max": 126976.0,
+    "min_normal": 6.103515625e-05,
+    "ulp_rel": 0.0625,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "pdyna": {
+    "meaning": "advection tendency of cloud fraction",
+    "units": "1/s",
+    "hi": 0.01,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.00013518935141888,
+    "input_below_min_normal": 0.0
+  },
+  "pdynl": {
+    "meaning": "advection tendency of liquid",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-17,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 4.134462057260392e-09,
+    "input_below_min_normal": 0.0
+  },
+  "pdyni": {
+    "meaning": "advection tendency of ice",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-17,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 2.140507622298193e-09,
+    "input_below_min_normal": 0.0
+  },
+  "pvfa": {
+    "meaning": "vertical-diffusion tendency of cloud fraction",
+    "units": "1/s",
+    "hi": 0.01,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0002777777777777778,
+    "input_below_min_normal": 0.00021897810218978101
+  },
+  "pvfl": {
+    "meaning": "vertical-diffusion tendency of liquid",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-17,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 6.007184256012529e-09,
+    "input_below_min_normal": 0.0005839416058394161
+  },
+  "pvfi": {
+    "meaning": "vertical-diffusion tendency of ice",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-17,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 1.2988008242524594e-08,
+    "input_below_min_normal": 7.299270072992701e-05
+  },
+  "tendency_tmp_t": {
+    "meaning": "incoming tendency of T",
+    "units": "K/s",
+    "hi": 0.01,
+    "floor": 1e-09,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.000472018266728236,
+    "input_below_min_normal": 0.0
+  },
+  "tendency_tmp_q": {
+    "meaning": "incoming tendency of q",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-15,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 6.92205735885683e-08,
+    "input_below_min_normal": 0.0
+  },
+  "tendency_tmp_a": {
+    "meaning": "incoming tendency of cloud fraction",
+    "units": "1/s",
+    "hi": 0.01,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0002777777777777778,
+    "input_below_min_normal": 7.299270072992701e-05
+  },
+  "tendency_tmp_cld": {
+    "meaning": "incoming tendency of the 5 species",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-17,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 1.2724998598908134e-08,
+    "input_below_min_normal": 7.299270072992701e-05
+  },
+  "pmfu": {
+    "meaning": "updraft mass flux",
+    "units": "kg m-2 s-1",
+    "hi": 1.0,
+    "floor": 1e-08,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.06243987753452692,
+    "input_below_min_normal": 0.046423357664233576
+  },
+  "pmfd": {
+    "meaning": "downdraft mass flux",
+    "units": "kg m-2 s-1",
+    "hi": 1.0,
+    "floor": 1e-08,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "plu": {
+    "meaning": "updraft condensate",
+    "units": "kg/kg",
+    "hi": 0.01,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.00028126794898995864,
+    "input_below_min_normal": 0.0
+  },
+  "plude": {
+    "meaning": "detrained convective liquid",
+    "units": "kg m-3 s-1",
+    "hi": 0.01,
+    "floor": 1e-16,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 1.2765809819686113e-06,
+    "input_below_min_normal": 7.299270072992701e-05,
+    "reference_max_abs": 0.00010267201089823241,
+    "reference_below_min_normal": 0.0
+  },
+  "psnde": {
+    "meaning": "detrained convective snow",
+    "units": "kg m-3 s-1",
+    "hi": 0.01,
+    "floor": 1e-16,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "psupsat": {
+    "meaning": "supersaturation adjustment",
+    "units": "kg/kg",
+    "hi": 0.001,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 4.762341884143876e-05,
+    "input_below_min_normal": 0.0
+  },
+  "pccn": {
+    "meaning": "cloud condensation nuclei",
+    "units": "m-3",
+    "hi": 10000000000.0,
+    "floor": 100000.0,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "aerosol climatology ~factor 2",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "pnice": {
+    "meaning": "ice number concentration",
+    "units": "m-3",
+    "hi": 100000000.0,
+    "floor": 1.0,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "in-situ probes ~factor 2",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "plcrit_aer": {
+    "meaning": "critical liquid mixing ratio (aerosol)",
+    "units": "kg/kg",
+    "hi": 0.01,
+    "floor": 1e-08,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "picrit_aer": {
+    "meaning": "critical ice mixing ratio (aerosol)",
+    "units": "kg/kg",
+    "hi": 0.01,
+    "floor": 1e-08,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "pre_ice": {
+    "meaning": "ice effective radius",
+    "units": "um",
+    "hi": 200.0,
+    "floor": 1.0,
+    "unc": {
+      "rel": 0.2
+    },
+    "basis": "retrievals ~20%",
+    "format": "e4m3",
+    "bits": 8,
+    "max": 480.0,
+    "min_normal": 0.015625,
+    "ulp_rel": 0.125,
+    "input_max_abs": 0.0,
+    "input_below_min_normal": 0.0
+  },
+  "tendency_loc_t": {
+    "meaning": "cloud-scheme tendency of T",
+    "units": "K/s",
+    "hi": 0.01,
+    "floor": 1e-09,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e6m1",
+    "bits": 8,
+    "max": 6442450944.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 5.4352784463612474e-05,
+    "reference_below_min_normal": 0.016423357664233577
+  },
+  "tendency_loc_q": {
+    "meaning": "cloud-scheme tendency of q",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-15,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 1.9973824048510527e-08,
+    "reference_below_min_normal": 0.000364963503649635
+  },
+  "tendency_loc_a": {
+    "meaning": "cloud-scheme tendency of cloud fraction",
+    "units": "1/s",
+    "hi": 0.01,
+    "floor": 1e-13,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 0.0002777777777777778,
+    "reference_below_min_normal": 0.0020437956204379564
+  },
+  "tendency_loc_cld": {
+    "meaning": "cloud-scheme tendency of the 5 species",
+    "units": "kg/kg/s",
+    "hi": 1e-05,
+    "floor": 1e-17,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 1.2224810361477872e-08,
+    "reference_below_min_normal": 7.299270072992701e-05
+  },
+  "pcovptot": {
+    "meaning": "precipitation fraction",
+    "units": "1",
+    "hi": 1.0,
+    "floor": 1e-06,
+    "unc": {
+      "abs": 0.1
+    },
+    "basis": "radar ~0.1",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 1.0,
+    "reference_below_min_normal": 0.0
+  },
+  "prainfrac_toprfz": {
+    "meaning": "rain fraction at top of refreezing layer",
+    "units": "1",
+    "hi": 1.0,
+    "floor": 1e-06,
+    "unc": {
+      "abs": 0.1
+    },
+    "basis": "~0.1",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 0.0,
+    "reference_below_min_normal": 0.0
+  },
+  "pfplsl": {
+    "meaning": "rain precipitation flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.1,
+    "floor": 1e-12,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "precipitation flux; gauges/radar 10-30%",
+    "format": "e7m4",
+    "bits": 12,
+    "max": 3.5740566642812256e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 0.0,
+    "reference_below_min_normal": 0.0
+  },
+  "pfplsn": {
+    "meaning": "snow precipitation flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.1,
+    "floor": 1e-12,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "precipitation flux; gauges/radar 10-30%",
+    "format": "e7m4",
+    "bits": 12,
+    "max": 3.5740566642812256e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 2.96995800410763e-05,
+    "reference_below_min_normal": 0.0
+  },
+  "pfsqlf": {
+    "meaning": "liquid flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.1,
+    "floor": 1e-12,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "precipitation flux; gauges/radar 10-30%",
+    "format": "e7m4",
+    "bits": 12,
+    "max": 3.5740566642812256e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 4.080862802486857e-06,
+    "reference_below_min_normal": 0.0
+  },
+  "pfsqif": {
+    "meaning": "ice flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.1,
+    "floor": 1e-12,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "precipitation flux; gauges/radar 10-30%",
+    "format": "e7m4",
+    "bits": 12,
+    "max": 3.5740566642812256e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 3.887836598166918e-06,
+    "reference_below_min_normal": 0.0
+  },
+  "pfsqrf": {
+    "meaning": "rain flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.1,
+    "floor": 1e-12,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "precipitation flux; gauges/radar 10-30%",
+    "format": "e7m4",
+    "bits": 12,
+    "max": 3.5740566642812256e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 4.080862802486857e-06,
+    "reference_below_min_normal": 0.0
+  },
+  "pfsqsf": {
+    "meaning": "snow flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.1,
+    "floor": 1e-12,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "precipitation flux; gauges/radar 10-30%",
+    "format": "e7m4",
+    "bits": 12,
+    "max": 3.5740566642812256e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 3.860349895496213e-06,
+    "reference_below_min_normal": 0.0
+  },
+  "pfhpsl": {
+    "meaning": "enthalpy flux of rain",
+    "units": "J m-2 s-1",
+    "hi": 300000.0,
+    "floor": 1e-06,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "flux x latent heat; 10-30%",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 0.0,
+    "reference_below_min_normal": 0.0
+  },
+  "pfhpsn": {
+    "meaning": "enthalpy flux of snow",
+    "units": "J m-2 s-1",
+    "hi": 300000.0,
+    "floor": 1e-06,
+    "unc": {
+      "rel": 0.1
+    },
+    "basis": "flux x latent heat; 10-30%",
+    "format": "e6m4",
+    "bits": 11,
+    "max": 8321499136.0,
+    "min_normal": 9.313225746154785e-10,
+    "ulp_rel": 0.0625,
+    "reference_max_abs": 84.18345962643076,
+    "reference_below_min_normal": 0.0
+  },
+  "pfsqltur": {
+    "meaning": "turbulent liquid flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.01,
+    "floor": 1e-14,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 8.115949343061943e-07,
+    "reference_below_min_normal": 0.0
+  },
+  "pfsqitur": {
+    "meaning": "turbulent ice flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.01,
+    "floor": 1e-14,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 2.651690301090085e-06,
+    "reference_below_min_normal": 0.0
+  },
+  "pfcqlng": {
+    "meaning": "negative-fixer liquid flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.01,
+    "floor": 1e-14,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 3.55556429080823e-08,
+    "reference_below_min_normal": 0.0
+  },
+  "pfcqnng": {
+    "meaning": "negative-fixer ice flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.01,
+    "floor": 1e-14,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 5.28501402166249e-07,
+    "reference_below_min_normal": 0.0
+  },
+  "pfcqrng": {
+    "meaning": "negative-fixer rain flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.01,
+    "floor": 1e-14,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 3.55556429080823e-08,
+    "reference_below_min_normal": 0.0
+  },
+  "pfcqsng": {
+    "meaning": "negative-fixer snow flux",
+    "units": "kg m-2 s-1",
+    "hi": 0.01,
+    "floor": 1e-14,
+    "unc": {
+      "rel": 0.5
+    },
+    "basis": "model-internal; model uncertainty ~50-100%",
+    "format": "e7m1",
+    "bits": 9,
+    "max": 2.7670116110564327e+19,
+    "min_normal": 2.168404344971009e-19,
+    "ulp_rel": 0.5,
+    "reference_max_abs": 5.28501402166249e-07,
+    "reference_below_min_normal": 0.0
+  }
+}

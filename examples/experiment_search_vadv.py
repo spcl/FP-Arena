@@ -69,6 +69,35 @@ INPUTS = {
 }
 
 
+def build_experiment(name: str) -> ExperimentConfig:
+    """The vadv program (optimized), its sizes, inputs and GPU settings, as an experiment."""
+    sdfg = vadv.to_sdfg(simplify=True)
+    for desc in sdfg.arrays.values():
+        if isinstance(desc, dc.data.Array) and len(desc.shape) == 3:
+            n0, n1, _ = desc.shape
+            desc.strides = (n1, 1, n0 * n1)
+    sdfg = aopt.auto_optimize(sdfg, dc.DeviceType.CPU)
+    sdfg.apply_transformations_repeated(LoopToMap)
+    sdfg.apply_transformations_repeated(TrivialMapElimination)
+    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(PruneConnectors)
+    sdfg.simplify()
+    InsertExplicitCopies().apply_pass(sdfg, {})
+    sdfg.apply_transformations_repeated(MoveLoopIntoMap, options={"cfg_body": True})
+    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.simplify()
+
+    return ExperimentConfig(
+        name=name,
+        program=sdfg,
+        symbols={"I": I, "J": J, "K": K},
+        inputs=INPUTS,
+        target="gpu",
+        gpu_vectorize=True,
+        gpu_block_size=(256, 1, 1),
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="vadv precision selection search")
     parser.add_argument(
@@ -108,31 +137,7 @@ def main() -> None:
     scopes = set(args.knobs)
     tag = "_".join(s for s in ("overrides", "constants") if s in scopes) or "sources"
 
-    sdfg = vadv.to_sdfg(simplify=True)
-    for desc in sdfg.arrays.values():
-        if isinstance(desc, dc.data.Array) and len(desc.shape) == 3:
-            n0, n1, _ = desc.shape
-            desc.strides = (n1, 1, n0 * n1)
-    sdfg = aopt.auto_optimize(sdfg, dc.DeviceType.CPU)
-    sdfg.apply_transformations_repeated(LoopToMap)
-    sdfg.apply_transformations_repeated(TrivialMapElimination)
-    sdfg.apply_transformations_repeated(MapFusion)
-    sdfg.apply_transformations_repeated(PruneConnectors)
-    sdfg.simplify()
-    InsertExplicitCopies().apply_pass(sdfg, {})
-    sdfg.apply_transformations_repeated(MoveLoopIntoMap, options={"cfg_body": True})
-    sdfg.apply_transformations_repeated(MapFusion)
-    sdfg.simplify()
-
-    experiment = ExperimentConfig(
-        name=f"vadv_{tag}",
-        program=sdfg,
-        symbols={"I": I, "J": J, "K": K},
-        inputs=INPUTS,
-        target="gpu",
-        gpu_vectorize=True,
-        gpu_block_size=(256, 1, 1),
-    )
+    experiment = build_experiment(f"vadv_{tag}")
 
     budget = ErrorBudget(limits={"snr_var": args.snr_db})
 

@@ -121,7 +121,7 @@ def timestep_snr_floor(
 
 
 if __name__ == "__main__":
-    from corpus.build_cloudsc import build_cloudsc_sdfg
+    from fp_arena.corpus.build_cloudsc import build_cloudsc_sdfg
 
     sdfg = build_cloudsc_sdfg()
     for name, db in timestep_snr_floor(sdfg, outputs=True).items():
