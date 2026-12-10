@@ -38,7 +38,7 @@ def tasklet_code(sdfg: dace.SDFG) -> str:
         for node, _parent in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.Tasklet) and node.label == "scale"
     ]
-    return body
+    return str(body)
 
 
 def test_weak_literal_takes_the_fp16_type_of_its_operand() -> None:
