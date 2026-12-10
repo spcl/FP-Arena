@@ -18,6 +18,8 @@
   With `change_and_propagate_fp_types(..., storage_only=True)` the array is stored as the base type and every use
   computes at the join of the other inputs (or at the site's original type), so a value can be kept narrow while
   all arithmetic runs wide. A storage-only pin without `storage_only=True` is rejected.
+- `fp_arena.transformations.lower_storage_only(sdfg)` lowers storage-only containers to their storage type with an
+  explicit scalar cast at the innermost memlet scope of each read and store (stores to binary16 round once).
 - Weak literals: `constant_type=fp_arena.weak(<type>)` (class `Weak`) makes every float literal take the type of
   the operation it appears in, as JAX's weak types do: `0.5 * a` is fp16 for fp16 `a` and fp64 for fp64 `a`. A
   literal with no float operand takes the base type. A strong `constant_type` still widens the operation.
