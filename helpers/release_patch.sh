@@ -46,7 +46,7 @@ slug="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 # When the CI of that commit fails because a dependency's release broke this repository, fix it in the dependency and
 # release that again. Release order (dependencies first): dace-extended, dace-fortran, fp-arena, dace-relayout and
 # dace-alloy, hpcagent-bench, tactics.
-bumps="$(python3 - "${dry}" <<'EOF'
+pin_bumps() { python3 - "$1" <<'EOF'
 import json
 import pathlib
 import re
@@ -95,15 +95,13 @@ text = re.sub(r"(?:^#[^\n]*\n)*^\[tool\.uv\.sources\]\n(?=\n|\[|\Z)", "", text, 
 if not dry:
     path.write_text(text)
 EOF
-)"
+}
+# Only listed here. They are written after every check passed, so a refused release leaves the tree clean.
+bumps="$(pin_bumps 1)"
 if [[ -n "${bumps}" ]]; then
     echo "=== our packages' newest releases ==="
     echo "${bumps}"
-    if ((dry)); then
-        echo "dry run: the release commit carries these bumps"
-    else
-        [[ ! -f uv.lock ]] || uv lock -q --refresh
-    fi
+    echo "(the release commit carries these bumps)"
 fi
 
 ((dry || github_only)) || [[ -n "${TWINE_USER:-}" && -n "${TWINE_TOKEN:-}" ]] ||
@@ -157,6 +155,10 @@ if ((dry)); then
     uvx twine check --strict "${work}"/dist/*
     echo "dry run: nothing changed; rerun without --dry-run to release ${tag}"
     exit 0
+fi
+if [[ -n "${bumps}" ]]; then
+    pin_bumps 0 >/dev/null
+    [[ ! -f uv.lock ]] || uv lock -q --refresh
 fi
 sed -i "0,/^version = \"${old}\"$/s//version = \"${new}\"/" pyproject.toml
 [[ "$(project version)" == "${new}" ]] || die "could not set version ${new} in pyproject.toml"
