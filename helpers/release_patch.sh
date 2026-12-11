@@ -56,7 +56,8 @@ import tomllib
 import urllib.error
 import urllib.request
 
-OURS = ["dace-extended", "dace-fortran", "fp-arena", "dace-relayout", "dace-alloy", "dace-tactics", "hpcagent-bench"]
+# hpcagent-bench is left out: its pin moves by hand, together with the hpcagent-agent git source it needs.
+OURS = ["dace-extended", "dace-fortran", "fp-arena", "dace-relayout", "dace-alloy", "dace-tactics"]
 dry = sys.argv[1] == "1"
 path = pathlib.Path("pyproject.toml")
 text = path.read_text()
@@ -78,6 +79,11 @@ for name in OURS:
     bound = re.compile(rf'(["\']{re.escape(name)}(?:\[[^\]]*\])?>=)([0-9][0-9.]*)')
     source = re.compile(rf'^{re.escape(name)} = \{{ git = "([^"]+)", (?:rev|tag|branch) = "([^"]+)" \}}\n', re.MULTILINE)
     if not bound.search(text) and not source.search(text):
+        continue
+    # An upper cap (">=1.0.5,<1.0.6") is a deliberate hold: raising only the lower bound would make it unsatisfiable.
+    capped = [m.group(0) for m in re.finditer(rf'{re.escape(name)}(?:\[[^\]]*\])?>=[0-9][0-9.]*\s*,\s*<[^"\']*', text)]
+    if capped:
+        print(f"{name}: capped ({', '.join(capped)}), left alone", file=sys.stderr)
         continue
     version = newest(name)
     if not version:
