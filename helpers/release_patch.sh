@@ -56,7 +56,7 @@ import tomllib
 import urllib.error
 import urllib.request
 
-OURS = ["dace-extended", "dace-fortran", "fp-arena", "dace-relayout", "dace-alloy", "tactics", "hpcagent-bench"]
+OURS = ["dace-extended", "dace-fortran", "fp-arena", "dace-relayout", "dace-alloy", "dace-tactics", "hpcagent-bench"]
 dry = sys.argv[1] == "1"
 path = pathlib.Path("pyproject.toml")
 text = path.read_text()
