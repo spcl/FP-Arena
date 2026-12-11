@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fp-arena"
-version = "0.1.2"
+version = "0.2.0"
 description = "A rapid-prototyping environment for custom floating-point types in DaCe"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -35,7 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-extended = ["dace-extended>=1.0.7"]
+extended = ["dace-extended>=1.0.8"]
 dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
