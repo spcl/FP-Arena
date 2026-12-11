@@ -11,6 +11,7 @@
 #   helpers/release_patch.sh --github-only  # everything but the PyPI upload: the GitHub release carries the dists (no
 #                                       # TWINE_* needed); the next run without it first uploads exactly those to PyPI
 #   helpers/release_patch.sh --without-green-ci  # release without the CI check (CI down); test locally first
+#   helpers/release_patch.sh --minor    # minor release vX.Y.Z -> vX.(Y+1).0; combines with any flag above
 # Needs gh (authenticated), uv, and for the upload TWINE_USER and TWINE_TOKEN in the environment (never in a file).
 # The same script lives in dace-relayout, dace-alloy, dace-fortran, tactics and fp-arena; keep the copies identical.
 set -euo pipefail
@@ -20,13 +21,16 @@ cd "$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 dry=0
 github_only=0
 skip_ci=0
-case "${1:-}" in
-    --dry-run) dry=1 ;;
-    --github-only) github_only=1 ;;
-    --without-green-ci) skip_ci=1 ;;
-    "") ;;
-    *) echo "usage: $0 [--dry-run | --github-only | --without-green-ci]" >&2; exit 2 ;;
-esac
+minor=0
+for arg in "$@"; do
+    case "${arg}" in
+        --dry-run) dry=1 ;;
+        --github-only) github_only=1 ;;
+        --without-green-ci) skip_ci=1 ;;
+        --minor) minor=1 ;;
+        *) echo "usage: $0 [--minor] [--dry-run | --github-only | --without-green-ci]" >&2; exit 2 ;;
+    esac
+done
 
 [[ "$(git branch --show-current)" == main ]] || die "not on main"
 [[ -z "$(git status --porcelain)" ]] || die "the working tree has uncommitted changes"
@@ -124,7 +128,11 @@ upload() { TWINE_USERNAME="${TWINE_USER}" TWINE_PASSWORD="${TWINE_TOKEN}" uvx tw
 name="$(project name)"
 old="$(project version)"
 [[ "${old}" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || die "version '${old}' is not X.Y.Z"
-new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+if ((minor)); then
+    new="${BASH_REMATCH[1]}.$((BASH_REMATCH[2] + 1)).0"
+else
+    new="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((BASH_REMATCH[3] + 1))"
+fi
 tag="v${new}"
 # A release made with --github-only reaches PyPI on the next run without it: exactly the dists its GitHub release
 # carries, before anything new is released.

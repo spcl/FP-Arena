@@ -2,7 +2,7 @@
 
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-11)
 
 ### Added
 
@@ -33,6 +33,14 @@
   compute type cannot be determined now raises instead of being left uncast.
 - Only the stochastic-rounding and MPFR types disable fast-math; SDFGs that use only storage floats (or only the
   timers) keep DaCe's default compiler flags.
+- The package, tests and examples are typed: mypy (strict) and pyright (standard) run in pre-commit and CI.
+
+### Fixed
+
+- `change_and_propagate_fp_types` visits the branches of a `ConditionalBlock`.
+- Screening respects its evaluation budget, and stochastic rounding keeps special values (NaN, infinities).
+- `run_error` reports `snr_var = -inf` when the error variance overflows.
+- The CloudSC corpus imports work again.
 
 ## 0.1.2 (2026-12-03)
 
