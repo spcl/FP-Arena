@@ -38,16 +38,14 @@ git fetch -q origin main --tags
 head="$(git rev-parse HEAD)"
 [[ "${head}" == "$(git rev-parse origin/main)" ]] || die "main is not origin/main; pull or push first"
 slug="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
-pins_pr="$(gh pr list -R "${slug}" --state open --json number,headRefName,url -q '.[] | select(.headRefName | startswith("pins/")) | .url')"
-[[ -z "${pins_pr}" ]] || die "a pin-bump PR is open (${pins_pr}): merge it once its CI is green, then rerun"
 
 # Phase 1: our packages this repository depends on move to their newest releases first, so a release never ships stale
 # pins: each `>=` lower bound rises to the newest PyPI version, and a [tool.uv.sources] git pin of one of them is
 # dropped, so the package resolves to that PyPI release: our packages pin released versions, never git tags or commits.
-# A pin bump is a change like any other, tested where it lands: when anything moved, the bump goes to a pins/*
-# branch and a pull request to main, and the script stops. Merge the PR once its CI is green, then rerun; when that CI
-# fails because a dependency's release broke this repository, fix it in the dependency and release that again. Release order (dependencies first): dace-extended, dace-fortran, fp-arena,
-# dace-relayout and dace-alloy, hpcagent-bench, tactics.
+# The bumps (and the relocked uv.lock) go into the release commit itself, pushed to main with the tag; no pull request.
+# When the CI of that commit fails because a dependency's release broke this repository, fix it in the dependency and
+# release that again. Release order (dependencies first): dace-extended, dace-fortran, fp-arena, dace-relayout and
+# dace-alloy, hpcagent-bench, tactics.
 bumps="$(python3 - "${dry}" <<'EOF'
 import json
 import pathlib
@@ -102,20 +100,10 @@ if [[ -n "${bumps}" ]]; then
     echo "=== our packages' newest releases ==="
     echo "${bumps}"
     if ((dry)); then
-        echo "dry run: a release first opens a pull request with these bumps and stops for its CI"
-        exit 0
+        echo "dry run: the release commit carries these bumps"
+    else
+        [[ ! -f uv.lock ]] || uv lock -q --refresh
     fi
-    [[ ! -f uv.lock ]] || uv lock -q --refresh
-    branch="pins/$(date +%Y%m%d-%H%M%S)"
-    git switch -q -c "${branch}"
-    git add -A
-    git commit -q -m "Pin the newest releases of our packages" -m "${bumps}"
-    git push -q origin "${branch}"
-    pr="$(gh pr create -R "${slug}" --base main --head "${branch}" --title "Pin the newest releases of our packages" \
-        --body "${bumps}")"
-    git switch -q main
-    echo "opened ${pr}; merge it once its CI is green, then rerun $0"
-    exit 0
 fi
 
 ((dry || github_only)) || [[ -n "${TWINE_USER:-}" && -n "${TWINE_TOKEN:-}" ]] ||
@@ -182,7 +170,7 @@ if ! grep -q "^## ${new} " CHANGELOG.md; then
 fi
 notes="$(awk -v v="## ${new} " 'index($0, v) == 1 { on = 1; next } on && /^## / { exit } on' CHANGELOG.md)"
 git add -A
-git commit -q -m "Release ${tag}"
+git commit -q -m "Release ${tag}" ${bumps:+-m "${bumps}"}
 git tag -a "${tag}" -m "${name} ${new}"
 uv build -q -o "${work}/dist"
 uvx twine check --strict "${work}"/dist/*
