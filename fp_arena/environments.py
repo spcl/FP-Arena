@@ -74,6 +74,30 @@ class FPArenaStorage:
 
 
 @dace.library.environment
+class FPArenaBlocked:
+    """The header-only blocked integer-payload codec (``fp_arena::blocked``)."""
+
+    cmake_minimum_version: ClassVar[str | None] = None
+    cmake_packages: ClassVar[list[str]] = []
+    cmake_variables: ClassVar[dict[str, str]] = {}
+    cmake_includes: ClassVar[list[str]] = [INCLUDE_DIR]
+    cmake_libraries: ClassVar[list[str]] = []
+    cmake_compile_flags: ClassVar[list[str]] = []
+    cmake_link_flags: ClassVar[list[str]] = []
+    cmake_files: ClassVar[list[str]] = []
+
+    headers: ClassVar[dict[str, list[str]]] = {
+        "frame": ["fp_arena/blocked_float.h"],
+        "cuda": ["fp_arena/blocked_float.h"],
+        "hip": ["fp_arena/blocked_float.h"],
+    }
+    state_fields: ClassVar[list[str]] = []
+    init_code: ClassVar[str] = ""
+    finalize_code: ClassVar[str] = ""
+    dependencies: ClassVar[list[type]] = []
+
+
+@dace.library.environment
 class MPFR:
     """
     The ``dace::mpfr<P>`` wrapper and the ``libmpfr`` it calls into.
