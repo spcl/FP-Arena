@@ -299,7 +299,7 @@ def run_lowered(
     }
     actual_a = np.array(a, copy=True)
     actual_b = np.array(b, copy=True)
-    result.sdfg(A=actual_a, B=actual_b, **{
+    result.sdfg(N=len(a), A=actual_a, B=actual_b, **{
         result.arrays[source].status: status for source, status in statuses.items()
     })
     return actual_a, actual_b, statuses
@@ -349,7 +349,9 @@ def test_asymmetric_rank2_sdfg_matches_numpy_layout() -> None:
     a = np.arange(20, dtype=np.float64).reshape(4, 5).copy()
     b = a.copy()
     statuses = {source: np.zeros((2, 2, 2, 3), np.int32) for source in result.arrays}
-    result.sdfg(A=a, B=b, **{result.arrays[source].status: status for source, status in statuses.items()})
+    result.sdfg(M=a.shape[0], N=a.shape[1], A=a, B=b, **{
+        result.arrays[source].status: status for source, status in statuses.items()
+    })
     fp_arena.check_blocked_status(statuses)
     fmt = BlockedFormat(tile=(3, 2, 1))
     initial_a = reference_encode(a, fmt)
@@ -366,23 +368,6 @@ def assert_unchanged_on_refusal(
     with pytest.raises(fp_arena.BlockedLoweringError):
         fp_arena.lower_blocked_storage(sdfg, records)
     assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
-
-
-def metadata_pairs() -> tuple[Any, dict[str, dict[str, Any]]]:
-    sdfg = dace.SDFG("metadata_pairs")
-    for values, scales, source in (("V", "S", "A"), ("W", "T", "B")):
-        sdfg.add_array(values, [3, 2], dace.int8)
-        sdfg.add_array(scales, [3], dace.float64)
-        sdfg.add_array(source, [5], dace.float64)
-    records = {
-        values: {
-            "scales": scales, "logical_shape": ["5"], "block_grid": ["int_ceil(5, 2)"], "tile": [2, 1, 1],
-            "rank": 1, "data_dtype": "int8", "scale_dtype": "float64", "compute_dtype": "float64",
-            "scale_policy": "linear", "source": source,
-        }
-        for values, scales, source in (("V", "S", "A"), ("W", "T", "B"))
-    }
-    return sdfg, records
 
 
 @pytest.mark.parametrize("collision", ["shared_scales", "scales_is_values", "values_is_scales"])
@@ -421,7 +406,7 @@ def test_preserved_source_name_participates_in_status_collision_avoidance() -> N
     actual_a = SUCCESS_A.copy()
     actual_b = SUCCESS_B.copy()
     statuses = {source: np.zeros((3, 2), np.int32) for source in result.arrays}
-    result.sdfg(V_blocked_status=actual_a, B=actual_b, **{
+    result.sdfg(N=len(actual_a), V_blocked_status=actual_a, B=actual_b, **{
         result.arrays[source].status: status for source, status in statuses.items()
     })
     fp_arena.check_blocked_status(statuses)
@@ -552,7 +537,7 @@ def test_legal_read_modify_write_decodes_before_native_arithmetic() -> None:
     result = fp_arena.lower_blocked_storage(sdfg, records)
     actual_a = SUCCESS_A.copy()
     status = np.zeros((3, 2), np.int32)
-    result.sdfg(A=actual_a, **{result.arrays["A"].status: status})
+    result.sdfg(N=len(actual_a), A=actual_a, **{result.arrays["A"].status: status})
     fp_arena.check_blocked_status({"A": status})
     fmt = BlockedFormat(tile=(2, 1, 1))
     initial = reference_encode(SUCCESS_A, fmt)
@@ -592,7 +577,7 @@ def test_block_map_constant_nonzero_lane_executes_and_bad_lane_is_refused() -> N
     result = fp_arena.lower_blocked_storage(sdfg, {"V": record})
     actual = SUCCESS_A.copy()
     status = np.zeros((3, 2), np.int32)
-    result.sdfg(A=actual, **{result.arrays["A"].status: status})
+    result.sdfg(N=len(actual), A=actual, **{result.arrays["A"].status: status})
     fp_arena.check_blocked_status({"A": status})
     fmt = BlockedFormat(tile=(2, 1, 1))
     initial = reference_encode(SUCCESS_A, fmt)
@@ -821,13 +806,14 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
     sdfg, records = stencil_sdfg()
     lowered = fp_arena.lower_blocked_storage(sdfg, records)
     snapshot = json.dumps(lowered.sdfg.to_json(), sort_keys=True)
-    result = fp_arena.rescale_blocked_array(lowered.sdfg, "W")
+    result = fp_arena.rescale_blocked_array(lowered.sdfg, lowered.arrays["B"])
     assert json.dumps(lowered.sdfg.to_json(), sort_keys=True) == snapshot
     actual_a = SUCCESS_A.copy()
     actual_b = SUCCESS_B.copy()
     statuses = {source: np.zeros((3, 2), np.int32) for source in lowered.arrays}
     refit_status = np.zeros((3, 2), np.int32)
     result.sdfg(
+        N=len(actual_a),
         A=actual_a,
         B=actual_b,
         **{lowered.arrays[source].status: status for source, status in statuses.items()},
@@ -837,16 +823,19 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
     stored = fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64", storage=True)
     expected = reference_decode(reference_rescale(stored))
     np.testing.assert_array_equal(actual_b, expected)
-    assert fp_arena.blocked_array_metadata(result.sdfg, "W")["scale_policy"] == "linear"
+    assert result.metadata["scale_policy"] == "linear"
 
     proposed_sdfg = copy.deepcopy(lowered.sdfg)
     proposed_sdfg.add_array("proposed", [grid("N", 2)], dace.float64)
-    fixed = fp_arena.rescale_blocked_array(proposed_sdfg, "W", new_scales="proposed", scale_policy="power_of_two")
+    fixed = fp_arena.rescale_blocked_array(
+        proposed_sdfg, lowered.arrays["B"], new_scales="proposed", scale_policy="power_of_two"
+    )
     fixed_a = SUCCESS_A.copy()
     fixed_b = SUCCESS_B.copy()
     fixed_statuses = {source: np.zeros((3, 2), np.int32) for source in lowered.arrays}
     fixed_rescale_status = np.zeros((3, 2), np.int32)
     fixed.sdfg(
+        N=len(fixed_a),
         A=fixed_a,
         B=fixed_b,
         proposed=np.full(3, np.finfo(np.float64).tiny),
@@ -859,7 +848,7 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
     np.testing.assert_array_equal(
         fixed_b, fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64")
     )
-    assert fp_arena.blocked_array_metadata(fixed.sdfg, "W")["scale_policy"] == "power_of_two"
+    assert fixed.metadata["scale_policy"] == "power_of_two"
 
 
 def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_replacement() -> None:
@@ -868,7 +857,7 @@ def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_repla
     sdfg.arrays["fp"] = sdfg.arrays.pop("T")
     lowered = fp_arena.lower_blocked_storage(sdfg, records)
     lowered.sdfg.add_array("proposed", [grid("N", 2)], dace.float64)
-    result = fp_arena.rescale_blocked_array(lowered.sdfg, "W", new_scales="proposed")
+    result = fp_arena.rescale_blocked_array(lowered.sdfg, lowered.arrays["B"], new_scales="proposed")
 
     rescale_state = next(state for state in result.sdfg.states() if any(
         isinstance(node, dace.nodes.Tasklet) and node.label == "blocked_rescale_W" for node in state.nodes()
@@ -886,6 +875,7 @@ def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_repla
     statuses = {source: np.zeros((3, 2), np.int32) for source in lowered.arrays}
     refit_status = np.zeros((3, 2), np.int32)
     result.sdfg(
+        N=len(actual_a),
         A=actual_a,
         B=actual_b,
         proposed=proposed,
@@ -897,61 +887,14 @@ def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_repla
     np.testing.assert_array_equal(actual_b, expected)
 
 
-def test_metadata_json_roundtrip_deepcopy_remove_and_rename() -> None:
-    sdfg = dace.SDFG("metadata")
-    sdfg.add_array("V", [3, 2], dace.int8)
-    sdfg.add_array("S", [3], dace.float64)
-    sdfg.add_array("A", [5], dace.float64)
-    record = {
-        "scales": "S", "logical_shape": ["5"], "block_grid": ["int_ceil(5, 2)"], "tile": [2, 1, 1],
-        "rank": 1, "data_dtype": "int8", "scale_dtype": "float64", "compute_dtype": "float64",
-        "scale_policy": "linear", "source": "A",
-    }
-    fp_arena.register_blocked_array(sdfg, "V", record)
-    restored = dace.SDFG.from_json(json.loads(json.dumps(sdfg.to_json())))
-    assert fp_arena.blocked_array_metadata(restored, "V") == record
-    duplicate = copy.deepcopy(restored)
-    assert fp_arena.blocked_array_metadata(duplicate, "V") == record
-    duplicate.replace_dict({"V": "W"})
-    fp_arena.rename_blocked_array(duplicate, "V", "W")
-    assert fp_arena.blocked_array_metadata(duplicate, "W") == record
-    fp_arena.remove_blocked_array(duplicate, "W")
-    with pytest.raises(fp_arena.BlockedLoweringError):
-        fp_arena.blocked_array_metadata(duplicate, "W")
-
-
-@pytest.mark.parametrize("collision", ["shared_scales", "scales_is_values", "values_is_scales"])
-def test_registration_rejects_values_scales_ownership_collisions_immutably(
-    collision: str,
-) -> None:
-    sdfg, records = metadata_pairs()
-    fp_arena.register_blocked_array(sdfg, "V", records["V"])
-    fp_arena.register_blocked_array(sdfg, "W", records["W"])
-    sdfg.add_array("C", [5], dace.float64)
-    candidate = copy.deepcopy(records["W"])
-    candidate["source"] = "C"
-    values_name = "X"
-    if collision == "values_is_scales":
-        values_name = "T"
-        candidate["scales"] = "U"
-        sdfg.add_array("U", [3], dace.float64)
-    else:
-        sdfg.add_array("X", [3, 2], dace.int8)
-        if collision == "scales_is_values":
-            candidate["scales"] = "W"
-    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError, match="unique, disjoint ownership"):
-        fp_arena.register_blocked_array(sdfg, values_name, candidate)
-    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
-
-
-def test_registration_refuses_logical_source_compute_dtype_mismatch_immutably() -> None:
-    sdfg, records = metadata_pairs()
-    sdfg.arrays["A"].dtype = dace.float32
-    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
+def test_rescale_refuses_logical_source_compute_dtype_mismatch_immutably() -> None:
+    sdfg, records = stencil_sdfg()
+    lowered = fp_arena.lower_blocked_storage(sdfg, records)
+    lowered.sdfg.arrays["B"].dtype = dace.float32
+    snapshot = json.dumps(lowered.sdfg.to_json(), sort_keys=True)
     with pytest.raises(fp_arena.BlockedLoweringError, match="logical source dtype"):
-        fp_arena.register_blocked_array(sdfg, "V", records["V"])
-    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
+        fp_arena.rescale_blocked_array(lowered.sdfg, lowered.arrays["B"])
+    assert json.dumps(lowered.sdfg.to_json(), sort_keys=True) == snapshot
 
 
 def test_wcr_and_direct_copy_refusals_are_immutable() -> None:

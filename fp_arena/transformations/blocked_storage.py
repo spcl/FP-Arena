@@ -1,5 +1,5 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""JSON metadata, checked SoA lowering, and whole-block rescaling."""
+"""Binding records, checked SoA lowering, and whole-block rescaling."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
     _states_in_order,
 )
 
-METADATA_VERSION = 1
 POLICIES = ("linear", "power_of_two")
 NATIVE_DTYPES = {"float32": dace.float32, "float64": dace.float64}
 STATUS_NAMES = {
@@ -112,6 +111,7 @@ class BlockedRescaleResult:
     values: str
     scales: str
     status: str
+    metadata: dict[str, Any]
 
 
 @dataclass
@@ -124,32 +124,6 @@ class AccessPlan:
     entry: nodes.MapEntry | None
     exit_node: nodes.MapExit | None
     coordinates: tuple[str, ...]
-
-
-def empty_metadata_namespace() -> dict[str, Any]:
-    return {"version": METADATA_VERSION, "arrays": {}}
-
-
-def metadata_namespace(sdfg: dace.SDFG, create: bool = False) -> dict[str, Any]:
-    """Return the validated FP-Arena blocked metadata namespace."""
-    root = sdfg.frontend_metadata.setdefault("fp_arena", {}) if create else sdfg.frontend_metadata.get("fp_arena", {})
-    if not isinstance(root, dict):
-        raise BlockedLoweringError("frontend_metadata['fp_arena'] must be a dictionary")
-    if create:
-        namespace = root.setdefault("blocked_fp", empty_metadata_namespace())
-    else:
-        namespace = root.get("blocked_fp")
-    if namespace is None:
-        return empty_metadata_namespace()
-    if not isinstance(namespace, dict) or namespace.get("version") != METADATA_VERSION:
-        raise BlockedLoweringError("unsupported or missing blocked metadata version")
-    if not isinstance(namespace.get("arrays"), dict):
-        raise BlockedLoweringError("blocked metadata arrays must be a dictionary")
-    try:
-        json.dumps(namespace, allow_nan=False)
-    except (TypeError, ValueError) as error:
-        raise BlockedLoweringError("blocked metadata must be JSON-safe") from error
-    return namespace
 
 
 def normalize_symbolic_expression(expression: Any) -> Any:
@@ -261,59 +235,6 @@ def validate_registered_descriptors(sdfg: dace.SDFG, values_name: str, record: M
             raise BlockedLoweringError("blocked metadata disagrees with logical source dtype")
         if not symbolic_dimensions_match(source.shape, record["logical_shape"]):
             raise BlockedLoweringError("blocked metadata disagrees with logical source shape")
-
-
-def register_blocked_array(sdfg: dace.SDFG, values_name: str, record: Mapping[str, Any]) -> None:
-    """Register one values/scales pair atomically after validating descriptors."""
-    checked = validate_metadata_record(record, values_name)
-    namespace = copy.deepcopy(metadata_namespace(sdfg))
-    if values_name in namespace["arrays"]:
-        raise BlockedLoweringError(f"blocked array {values_name!r} is already registered")
-    validate_values_scales_ownership(
-        {name: item["scales"] for name, item in namespace["arrays"].items()} | {values_name: checked["scales"]}
-    )
-    validate_registered_descriptors(sdfg, values_name, checked)
-    namespace["arrays"][values_name] = checked
-    root = sdfg.frontend_metadata.setdefault("fp_arena", {})
-    if not isinstance(root, dict):
-        raise BlockedLoweringError("frontend_metadata['fp_arena'] must be a dictionary")
-    root["blocked_fp"] = namespace
-
-
-def blocked_array_metadata(sdfg: dace.SDFG, values_name: str) -> dict[str, Any]:
-    """Look up and validate one registered pair; scale names are never inferred."""
-    namespace = metadata_namespace(sdfg)
-    if values_name not in namespace["arrays"]:
-        raise BlockedLoweringError(f"no blocked binding registered for {values_name!r}")
-    validate_values_scales_ownership({name: item["scales"] for name, item in namespace["arrays"].items()})
-    record = validate_metadata_record(namespace["arrays"][values_name], values_name)
-    validate_registered_descriptors(sdfg, values_name, record)
-    return record
-
-
-def remove_blocked_array(sdfg: dace.SDFG, values_name: str) -> None:
-    """Remove one registered pair without touching either data descriptor."""
-    namespace = copy.deepcopy(metadata_namespace(sdfg))
-    if values_name not in namespace["arrays"]:
-        raise BlockedLoweringError(f"no blocked binding registered for {values_name!r}")
-    del namespace["arrays"][values_name]
-    sdfg.frontend_metadata["fp_arena"]["blocked_fp"] = namespace
-
-
-def rename_blocked_array(sdfg: dace.SDFG, old_name: str, new_name: str) -> None:
-    """Rename a metadata key after its values descriptor has been renamed."""
-    namespace = metadata_namespace(sdfg)
-    if old_name not in namespace["arrays"]:
-        raise BlockedLoweringError(f"no blocked binding registered for {old_name!r}")
-    record = validate_metadata_record(namespace["arrays"][old_name], old_name)
-    if new_name not in sdfg.arrays or new_name in namespace["arrays"]:
-        raise BlockedLoweringError("new blocked values name is missing or already registered")
-    validate_registered_descriptors(sdfg, new_name, record)
-    updated = copy.deepcopy(namespace)
-    del updated["arrays"][old_name]
-    updated["arrays"][new_name] = record
-    validate_values_scales_ownership({name: item["scales"] for name, item in updated["arrays"].items()})
-    sdfg.frontend_metadata["fp_arena"]["blocked_fp"] = updated
 
 
 def binding_record(binding: BlockedBinding) -> dict[str, Any]:
@@ -1140,7 +1061,7 @@ def lower_blocked_storage(
     lowered = {}
     for binding in normalized.values():
         record = binding_record(binding)
-        register_blocked_array(working, binding.values, record)
+        validate_registered_descriptors(working, binding.values, record)
         lowered[binding.source] = LoweredBlockedArray(
             binding.source, binding.values, binding.scales, statuses[binding.values], copy.deepcopy(record)
         )
@@ -1256,6 +1177,10 @@ def rescale_code(
             "}",
             "}",
             "_scale = fp_new_scale;",
+            "} else {",
+            # A refused block keeps its old payload and scale: every output is written on both paths
+            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _values[fp_offset] = _old_values[fp_offset]; }}",
+            "_scale = fp_old_scale;",
             "}",
         ]
     )
@@ -1319,7 +1244,7 @@ def output_decode_states(sdfg: dace.SDFG, source: str) -> list[dace.SDFGState]:
 
 def rescale_blocked_array(
     sdfg: dace.SDFG,
-    values_name: str,
+    array: LoweredBlockedArray,
     *,
     new_scales: str | None = None,
     scale_policy: str | None = None,
@@ -1327,13 +1252,15 @@ def rescale_blocked_array(
     """Refit every block from current decoded values before native output decoding.
 
     :param sdfg: A program returned by :func:`lower_blocked_storage`.
-    :param values_name: Registered physical values array to rescale.
+    :param array: The lowered pair to rescale, from that program's :class:`BlockedLoweringResult`.
     :param new_scales: Optional existing descriptor with one proposed scale per block.
-    :param scale_policy: Optional replacement for this operation and its serialized metadata.
-    :returns: A transformed deep copy and a new non-transient per-element status array.
+    :param scale_policy: Optional replacement for this operation and the returned binding record.
+    :returns: A transformed deep copy, a new non-transient per-element status array, and the updated record.
     """
     working = copy.deepcopy(sdfg)
-    record = blocked_array_metadata(working, values_name)
+    values_name = array.values
+    record = validate_metadata_record(array.metadata, values_name)
+    validate_registered_descriptors(working, values_name, record)
     policy = record["scale_policy"] if scale_policy is None else scale_policy
     if policy not in POLICIES:
         raise BlockedLoweringError("rescale scale_policy must be linear or power_of_two")
@@ -1361,11 +1288,9 @@ def rescale_blocked_array(
         add_rescale_map(working, rescale_state, values_name, record, status_name, new_scales, policy)
     updated = copy.deepcopy(record)
     updated["scale_policy"] = policy
-    remove_blocked_array(working, values_name)
-    register_blocked_array(working, values_name, updated)
     _apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
     working.validate()
-    return BlockedRescaleResult(working, values_name, record["scales"], status_name)
+    return BlockedRescaleResult(working, values_name, record["scales"], status_name, updated)
 
 
 def check_blocked_status(statuses: Mapping[str, np.ndarray]) -> None:
