@@ -153,6 +153,15 @@ def test_fixed_scale_rejects_nonfinite_and_bad_scales(scale_dtype: Any) -> None:
     assert error.value.code == "out_of_range"
 
 
+def test_scale_underflowing_the_compute_dtype_is_invalid() -> None:
+    # Reproducer: a float64 scale below float32's subnormal floor narrowed to zero and divided by it
+    fmt = BlockedFormat(scale_dtype=np.float64, tile=(1, 1, 1))
+    for value in (0.0, 1.0):
+        with pytest.raises(BlockedCodecError) as error:
+            encode_scalar(value, 1e-50, fmt, np.float32)
+        assert error.value.code == "invalid_scale"
+
+
 @pytest.mark.parametrize("compute_dtype", COMPUTE_DTYPES)
 def test_exhaustive_int8_decode(compute_dtype: Any) -> None:
     raw = np.arange(-128, 128, dtype=np.int16)

@@ -142,7 +142,12 @@ FP_ARENA_HD inline auto encode(C value, T scale) -> encode_result<C, D, T> {
   if (!std::isfinite(value)) {
     return {D(0), status::non_finite};
   }
-  const C normalized = value / static_cast<C>(scale);
+  // A scale finite in T can still underflow to zero in a narrower C
+  const C compute_scale = static_cast<C>(scale);
+  if (!(compute_scale > C(0))) {
+    return {D(0), status::invalid_scale};
+  }
+  const C normalized = value / compute_scale;
   if (!std::isfinite(normalized)) {
     return {D(0), status::out_of_range};
   }
@@ -248,12 +253,19 @@ public:
     return value_view[offset(x_index, y_index, z_index)];
   }
 
+  /// Decoded element ``index``; NaN when ``index`` is outside the block (device code cannot throw).
   template <ieee_compute C = double> [[nodiscard]] FP_ARENA_HD auto to(std::size_t index) const -> C {
+    if (index >= volume) {
+      return std::numeric_limits<C>::quiet_NaN();
+    }
     const auto value_view = std::span{values};
     return blocked::decode<C>(value_view[index], scale);
   }
 
   template <ieee_compute C = double> FP_ARENA_HD auto store(std::size_t index, C value) -> status {
+    if (index >= volume) {
+      return status::invalid_index;
+    }
     const auto result = blocked::encode<C, D, T>(value, scale);
     if (result.code != status::ok) {
       return result.code;

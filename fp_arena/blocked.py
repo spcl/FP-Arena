@@ -208,7 +208,11 @@ def encode_scalar(
         native = compute_type(value)
         if not np.isfinite(native):
             raise BlockedCodecError("non_finite", "blocked codec: cannot encode NaN or infinity")
-        normalized = compute_type(native / compute_type(checked_scale))
+        compute_scale = compute_type(checked_scale)
+        if not compute_scale > 0:
+            # A scale valid in its own dtype can still underflow to zero in a narrower compute dtype
+            raise BlockedCodecError("invalid_scale", "blocked codec: scale underflows the compute dtype")
+        normalized = compute_type(native / compute_scale)
         if not np.isfinite(normalized):
             raise BlockedCodecError("out_of_range", "blocked codec: normalized value exceeds the compute range")
         rounded = compute_type(np.rint(normalized))

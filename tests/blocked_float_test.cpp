@@ -87,6 +87,9 @@ auto test_scalar_rounding_and_raw_decode() -> void {
   require(encode<double>(1.0, 0.0).code == status::invalid_scale);
   require(encode<double>(1.0, -1.0).code == status::invalid_scale);
   require(encode<double>(1.0, std::numeric_limits<double>::infinity()).code == status::invalid_scale);
+  // Reproducer: a double scale below float's subnormal floor narrowed to zero and divided by it
+  require(encode<float>(0.0F, 1e-50).code == status::invalid_scale);
+  require(encode<float>(1.0F, 1e-50).code == status::invalid_scale);
 
   for (int raw = raw_int8_minimum; raw <= raw_int8_maximum; ++raw) {
     const auto data = static_cast<std::int8_t>(raw);
@@ -362,7 +365,16 @@ auto test_array_ranks_and_shapes() -> void {
   require(invalid.code() == status::invalid_shape);
 }
 
+// Reproducer: store and to indexed past the block without a check
+auto test_out_of_block_index_is_refused() -> void {
+  fp_arena::blocked::block<4> tile;
+  require(tile.store(4, 0.5) == status::invalid_index);
+  require(tile.store(3, 0.5) == status::ok);
+  require(std::isnan(tile.to<double>(4)));
+}
+
 auto run_all_tests() -> void {
+  test_out_of_block_index_is_refused();
   test_scalar_rounding_and_raw_decode();
   test_scale_family<float, scale_policy::linear>();
   test_scale_family<float, scale_policy::power_of_two>();
