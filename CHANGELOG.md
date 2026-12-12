@@ -2,6 +2,14 @@
 
 # Changelog
 
+## 0.3.0 (2026-12-12)
+
+- Blocked storage: an uncommitted map-output tile writes its old payload and scale back (aa7964b)
+- Blocked codec: refuse an index past the block and a scale that underflows the compute type (bb534cc)
+- Blocked storage: rescale takes the lowered binding record, no SDFG metadata (4f2f6de)
+- Add checked blocked floating-point storage (a8a9466)
+- release_patch.sh: a capped pin is left alone; hpcagent-bench moves by hand (same script as dace-alloy) (c30c5c8)
+
 ## Unreleased
 
 ### Added
