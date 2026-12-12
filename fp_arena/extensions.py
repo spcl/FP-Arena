@@ -3,12 +3,11 @@
 Make generated code use the FP-Arena runtime.
 
 An SDFG that uses an FP-Arena type needs the type's C++ header (attached as a
-DaCe environment). The stochastic-rounding and MPFR types also need a build
-without fast-math, because stochastic rounding depends on exact IEEE rounding;
-storage floats encode with integer arithmetic only and keep the default flags,
-so storage-only experiments stay comparable with their baseline. ``import
-fp_arena`` installs both automatically for exactly those SDFGs; every other SDFG
-builds unchanged.
+DaCe environment). Stochastic rounding, MPFR, and blocked codecs also need a
+build without fast-math because their checked rounding/finite operations depend
+on exact IEEE behavior; storage floats keep the default flags so storage-only
+experiments stay comparable with their baseline. ``import fp_arena`` installs
+both automatically for exactly those SDFGs; every other SDFG builds unchanged.
 """
 
 from collections.abc import Callable, Iterator
@@ -21,7 +20,12 @@ from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.nodes import full_class_path
 
-from fp_arena.environments import MPFR, FPArenaSR, FPArenaStorage
+from fp_arena.environments import (
+    MPFR,
+    FPArenaBlocked,
+    FPArenaSR,
+    FPArenaStorage,
+)
 
 # Fast-math flags of the GCC, NVHPC, nvcc and MSVC defaults.
 FAST_MATH_FLAGS = (
@@ -33,17 +37,22 @@ FAST_MATH_FLAGS = (
     "--use_fast_math",
     "/fp:fast",
 )
-COMPILER_ARG_PATHS = (("compiler", "cpu", "args"), ("compiler", "cuda", "args"))
+COMPILER_ARG_PATHS = (
+    ("compiler", "cpu", "args"),
+    ("compiler", "cuda", "args"),
+    ("compiler", "cuda", "hip_args"),
+)
 
 # Each environment with the C-type substrings that need it.
 ENVIRONMENTS = (
     (FPArenaSR, ("fp_arena::float16sr", "fp_arena::float32sr", "fp_arena::float64sr")),
     (MPFR, ("dace::mpfr",)),
     (FPArenaStorage, ("fp_arena::storage_float",)),
+    (FPArenaBlocked, ("fp_arena::blocked::",)),
 )
 
 # The environments whose types need a build without fast-math.
-PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, MPFR)
+PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, FPArenaBlocked, MPFR)
 
 
 def type_strings(sdfg: dace.SDFG) -> Iterator[str]:

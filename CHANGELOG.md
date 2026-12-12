@@ -2,6 +2,17 @@
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Blocked floating-point storage: a checked int8/scale codec with a NumPy reference, C++ runtime, and DaCe SoA
+  lowering for explicit decode/encode and whole-block rescaling.
+
+### Fixed
+
+- Include the CloudSC `.h5` data files in source distributions and wheels.
+
 ## 0.2.0 (2026-12-11)
 
 ### Added
