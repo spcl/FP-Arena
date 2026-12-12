@@ -725,7 +725,14 @@ def map_output_rescale_code(binding: BlockedBinding, blocks: list[str]) -> str:
         "}",
         "}",
         "_scale = fp_fitted.value;",
+        "} else {",
+        # An uncommitted tile keeps its old payload and scale: every output is written on every path
+        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _values[fp_offset] = _old_values[fp_offset]; }}",
+        "_scale = _old_scale;",
         "}",
+        "} else {",
+        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _values[fp_offset] = _old_values[fp_offset]; }}",
+        "_scale = _old_scale;",
         "}",
     ]
     return "\n".join(lines)
@@ -746,6 +753,7 @@ def rewrite_map_output_group(
     compute_type = NATIVE_DTYPES[binding.compute_dtype]
     inputs = {f"_value_{index}": compute_type for index in range(volume)}
     inputs.update({f"_old_status_{index}": dace.int32 for index in range(volume)})
+    inputs.update({"_old_values": dace.pointer(dace.int8), "_old_scale": NATIVE_DTYPES[binding.scale_dtype]})
     codec = state.add_tasklet(
         f"blocked_rescale_output_{binding.values}",
         inputs,
@@ -784,6 +792,8 @@ def rewrite_map_output_group(
     values_expression = f"{binding.values}[{', '.join(blocks)}, {suffix}]"
     scale_expression = f"{binding.scales}[{', '.join(blocks)}]"
     status_expression = f"{status_name}[{', '.join(blocks)}, {suffix}]"
+    add_map_read(sdfg, state, entry, binding.values, values_expression, codec, "_old_values")
+    add_map_read(sdfg, state, entry, binding.scales, scale_expression, codec, "_old_scale")
     exit_node = state.exit_node(entry)
     add_map_write(sdfg, state, exit_node, binding.values, values_expression, codec, "_values")
     add_map_write(sdfg, state, exit_node, binding.scales, scale_expression, codec, "_scale")
