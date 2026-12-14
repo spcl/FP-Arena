@@ -36,7 +36,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-extended = ["dace-extended>=1.1.6"]
+extended = ["dace-extended>=1.1.7"]
 dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
