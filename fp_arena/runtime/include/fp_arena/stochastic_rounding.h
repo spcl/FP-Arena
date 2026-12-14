@@ -193,6 +193,53 @@ FP_ARENA_HD inline double half_bits_to_double(uint16_t h) {
 }
 
 //==========================================================================
+// Deterministic binary16 conversion, round to nearest, ties to even.
+//
+// Pure integer bit manipulation on the IEEE-754 bit patterns (like the
+// storage formats), so it is exact under ``-ffast-math`` and rounds a double
+// to half exactly once: a native ``half(double)`` would round twice
+// (double -> float -> half).
+//==========================================================================
+FP_ARENA_HD inline uint16_t round_to_half_bits(double x) {
+    const uint64_t bits = f64_to_bits(x);
+    const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
+    const int exp = static_cast<int>((bits >> 52) & 0x7FF);
+    const uint64_t mant = bits & ((uint64_t(1) << 52) - 1);
+    if (exp == 0x7FF)
+        return mant ? static_cast<uint16_t>(0x7E00) : static_cast<uint16_t>(sign | 0x7C00u);
+    // value = significand * 2^(e - 52), e the binade of the leading bit.
+    const int e = exp ? exp - 1023 : -1022;
+    const uint64_t sig = exp ? (mant | (uint64_t(1) << 52)) : mant;
+    if (e > 15)
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    uint32_t mag;
+    if (e >= -14) {
+        // Normal half: 10 explicit mantissa bits, ulp 2^(e - 10).
+        constexpr int shift = 42;
+        uint64_t q = sig >> shift;
+        const uint64_t rem = sig & ((uint64_t(1) << shift) - 1);
+        const uint64_t halfway = uint64_t(1) << (shift - 1);
+        if (rem > halfway || (rem == halfway && (q & 1u)))
+            ++q;
+        mag = static_cast<uint32_t>(((e + 15) << 10) + static_cast<int>(q) - 1024);
+    } else {
+        // Subnormal half: ulp 2^-24, so the result is round(sig * 2^(e - 28)).
+        const int shift = 28 - e;
+        const uint64_t q = shift >= 64 ? 0 : sig >> shift;
+        const uint64_t rem = shift >= 64 ? sig : sig & ((uint64_t(1) << shift) - 1);
+        const uint64_t halfway = shift >= 64 ? (uint64_t(1) << 63) : (uint64_t(1) << (shift - 1));
+        const uint32_t up = rem > halfway || (rem == halfway && (q & 1u)) ? 1u : 0u;
+        mag = static_cast<uint32_t>(q) + up;
+    }
+    return static_cast<uint16_t>(sign | mag);
+}
+
+// The value of *x* rounded to binary16 once, as a float (exact).
+FP_ARENA_HD inline float round_to_half(double x) {
+    return static_cast<float>(half_bits_to_double(round_to_half_bits(x)));
+}
+
+//==========================================================================
 // fp64 stochastic rounding.
 //
 // There is no wider native type to round from, so the exact result of an
@@ -273,4 +320,10 @@ FP_ARENA_HD inline double div_sr(double a, double b) {
 }
 
 }  // namespace detail
+
+// The value of *x* rounded to binary16 once (round-to-nearest-even), as a float.
+FP_ARENA_HD inline float round_to_half(double x) {
+    return detail::round_to_half(x);
+}
+
 }  // namespace fp_arena

@@ -2,7 +2,33 @@
 
 # Changelog
 
+## 0.3.0 (2026-12-12)
+
+- Blocked storage: an uncommitted map-output tile writes its old payload and scale back (aa7964b)
+- Blocked codec: refuse an index past the block and a scale that underflows the compute type (bb534cc)
+- Blocked storage: rescale takes the lowered binding record, no SDFG metadata (4f2f6de)
+- Add checked blocked floating-point storage (a8a9466)
+- release_patch.sh: a capped pin is left alone; hpcagent-bench moves by hand (same script as dace-alloy) (c30c5c8)
+
 ## Unreleased
+
+### Added
+
+- Blocked floating-point storage: a checked int8/scale codec with a NumPy reference, C++ runtime, and DaCe SoA
+  lowering for explicit decode/encode and whole-block rescaling.
+- Blocked storage type and library nodes: `fp_arena.blocked_float(...)` (the `BlockedFloat` typeclass, cached, JSON
+  and pickle round-trip, no arithmetic) and the whole-array DaCe library nodes `BlockedDecode`, `BlockedEncode` and
+  `BlockedRescale` (library `fp_arena_blocked`, `pure` expansion calling the `fp_arena::blocked::` codec). The
+  lowering's input encode, output decode and whole-array rescale now insert these nodes and expand them in place.
+- Blocked codec calls `blocked_decode`, `blocked_encode`, `blocked_encode_status`, `blocked_fit_scale` and
+  `blocked_fit_scale_power_of_two` for Python tasklets and symbolic expressions, printed as `fp_arena::blocked::` calls.
+- `docs/blocked.md` and `examples/blocked_heat3d.py` (heat3d stored blocked against fp64, error and time).
+
+### Fixed
+
+- Include the CloudSC `.h5` data files in source distributions and wheels.
+
+## 0.2.0 (2026-12-11)
 
 ### Added
 
@@ -14,6 +40,15 @@
   compared.
 - `fp_arena.storage`: `StorageFormat`, and numpy `encode` / `decode` / `quantize` for storage float bits.
 - Search keys `e<E>m<M>` (and `e<E>m<M>u` without a sign bit) for storage-only experiments.
+- Storage-only types: `fp_arena.storage_only(<type>)` (class `StorageOnly`) marks a pinned array as storage only.
+  With `change_and_propagate_fp_types(..., storage_only=True)` the array is stored as the base type and every use
+  computes at the join of the other inputs (or at the site's original type), so a value can be kept narrow while
+  all arithmetic runs wide. A storage-only pin without `storage_only=True` is rejected.
+- `fp_arena.transformations.lower_storage_only(sdfg)` lowers storage-only containers to their storage type with an
+  explicit scalar cast at the innermost memlet scope of each read and store (stores to binary16 round once).
+- Weak literals: `constant_type=fp_arena.weak(<type>)` (class `Weak`) makes every float literal take the type of
+  the operation it appears in, as JAX's weak types do: `0.5 * a` is fp16 for fp16 `a` and fp64 for fp64 `a`. A
+  literal with no float operand takes the base type. A strong `constant_type` still widens the operation.
 
 ### Changed
 
@@ -24,6 +59,14 @@
   compute type cannot be determined now raises instead of being left uncast.
 - Only the stochastic-rounding and MPFR types disable fast-math; SDFGs that use only storage floats (or only the
   timers) keep DaCe's default compiler flags.
+- The package, tests and examples are typed: mypy (strict) and pyright (standard) run in pre-commit and CI.
+
+### Fixed
+
+- `change_and_propagate_fp_types` visits the branches of a `ConditionalBlock`.
+- Screening respects its evaluation budget, and stochastic rounding keeps special values (NaN, infinities).
+- `run_error` reports `snr_var = -inf` when the error variance overflows.
+- The CloudSC corpus imports work again.
 
 ## 0.1.2 (2026-12-03)
 

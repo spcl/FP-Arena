@@ -13,7 +13,7 @@ from fp_arena.search import (
 )
 
 
-def main():
+def main() -> None:
     experiment = ExperimentConfig(
         name="heat3d",
         program=heat3d_kernel.to_sdfg(simplify=True),

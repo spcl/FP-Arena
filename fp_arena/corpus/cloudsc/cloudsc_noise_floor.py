@@ -11,6 +11,7 @@ from typing import Any
 
 import dace
 import numpy as np
+from dace.codegen.compiled_sdfg import CompiledSDFG
 
 from fp_arena.corpus.cloudsc.cloudsc_reference_data import (
     REFERENCE_KLEV,
@@ -41,8 +42,9 @@ class NextState:
     kernel: str
 
     def __call__(self, args: dict[str, Any]) -> np.ndarray:
-        return args[self.state] + args["ptsphy"] * (
-            args[self.forcing] + args[self.kernel]
+        return np.asarray(
+            args[self.state]
+            + args["ptsphy"] * (args[self.forcing] + args[self.kernel])
         )
 
 
@@ -54,7 +56,7 @@ CLOUDSC_STATES: dict[str, NextState] = {
 }
 
 
-def _run(csdfg, args: dict[str, Any], dt: float) -> dict[str, Any]:
+def _run(csdfg: CompiledSDFG, args: dict[str, Any], dt: float) -> dict[str, Any]:
     call = _copy_args(args)
     call["ptsphy"] = dt
     csdfg(**call)
@@ -121,6 +123,7 @@ def timestep_snr_floor(
 
 
 if __name__ == "__main__":
+    # Deferred: build_cloudsc needs the canonicalize pass, which only DaCe extended has.
     from fp_arena.corpus.build_cloudsc import build_cloudsc_sdfg
 
     sdfg = build_cloudsc_sdfg()

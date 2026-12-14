@@ -6,7 +6,7 @@ Build the CloudSC graph the CloudSC experiments run on, from ``corpus/cloudsc/cl
 from __future__ import annotations
 
 import dace
-from dace.transformation.passes.canonicalize import canonicalize
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 from fp_arena.corpus.cloudsc.cloudsc import cloudsc_py
 from fp_arena.corpus.cloudsc.cloudsc_reference_data import CLOUDSC_SPECIES, _constants

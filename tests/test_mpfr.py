@@ -1,4 +1,6 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe annotations name sizes (dace.float64[8]): valid DaCe, not type expressions.
+# pyright: reportGeneralTypeIssues=false
 import dace
 import numpy as np
 from dace.sdfg.state import LoopRegion
@@ -8,7 +10,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 )
 
 
-def test_sdfg_scalar_compute():
+def test_sdfg_scalar_compute() -> None:
     """Compute 1/3 at 128-bit precision and return as double."""
     sdfg = dace.SDFG("mpfr_scalar")
     state = sdfg.add_state()
@@ -45,7 +47,7 @@ def test_sdfg_scalar_compute():
     assert abs(out[0] - 1.0 / 3.0) < 1e-15, f"Expected ~0.333…, got {out[0]}"
 
 
-def test_sdfg_array_sum():
+def test_sdfg_array_sum() -> None:
     """Fill an mpfr array with values 1..N, sum into a double output."""
     N = 4
     sdfg = dace.SDFG("mpfr_array_sum")
@@ -84,7 +86,7 @@ def test_sdfg_array_sum():
     assert abs(out[0] - expected) < 1e-15, f"Expected {expected}, got {out[0]}"
 
 
-def test_sdfg_binary_ops():
+def test_sdfg_binary_ops() -> None:
     """Test each binary operator (+, -, *, /) independently."""
     cases = [
         ("add", "lhs + rhs", 7.0, 3.0, 10.0),
@@ -117,7 +119,7 @@ def test_sdfg_binary_ops():
         )
 
 
-def test_sdfg_copy():
+def test_sdfg_copy() -> None:
     """Copy one mpfr scalar into another and verify the value is preserved."""
     sdfg = dace.SDFG("mpfr_copy")
     state = sdfg.add_state()
@@ -151,7 +153,7 @@ def test_sdfg_copy():
     assert abs(out[0] - 1.0 / 3.0) < 1e-15, f"Copy changed value: got {out[0]}"
 
 
-def test_sdfg_array_copy_in_loop_is_deep():
+def test_sdfg_array_copy_in_loop_is_deep() -> None:
     """An mpfr array copy inside a loop is element-wise."""
     N = 4
     sdfg = dace.SDFG("mpfr_loop_copy")
@@ -203,23 +205,23 @@ _MPFR_RULES = {frozenset({dace.float64, _MPFR128}): _MPFR128}
 
 
 @dace.program
-def _prog_double(x: dace.float64[1], y: dace.float64[1]):
+def _prog_double(x: dace.float64[1], y: dace.float64[1]) -> None:
     y[0] = x[0] * 2.0
 
 
 @dace.program
-def _prog_add_one(A: dace.float64[4], B: dace.float64[4]):
+def _prog_add_one(A: dace.float64[4], B: dace.float64[4]) -> None:
     for i in dace.map[0:4]:
         B[i] = A[i] + 1.0
 
 
 @dace.program
-def _prog_chain(A: dace.float64[1], tmp: dace.float64[1], B: dace.float64[1]):
+def _prog_chain(A: dace.float64[1], tmp: dace.float64[1], B: dace.float64[1]) -> None:
     tmp[0] = A[0] + 0.5
     B[0] = tmp[0] * 2.0
 
 
-def test_cap_elementwise():
+def test_cap_elementwise() -> None:
     """change_and_propagate: float64 scalar doubled via mpfr(128) internally."""
     sdfg = _prog_double.to_sdfg()
     change_and_propagate_fp_types(sdfg, {"x": _MPFR128}, _MPFR_RULES)
@@ -236,7 +238,7 @@ def test_cap_elementwise():
     assert abs(y[0] - 3.0) < 1e-15, f"Expected 3.0, got {y[0]}"
 
 
-def test_cap_array_map():
+def test_cap_array_map() -> None:
     """change_and_propagate: float64 array map promoted to mpfr(128)."""
     sdfg = _prog_add_one.to_sdfg()
     change_and_propagate_fp_types(sdfg, {"A": _MPFR128}, _MPFR_RULES)
@@ -251,7 +253,7 @@ def test_cap_array_map():
     np.testing.assert_allclose(B, A + 1.0, atol=1e-15)
 
 
-def test_cap_chain_transient():
+def test_cap_chain_transient() -> None:
     """change_and_propagate: all arrays promoted to mpfr(128); float64 interface preserved."""
     sdfg = _prog_chain.to_sdfg()
     change_and_propagate_fp_types(sdfg, {"A": _MPFR128}, _MPFR_RULES)
@@ -296,7 +298,7 @@ def _make_exp_bits_sdfg(name: str, body: str) -> dace.SDFG:
     return sdfg
 
 
-def test_exponent_bits_value_in_range():
+def test_exponent_bits_value_in_range() -> None:
     """With emax=15, 1.0 + 1.0 = 2.0 is within range and unchanged."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_in_range",
@@ -310,7 +312,7 @@ def test_exponent_bits_value_in_range():
     assert abs(out[0] - 2.0) < 1e-15, f"Expected 2.0, got {out[0]}"
 
 
-def test_exponent_bits_overflow_construction():
+def test_exponent_bits_overflow_construction() -> None:
     """With emax=15, constructing 32768.0 (MPFR exponent 16) gives +inf."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_overflow_ctor",
@@ -324,7 +326,7 @@ def test_exponent_bits_overflow_construction():
     assert np.isposinf(out[0]), f"Expected +inf, got {out[0]}"
 
 
-def test_exponent_bits_overflow_arithmetic():
+def test_exponent_bits_overflow_arithmetic() -> None:
     """With emax=15, 16384.0 * 2.0 = 32768.0 (MPFR exponent 16) gives +inf."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_overflow_arith",
@@ -338,7 +340,7 @@ def test_exponent_bits_overflow_arithmetic():
     assert np.isposinf(out[0]), f"Expected +inf, got {out[0]}"
 
 
-def test_exponent_bits_math_exp_overflow():
+def test_exponent_bits_math_exp_overflow() -> None:
     """Math functions apply the same exponent range as arithmetic operators."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_math_overflow_checked",
@@ -351,7 +353,7 @@ def test_exponent_bits_math_exp_overflow():
     assert np.isposinf(out[0]), f"Expected +inf, got {out[0]}"
 
 
-def test_exponent_bits_math_pow_overflow():
+def test_exponent_bits_math_pow_overflow() -> None:
     """Both MPFR and integer exponents apply the configured range."""
     for suffix, exponent in (("mpfr", "dace::mpfr<128>(2.0)"), ("int", "2")):
         sdfg = _make_exp_bits_sdfg(
@@ -365,7 +367,7 @@ def test_exponent_bits_math_pow_overflow():
         assert np.isposinf(out[0]), f"Expected +inf for {suffix} exponent, got {out[0]}"
 
 
-def test_exponent_bits_underflow_to_zero():
+def test_exponent_bits_underflow_to_zero() -> None:
     """With emin=-14 and precision=128, values below the min subnormal flush to 0.
 
     Dividing 1.0 by 2 repeatedly: after n steps the MPFR exponent is -(n-1).

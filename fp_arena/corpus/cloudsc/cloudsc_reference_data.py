@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -134,7 +135,7 @@ def reference_scalar_args(sdfg: Any) -> dict[str, float | int]:
 class _ZerosGenerator:
     """Zeros for the arrays ``input.h5`` lacks: outputs and flux / tendency accumulators."""
 
-    def __call__(self, shape, rng):
+    def __call__(self, shape: Sequence[int], rng: np.random.Generator) -> np.ndarray:
         return np.zeros(tuple(int(d) for d in shape))
 
 
@@ -148,7 +149,7 @@ class _ReplicatedGenerator:
         self.source = source
         self.klon = klon
 
-    def __call__(self, shape, rng):
+    def __call__(self, shape: Sequence[int], rng: np.random.Generator) -> np.ndarray:
         if int(shape[-1]) != self.klon:
             raise ValueError(
                 f"array shape {shape} does not have klon={self.klon} columns"

@@ -8,13 +8,42 @@ uses them compile with the FP-Arena runtime; DaCe itself is not changed.
 
 import dace
 
+from fp_arena.blocked import (
+    BlockedArrays,
+    BlockedCodecError,
+    BlockedFormat,
+    decode,
+    encode,
+    quantize_with_scale,
+    rescale,
+)
+from fp_arena.blocked_nodes import (
+    BlockedDecode,
+    BlockedEncode,
+    BlockedRescale,
+    add_blocked_decode,
+    add_blocked_encode,
+    add_blocked_rescale,
+)
+from fp_arena.blocked_symbolic import (
+    blocked_decode,
+    blocked_encode,
+    blocked_encode_status,
+    blocked_fit_scale,
+    blocked_fit_scale_power_of_two,
+)
+from fp_arena.blocked_symbolic import register as register_blocked_calls
 from fp_arena.dtypes import (
     FP_ARENA_TYPECLASSES,
     STORAGE_FLOAT_PRESETS,
+    BlockedFloat,
     Float16sr,
     Float32sr,
     Float64sr,
     StorageFloat,
+    StorageOnly,
+    Weak,
+    blocked_float,
     float16sr,
     float32sr,
     float64sr,
@@ -28,8 +57,16 @@ from fp_arena.dtypes import (
     sfloat_e8m10,
     sfloat_e8m23,
     storage_float,
+    storage_only,
+    weak,
 )
-from fp_arena.environments import INCLUDE_DIR, MPFR, FPArenaSR, FPArenaStorage
+from fp_arena.environments import (
+    INCLUDE_DIR,
+    MPFR,
+    FPArenaBlocked,
+    FPArenaSR,
+    FPArenaStorage,
+)
 from fp_arena.extensions import (
     attach_environments,
     disable_auto_extensions,
@@ -42,6 +79,19 @@ from fp_arena.extensions import (
     uses_fp_arena_types,
 )
 from fp_arena.storage import StorageFormat
+from fp_arena.transformations.blocked_storage import (
+    BlockedBinding,
+    BlockedLoweringError,
+    BlockedLoweringResult,
+    BlockedRescaleResult,
+    BlockedStoreError,
+    LoweredBlockedArray,
+    check_blocked_status,
+    lower_blocked_storage,
+    rescale_blocked_array,
+    rescale_blocked_map_outputs,
+    validate_metadata_record,
+)
 from fp_arena.transformations.change_and_propagate_fp_types import (
     DEFAULT_PROMOTION_RULES,
     change_and_propagate_fp_types,
@@ -50,35 +100,69 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 # Register the types, add SDFG.enable_fp_arena_extensions, and enable SDFGs
 # that use the types automatically (undo with disable_auto_extensions()).
 register()
+register_blocked_calls()
 dace.SDFG.enable_fp_arena_extensions = enable_fp_arena_extensions
 enable_auto_extensions()
 
 __all__ = [
     "DEFAULT_PROMOTION_RULES",
+    "BlockedArrays",
+    "BlockedBinding",
+    "BlockedCodecError",
+    "BlockedDecode",
+    "BlockedEncode",
+    "BlockedFloat",
+    "BlockedFormat",
+    "BlockedLoweringError",
+    "BlockedLoweringResult",
+    "BlockedRescale",
+    "BlockedRescaleResult",
+    "BlockedStoreError",
+    "LoweredBlockedArray",
     "FP_ARENA_TYPECLASSES",
     "INCLUDE_DIR",
     "MPFR",
+    "FPArenaBlocked",
     "FPArenaSR",
     "FPArenaStorage",
     "STORAGE_FLOAT_PRESETS",
     "StorageFloat",
     "StorageFormat",
+    "StorageOnly",
+    "Weak",
     "Float16sr",
     "Float32sr",
     "Float64sr",
+    "add_blocked_decode",
+    "add_blocked_encode",
+    "add_blocked_rescale",
     "attach_environments",
+    "blocked_decode",
+    "blocked_encode",
+    "blocked_encode_status",
+    "blocked_fit_scale",
+    "blocked_fit_scale_power_of_two",
+    "blocked_float",
     "change_and_propagate_fp_types",
+    "check_blocked_status",
+    "decode",
     "disable_auto_extensions",
     "disable_fast_math",
     "enable_auto_extensions",
     "enable_fp_arena_extensions",
+    "encode",
     "float16sr",
     "float32sr",
     "float64sr",
+    "lower_blocked_storage",
     "mpfr",
     "needs_precise_math",
     "precise_math",
+    "quantize_with_scale",
     "register",
+    "rescale",
+    "rescale_blocked_array",
+    "rescale_blocked_map_outputs",
     "required_environments",
     "sfloat_e3m4",
     "sfloat_e4m3",
@@ -89,4 +173,7 @@ __all__ = [
     "sfloat_e8m23",
     "storage_float",
     "uses_fp_arena_types",
+    "storage_only",
+    "validate_metadata_record",
+    "weak",
 ]

@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# DaCe programs name symbols in annotations (dace.float64[N]) and define names in branches the DaCe frontend merges.
+# pyright: reportInvalidTypeForm=false, reportPossiblyUnboundVariable=false, reportOperatorIssue=false
 """
 The vertical advection kernel.
 Adapted from: https://github.com/spcl/npbench/tree/main
@@ -19,7 +21,7 @@ def vadv(
     wcon: dc.float64[I + 1, J, K],
     u_pos: dc.float64[I, J, K],
     utens: dc.float64[I, J, K],
-):
+) -> None:
     ccol = np.ndarray((I, J, K), dtype=utens_stage.dtype)
     dcol = np.ndarray((I, J, K), dtype=utens_stage.dtype)
     data_col = np.ndarray((I, J), dtype=utens_stage.dtype)

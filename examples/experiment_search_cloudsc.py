@@ -10,6 +10,9 @@ from __future__ import annotations
 import argparse
 import os
 
+import dace
+
+from fp_arena.corpus.build_cloudsc import build_cloudsc_sdfg
 from fp_arena.corpus.cloudsc.cloudsc_noise_floor import (
     CLOUDSC_STATES,
     timestep_snr_floor,
@@ -20,7 +23,6 @@ from fp_arena.corpus.cloudsc.cloudsc_reference_data import (
     reference_input_distributions,
     reference_scalar_args,
 )
-from fp_arena.corpus.build_cloudsc import build_cloudsc_sdfg
 from fp_arena.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gpu
 from fp_arena.search import (
     ErrorBudget,
@@ -39,7 +41,7 @@ PTSPHY: float | None = None
 
 
 
-def build_experiment(name: str, sdfg=None) -> ExperimentConfig:
+def build_experiment(name: str, sdfg: dace.SDFG | None = None) -> ExperimentConfig:
     """The canonicalized CloudSC program, its sizes, reference inputs and GPU settings, as an experiment."""
     sdfg = build_cloudsc_sdfg() if sdfg is None else sdfg
     scalar_args = reference_scalar_args(sdfg)

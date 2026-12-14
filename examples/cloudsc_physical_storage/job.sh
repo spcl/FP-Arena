@@ -1,4 +1,5 @@
 #!/bin/bash
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 # Run run.py on a compute node. Usage (from the repository root):
 #   srun --account=g34 --partition=debug -t 30 --uenv=prgenv-nvfortran/26.9 --view=nvfort \
 #       examples/cloudsc_physical_storage/job.sh <out dir>
@@ -9,7 +10,7 @@ R=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$R"
 export PYTHONPATH=$R:$R/.pydeps
 export DACE_default_build_folder=$R/.dacecache_$SLURM_JOB_ID
-PY=${PYTHON:-/ritom/scratch/cscs/ggaio/lo_prec_comp/.venv/bin/python}
+PY=${PYTHON:-python}
 out=$1
 mkdir -p "$out"
 # srun with this uenv starts processes with SIGCHLD blocked, which hangs cmake: unblock it first.

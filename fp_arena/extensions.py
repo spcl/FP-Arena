@@ -3,23 +3,31 @@
 Make generated code use the FP-Arena runtime.
 
 An SDFG that uses an FP-Arena type needs the type's C++ header (attached as a
-DaCe environment). The stochastic-rounding and MPFR types also need a build
-without fast-math, because stochastic rounding depends on exact IEEE rounding;
-storage floats encode with integer arithmetic only and keep the default flags,
-so storage-only experiments stay comparable with their baseline. ``import
-fp_arena`` installs both automatically for exactly those SDFGs; every other SDFG
-builds unchanged.
+DaCe environment). Stochastic rounding, MPFR, and blocked codecs also need a
+build without fast-math because their checked rounding/finite operations depend
+on exact IEEE behavior; storage floats keep the default flags so storage-only
+experiments stay comparable with their baseline. ``import fp_arena`` installs
+both automatically for exactly those SDFGs; every other SDFG builds unchanged.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import dace
 from dace.codegen import codegen
 from dace.config import Config
 from dace.sdfg import nodes
+from dace.sdfg.nodes import full_class_path
 
-from fp_arena.environments import MPFR, FPArenaSR, FPArenaStorage
+from fp_arena.blocked_nodes import BlockedDecode, BlockedEncode, BlockedRescale
+from fp_arena.blocked_symbolic import BLOCKED_CALLS
+from fp_arena.environments import (
+    MPFR,
+    FPArenaBlocked,
+    FPArenaSR,
+    FPArenaStorage,
+)
 
 # Fast-math flags of the GCC, NVHPC, nvcc and MSVC defaults.
 FAST_MATH_FLAGS = (
@@ -31,21 +39,30 @@ FAST_MATH_FLAGS = (
     "--use_fast_math",
     "/fp:fast",
 )
-COMPILER_ARG_PATHS = (("compiler", "cpu", "args"), ("compiler", "cuda", "args"))
+COMPILER_ARG_PATHS = (
+    ("compiler", "cpu", "args"),
+    ("compiler", "cuda", "args"),
+    ("compiler", "cuda", "hip_args"),
+)
 
 # Each environment with the C-type substrings that need it.
 ENVIRONMENTS = (
     (FPArenaSR, ("fp_arena::float16sr", "fp_arena::float32sr", "fp_arena::float64sr")),
     (MPFR, ("dace::mpfr",)),
     (FPArenaStorage, ("fp_arena::storage_float",)),
+    # The C++ namespace, and the Python spellings of the codec calls (``blocked_decode(`` ...)
+    (FPArenaBlocked, ("fp_arena::blocked::", *(f"{name}(" for name in BLOCKED_CALLS))),
 )
 
 # The environments whose types need a build without fast-math.
-PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, MPFR)
+PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, FPArenaBlocked, MPFR)
 
 
 def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
-    """:returns: every data C type and tasklet body in ``sdfg`` and its nested SDFGs."""
+    """:returns: every data C type and tasklet body in ``sdfg`` and its nested SDFGs.
+
+    A blocked library node, not yet expanded, stands for its codec calls.
+    """
     for nested in sdfg.all_sdfgs_recursive():
         for desc in nested.arrays.values():
             yield desc.dtype.ctype
@@ -53,13 +70,15 @@ def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
             for node in state.nodes():
                 if isinstance(node, nodes.Tasklet):
                     yield node.code.as_string
+                elif isinstance(node, (BlockedDecode, BlockedEncode, BlockedRescale)):
+                    yield "fp_arena::blocked::"
 
 
 def required_environments(sdfg: dace.SDFG) -> set[str]:
     """:returns: the class paths of the FP-Arena environments ``sdfg`` needs."""
     strings = list(type_strings(sdfg))
     return {
-        env.full_class_path()
+        full_class_path(env)
         for env, markers in ENVIRONMENTS
         if any(marker in s for s in strings for marker in markers)
     }
@@ -72,7 +91,7 @@ def uses_fp_arena_types(sdfg: dace.SDFG) -> bool:
 
 def needs_precise_math(sdfg: dace.SDFG) -> bool:
     """:returns: whether ``sdfg`` uses an FP-Arena type that must be built without fast-math."""
-    precise = {env.full_class_path() for env in PRECISE_MATH_ENVIRONMENTS}
+    precise = {full_class_path(env) for env in PRECISE_MATH_ENVIRONMENTS}
     return bool(required_environments(sdfg) & precise)
 
 
@@ -106,7 +125,7 @@ def disable_fast_math() -> bool:
 
 
 @contextmanager
-def precise_math():
+def precise_math() -> Iterator[None]:
     """Remove fast-math flags from DaCe's config for the duration of the block."""
     saved = {path: Config.get(*path) for path in COMPILER_ARG_PATHS}
     try:
@@ -126,24 +145,24 @@ def enable_fp_arena_extensions(sdfg: dace.SDFG) -> dace.SDFG:
 
 
 # The automatic setup wraps the codegen entry point (environments) and
-# SDFG.compile (fast-math); these hold the originals while installed.
-original_generate_code = None
-original_compile = None
+# SDFG.compile (fast-math); this holds both originals while installed.
+originals: tuple[Callable[..., Any], Callable[..., Any]] | None = None
 
 
 def enable_auto_extensions() -> None:
     """Install the automatic setup (done by ``import fp_arena``); idempotent."""
-    global original_generate_code, original_compile
-    if original_compile is not None:
+    global originals
+    if originals is not None:
         return
     original_generate_code = codegen.generate_code
     original_compile = dace.SDFG.compile
+    originals = (original_generate_code, original_compile)
 
-    def generate_code(sdfg, *args, **kwargs):
+    def generate_code(sdfg: dace.SDFG, *args: Any, **kwargs: Any) -> Any:
         attach_environments(sdfg)
         return original_generate_code(sdfg, *args, **kwargs)
 
-    def compile_sdfg(self, *args, **kwargs):
+    def compile_sdfg(self: dace.SDFG, *args: Any, **kwargs: Any) -> Any:
         if not needs_precise_math(self):
             return original_compile(self, *args, **kwargs)
         with precise_math():
@@ -155,10 +174,8 @@ def enable_auto_extensions() -> None:
 
 def disable_auto_extensions() -> None:
     """Uninstall the automatic setup; idempotent."""
-    global original_generate_code, original_compile
-    if original_compile is None:
+    global originals
+    if originals is None:
         return
-    codegen.generate_code = original_generate_code
-    dace.SDFG.compile = original_compile
-    original_generate_code = None
-    original_compile = None
+    codegen.generate_code, dace.SDFG.compile = originals
+    originals = None

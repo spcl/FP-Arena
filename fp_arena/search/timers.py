@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import ctypes
 import re
+from typing import Any
 
 import dace
 import numpy as np
+from dace.codegen.compiled_sdfg import CompiledSDFG
 from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.nodes import full_class_path
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 
 from fp_arena.environments import Timers, TimersGPU
 from fp_arena.search.retarget import _transfer_direction
@@ -26,7 +30,7 @@ _BEGIN_LABEL = "__fp_timer_begin"
 _STOP_RE = re.compile(rf"^{_STOP_LABEL}_(\d+)__({'|'.join(PHASES)})")
 
 
-def _has_cast_map(state) -> bool:
+def _has_cast_map(state: dace.SDFGState) -> bool:
     """Whether ``state`` contains a precision-cast map."""
     return any(
         isinstance(n, dace.nodes.MapEntry) and n.map.label.startswith("cast_map_")
@@ -34,7 +38,7 @@ def _has_cast_map(state) -> bool:
     )
 
 
-def _classify_state(sdfg: dace.SDFG, state) -> str:
+def _classify_state(sdfg: dace.SDFG, state: dace.SDFGState) -> str:
     """Assign ``state`` to a timing phase: h2d/d2h, cast_in/cast_out, or kernel."""
     direction = _transfer_direction(sdfg, state)
     if direction is not None:
@@ -44,7 +48,7 @@ def _classify_state(sdfg: dace.SDFG, state) -> str:
     return "kernel"
 
 
-def _homogeneous_category(sdfg: dace.SDFG, block) -> str | None:
+def _homogeneous_category(sdfg: dace.SDFG, block: ControlFlowBlock) -> str | None:
     """The block's one phase, or ``None`` if it's a region spanning several."""
     if isinstance(block, dace.SDFGState):
         return _classify_state(sdfg, block)
@@ -52,19 +56,26 @@ def _homogeneous_category(sdfg: dace.SDFG, block) -> str | None:
     return next(iter(cats)) if len(cats) == 1 else None
 
 
-def _timer_tasklet(state, body: str, target: str) -> None:
+def _timer_tasklet(state: dace.SDFGState, body: str, target: str) -> None:
     """Add an isolated, side-effecting CPP tasklet carrying one timer call."""
     tasklet = state.add_tasklet(
         name="timer", inputs={}, outputs={}, code=body, language=dace.Language.CPP
     )
-    envs = {Timers.full_class_path()}
+    envs = {full_class_path(Timers)}
     if target == "gpu":
-        envs.add(TimersGPU.full_class_path())
+        envs.add(full_class_path(TimersGPU))
     tasklet.environments = envs
     tasklet.side_effects = True
 
 
-def _bracket(region, first, last, slot: int, category: str, target: str) -> None:
+def _bracket(
+    region: ControlFlowRegion,
+    first: ControlFlowBlock,
+    last: ControlFlowBlock,
+    slot: int,
+    category: str,
+    target: str,
+) -> None:
     """Splice a ``start(slot)`` state before ``first`` and a ``stop(slot)`` after ``last``."""
     pre = region.add_state_before(
         first,
@@ -76,13 +87,13 @@ def _bracket(region, first, last, slot: int, category: str, target: str) -> None
     _timer_tasklet(post, f"fp_arena::timer::stop({slot});", target)
 
 
-def _touches_no_data(block) -> bool:
+def _touches_no_data(block: ControlFlowBlock) -> bool:
     """Whether ``block`` reads and writes no data."""
     states = [block] if isinstance(block, dace.SDFGState) else block.states()
     return all(not s.data_nodes() for s in states)
 
 
-def _phase_sequence(sdfg: dace.SDFG) -> list[tuple[object, str]]:
+def _phase_sequence(sdfg: dace.SDFG) -> list[tuple[ControlFlowBlock, str]]:
     """The top-level blocks in execution order, each with its phase. Blocks that
     touch no data do not end the leading or trailing run of copies and casts."""
     blocks = list(sdfg_utils.dfs_topological_sort(sdfg))
@@ -110,7 +121,7 @@ def insert_timers(sdfg: dace.SDFG, target: str) -> list[str]:
     """
     categories: list[str] = []
     slot_of: dict[str, int] = {}
-    runs: list[list] = []  # [first, last, category]
+    runs: list[list[Any]] = []  # [first, last, category]
     for block, category in _phase_sequence(sdfg):
         prev = runs[-1] if runs else None
         if (
@@ -147,7 +158,7 @@ def timer_categories(sdfg: dace.SDFG) -> list[str]:
     return [by_slot[slot] for slot in sorted(by_slot)]
 
 
-def reset_timers(csdfg) -> None:
+def reset_timers(csdfg: CompiledSDFG) -> None:
     """Clear the compiled SDFG's timer buffer before a fresh timed run."""
     reset = csdfg.get_exported_function("fp_arena_timer_reset")
     if reset is None:
@@ -157,7 +168,7 @@ def reset_timers(csdfg) -> None:
     reset()
 
 
-def read_timers(csdfg, n_slots: int) -> np.ndarray:
+def read_timers(csdfg: CompiledSDFG, n_slots: int) -> np.ndarray:
     """Read the timer buffer back as a ``[n_invocations, n_slots]`` array of ms."""
     count = csdfg.get_exported_function("fp_arena_timer_count", restype=ctypes.c_long)
     copy = csdfg.get_exported_function("fp_arena_timer_copy", restype=None)
@@ -171,14 +182,16 @@ def read_timers(csdfg, n_slots: int) -> np.ndarray:
     return np.frombuffer(buf, dtype=np.float64).reshape(-1, n_slots)
 
 
-def phase_breakdown(categories: list[str], buf: np.ndarray, n_reps: int) -> dict:
+def phase_breakdown(
+    categories: list[str], buf: np.ndarray, n_reps: int
+) -> dict[str, list[float]]:
     """
     Reduce the timer buffer to the per-rep :class:`PerfResult` series.
 
     Leading rows are warmups and dropped; ``total`` is the per-rep sum over the
     phases present.
     """
-    empty = {"total_times": [], **{f"{p}_times": [] for p in PHASES}}
+    empty: dict[str, list[float]] = {"total_times": [], **{f"{p}_times": [] for p in PHASES}}
     if buf.size == 0:
         return empty
     reps = buf[-n_reps:]

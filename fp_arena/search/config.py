@@ -5,7 +5,7 @@ Experiment config.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 #: ``{array_name: precision_key}`` -- pins a subset of arrays to a target format.
 PrecisionMap = dict[str, str]
+PromotionRules = dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass]
 
 #: Reserved :data:`PrecisionMap` key for the program's constants (float literals, constant
 #: fills, read-only float scalars and symbols); absent leaves them unchanged.
@@ -44,7 +45,7 @@ class ExperimentConfig:
     :param target: ``"cpu"`` (default) or ``"gpu"``;
     :param seed: base RNG seed for inputs and noise, shared across analyses.
     :param gpu_block_size: GPU thread-block size ``[x, y, z]`` (x = contiguous dim) set on every GPU_Device map; ``None`` uses DaCe's default.
-    :param gpu_vectorize: if True, runs VectorizeGPU()
+    :param gpu_vectorize: if True, runs VectorizeGPUMultiDim()
     :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`. A no-op on a DaCe without vectorization passes.
     :param gpu_offload: program-specific GPU offload ``(sdfg) -> None`` run in place of ``apply_gpu_transformations`` when ``target="gpu"``; ``None`` uses the generic offload. Must be a module-level function: the config is pickled to the search's workers.
     :param derived_outputs: extra outputs computed from a run's arguments after the call, ``{name: fn(args) -> ndarray}``.
@@ -54,19 +55,17 @@ class ExperimentConfig:
 
     name: str
     program: dace.SDFG
-    inputs: dict[str, DistributionLike] = field(default_factory=dict)
-    promotion_rules: (
-        dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass] | None
-    ) = None
-    symbols: dict[str, int] = field(default_factory=dict)
+    inputs: Mapping[str, DistributionLike] = field(default_factory=dict)
+    promotion_rules: PromotionRules | None = None
+    symbols: Mapping[str, float] = field(default_factory=dict)
     scalar_args: dict[str, Any] = field(default_factory=dict)
     target: str = "cpu"
     seed: int = 0
-    gpu_block_size: list[int] | None = None
+    gpu_block_size: Sequence[int] | None = None
     gpu_vectorize: bool = False
     gpu_vectorize_config: VectorizeConfig | None = None
     gpu_offload: Callable[[dace.SDFG], None] | None = None
-    derived_outputs: dict[str, Callable[[dict[str, Any]], Any]] = field(
+    derived_outputs: Mapping[str, Callable[[dict[str, Any]], Any]] = field(
         default_factory=dict
     )
     storage_only: bool = False

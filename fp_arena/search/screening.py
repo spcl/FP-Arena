@@ -8,7 +8,6 @@ error.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
 
 from scipy import stats
 
@@ -25,7 +24,7 @@ from fp_arena.search.config import (
 )
 from fp_arena.search.inputs import Noise
 from fp_arena.search.knobs import Knob
-from fp_arena.search.results import METRICS, ErrorStats
+from fp_arena.search.results import METRICS, ErrorStats, Record
 from fp_arena.search.runner import _checked_outputs, run_perturbation
 from fp_arena.search.store import ResultStore
 
@@ -37,8 +36,7 @@ FP32_ULP = 2.0**-24
 _UNIT_NOISE = stats.uniform(-1.0, 2.0)
 
 
-@dataclass
-class Screening:
+class Screening(Record):
     """
     :param limits: the resolved whole-output budget thresholds, ``{metric: {array: limit}}``.
     :param site_limits: an equal error-amplitude share of ``limits`` for each source site.
@@ -53,7 +51,7 @@ class Screening:
     site_limits: dict[str, dict[str, float]]
     safe_format: dict[str, str]
     sensitivity: dict[str, float]
-    probes: dict[str, dict[str, dict[str, ErrorStats]]] = field(default_factory=dict)
+    probes: dict[str, dict[str, dict[str, ErrorStats]]] = {}
 
 
 def _severity(

@@ -5,9 +5,8 @@ Knobs: the decision variables of the selection search.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-
 import dace
+from pydantic import BaseModel, ConfigDict
 
 from fp_arena.search import registry
 from fp_arena.search.config import (
@@ -42,8 +41,7 @@ _BITS = {"fp16": 16, "fp32": 32, "fp64": 64}
 DEFAULT_LADDER = ("fp16", "fp32", "fp64")
 
 
-@dataclass(frozen=True)
-class Knob:
+class Knob(BaseModel):
     """
     One decision variable of the search.
 
@@ -57,6 +55,8 @@ class Knob:
     :param domain: the precision this knob may take, low precision to high, capped at ``original``
     """
 
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
     name: str
     kind: str
     original: str
@@ -68,18 +68,19 @@ class Knob:
         return self.domain[-1]
 
 
-@dataclass
-class KnobSelection:
+class KnobSelection(BaseModel):
     """
     Which knobs are in scope for the search.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     sources: bool = True
     constants: bool = False
     overrides: bool = False
     merge_scalars: bool = True
-    include: frozenset[str] = field(default_factory=frozenset)
-    exclude: frozenset[str] = field(default_factory=frozenset)
+    include: frozenset[str] = frozenset()
+    exclude: frozenset[str] = frozenset()
 
     def wants(self, knob: Knob) -> bool:
         if knob.name in self.exclude:

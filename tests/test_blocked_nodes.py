@@ -1,0 +1,186 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+"""The blocked_float type, the whole-array blocked library nodes, and the codec calls in tasklets."""
+
+import json
+import pickle
+from typing import Any
+
+import dace
+import numpy as np
+import pytest
+from dace import symbolic
+from dace.codegen import cppunparse
+
+import fp_arena
+from fp_arena.blocked import BlockedArrays
+from fp_arena.blocked import decode as reference_decode
+from fp_arena.blocked import encode as reference_encode
+from fp_arena.blocked import rescale as reference_rescale
+from fp_arena.extensions import required_environments
+
+FORMAT_3D = fp_arena.blocked_float(tile=(2, 2, 2))
+
+
+def test_blocked_float_is_cached_and_round_trips_json_and_pickle() -> None:
+    dtype = fp_arena.blocked_float("int8", np.float32, [4, 2, 1], "power_of_two", "float32")
+    assert dtype is fp_arena.blocked_float(np.int8, "float32", (4, 2, 1), "power_of_two", np.float32)
+    assert dace.dtypes.json_to_typeclass(json.loads(json.dumps(dtype.to_json()))) is dtype
+    assert pickle.loads(pickle.dumps(dtype)) is dtype
+    assert dtype.scale_typeclass == dace.float32 and dtype.compute_typeclass == dace.float32
+    assert dtype.as_numpy_dtype() == np.int8 and dtype.bytes == 1
+    assert dtype != fp_arena.blocked_float() and dtype != dace.int8
+
+
+def test_blocked_float_refuses_bad_formats_and_arithmetic() -> None:
+    with pytest.raises(ValueError, match="int8"):
+        fp_arena.blocked_float(data_dtype="int16")
+    with pytest.raises(ValueError, match="X >= Y >= Z"):
+        fp_arena.blocked_float(tile=(1, 2, 1))
+    with pytest.raises(ValueError, match="compute_dtype"):
+        fp_arena.blocked_float(compute_dtype="float16")
+    with pytest.raises(TypeError, match="only decode, encode and rescale"):
+        dace.dtypes.result_type_of(FORMAT_3D, dace.float64)
+
+
+def blocked_sdfg(dtype: Any, name: str, shape: tuple[int, ...]) -> tuple[dace.SDFG, dace.SDFGState]:
+    """An SDFG with native ``A``, payload ``V``, scales ``S`` and status ``St`` of ``shape`` under ``dtype``."""
+    rank = len(shape)
+    tile = tuple(reversed(dtype.format.tile))[3 - rank :]
+    grid = [(extent + size - 1) // size for extent, size in zip(shape, tile)]
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", shape, dtype.compute_typeclass)
+    sdfg.add_array("V", [*grid, *tile], dace.int8)
+    sdfg.add_array("S", grid, dtype.scale_typeclass)
+    sdfg.add_array("St", [*grid, *tile], dace.int32)
+    return sdfg, sdfg.add_state()
+
+
+def test_encode_then_decode_nodes_match_the_numpy_reference() -> None:
+    sdfg, state = blocked_sdfg(FORMAT_3D, "blocked_nodes_roundtrip", (5, 3, 4))
+    sdfg.add_array("B", (5, 3, 4), dace.float64)
+    fp_arena.add_blocked_encode(state, FORMAT_3D, "A", "V", "S", "St")
+    fp_arena.add_blocked_decode(sdfg.add_state_after(state), FORMAT_3D, "V", "S", "B")
+    native = np.random.default_rng(0).normal(size=(5, 3, 4)) * np.logspace(-3, 3, 4)
+    values = np.zeros((3, 2, 2, 2, 2, 2), np.int8)
+    scales = np.zeros((3, 2, 2))
+    status = np.ones(values.shape, np.int32)
+    decoded = np.zeros_like(native)
+    sdfg(A=native.copy(), V=values, S=scales, St=status, B=decoded)
+    fp_arena.check_blocked_status({"St": status})
+    expected = reference_encode(native, FORMAT_3D.format)
+    np.testing.assert_array_equal(values, expected.values)
+    np.testing.assert_array_equal(scales, expected.scales)
+    np.testing.assert_array_equal(decoded, reference_decode(expected))
+
+
+def test_failed_encode_tile_publishes_nothing_and_status_raises() -> None:
+    dtype = fp_arena.blocked_float(tile=(2, 1, 1))
+    sdfg, state = blocked_sdfg(dtype, "blocked_nodes_failure", (6,))
+    fp_arena.add_blocked_encode(state, dtype, "A", "V", "S", "St")
+    native = np.array([1.0, 2.0, np.nan, 3.0, 4.0, 5.0])
+    values = np.full((3, 2), 7, np.int8)
+    scales = np.full(3, 9.0)
+    status = np.zeros((3, 2), np.int32)
+    sdfg(A=native, V=values, S=scales, St=status)
+    with pytest.raises(fp_arena.BlockedStoreError) as error:
+        fp_arena.check_blocked_status({"St": status})
+    assert error.value.flat_index == 2 and error.value.code == 2
+    np.testing.assert_array_equal(values[1], [7, 7])
+    assert scales[1] == 9.0
+    expected = reference_encode(native[[0, 1, 4, 5]], dtype.format)
+    np.testing.assert_array_equal(values[[0, 2]], expected.values)
+    np.testing.assert_array_equal(scales[[0, 2]], expected.scales)
+
+
+@pytest.mark.parametrize("proposed", [False, True])
+def test_rescale_node_matches_the_numpy_reference(proposed: bool) -> None:
+    dtype = fp_arena.blocked_float(tile=(4, 1, 1), policy="power_of_two")
+    sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_rescale_{proposed}", (10,))
+    if proposed:
+        sdfg.add_array("P", [3], dace.float64)
+    fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (10,), "P" if proposed else None)
+    native = np.linspace(-3.0, 3.0, 10)
+    stored = reference_encode(native, dtype.format)
+    # Shrink the stored values: a refit gives each tile a smaller scale and more precision
+    shrunk = BlockedArrays((stored.values // 8).astype(np.int8), stored.scales, (10,), dtype.format)
+    new_scales = stored.scales / 4
+    values, scales = shrunk.values.copy(), shrunk.scales.copy()
+    status = np.ones((3, 4), np.int32)
+    arguments = {"P": new_scales} if proposed else {}
+    sdfg(A=np.zeros(10), V=values, S=scales, St=status, **arguments)
+    fp_arena.check_blocked_status({"St": status})
+    expected = reference_rescale(shrunk, scales=new_scales if proposed else None)
+    np.testing.assert_array_equal(values, expected.values)
+    np.testing.assert_array_equal(scales, expected.scales)
+
+
+def test_nodes_serialize_and_refuse_mismatched_arrays() -> None:
+    sdfg, state = blocked_sdfg(FORMAT_3D, "blocked_nodes_json", (4, 4, 4))
+    fp_arena.add_blocked_rescale(state, FORMAT_3D, ("V", "S", "St"), (4, 4, 4))
+    loaded = dace.SDFG.from_json(json.loads(json.dumps(sdfg.to_json())))
+    node = next(node for node in loaded.start_state.nodes() if isinstance(node, fp_arena.BlockedRescale))
+    assert node.dtype is FORMAT_3D and tuple(node.logical_shape) == (4, 4, 4)
+    assert "fp_arena.environments.FPArenaBlocked" in required_environments(sdfg)
+
+    sdfg, state = blocked_sdfg(FORMAT_3D, "blocked_nodes_bad", (4, 4, 4))
+    sdfg.arrays["S"].dtype = dace.float32
+    fp_arena.add_blocked_decode(state, FORMAT_3D, "V", "S", "A")
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match="scales dtype"):
+        sdfg.validate()
+
+
+def test_codec_calls_parse_and_print_as_cpp_calls() -> None:
+    expression = symbolic.pystr_to_symbolic("blocked_decode(v, s) + blocked_fit_scale_power_of_two(m)")
+    assert any(isinstance(term, fp_arena.blocked_decode) for term in expression.args)
+    printed = symbolic.symstr(expression, cpp_mode=True)
+    assert "fp_arena::blocked::decode(v, s)" in printed
+    assert "fp_arena::blocked::fit_scale_power_of_two(m)" in printed
+    assert str(expression) == "blocked_decode(v, s) + blocked_fit_scale_power_of_two(m)"
+    assert cppunparse.pyexpr2cpp("_p = blocked_encode(_x, _s)") == "auto _p = fp_arena::blocked::encode_value(_x, _s);"
+
+
+def test_python_tasklet_with_codec_calls_generates_and_runs() -> None:
+    sdfg = dace.SDFG("blocked_python_tasklet")
+    sdfg.add_array("X", [4], dace.float64)
+    sdfg.add_array("M", [1], dace.float64)
+    for name, dtype in (("P", dace.int8), ("St", dace.int32), ("D", dace.float64)):
+        sdfg.add_array(name, [4], dtype)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "codec",
+        {"i": "0:4"},
+        {"_x": dace.Memlet("X[i]"), "_m": dace.Memlet("M[0]")},
+        "_s = blocked_fit_scale(_m)\n"
+        "_p = blocked_encode(_x, _s)\n"
+        "_st = blocked_encode_status(_x, _s)\n"
+        "_d = blocked_decode(_p, _s)",
+        {"_p": dace.Memlet("P[i]"), "_st": dace.Memlet("St[i]"), "_d": dace.Memlet("D[i]")},
+        external_edges=True,
+    )
+    code = "\n".join(unit.clean_code for unit in sdfg.generate_code())
+    assert '#include "fp_arena/blocked_float.h"' in code
+    for call in ("fit_scale_linear(", "encode_value(", "encode_status(", "decode("):
+        assert f"fp_arena::blocked::{call}" in code
+
+    native = np.array([0.5, -1.25, 3.0, np.inf])
+    payload, status, decoded = np.zeros(4, np.int8), np.zeros(4, np.int32), np.zeros(4)
+    sdfg(X=native, M=np.array([3.0]), P=payload, St=status, D=decoded)
+    expected = reference_encode(native[:3], fp_arena.BlockedFormat(tile=(4, 1, 1)), scales=np.array([3.0 / 127]))
+    np.testing.assert_array_equal(payload[:3], expected.values[0, :3])
+    np.testing.assert_array_equal(decoded[:3], reference_decode(expected))
+    np.testing.assert_array_equal(status, [0, 0, 0, 2])
+    # A failed fit is NaN, so every encode with it reports invalid_scale instead of using a fallback scale
+    sdfg(X=native, M=np.array([-1.0]), P=payload, St=status, D=decoded)
+    np.testing.assert_array_equal(status, [3, 3, 3, 3])
+
+
+def test_decode_node_accepts_values_typed_as_the_blocked_float() -> None:
+    dtype = fp_arena.blocked_float(tile=(2, 1, 1))
+    sdfg = dace.SDFG("blocked_nodes_typed_values")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("V", [2, 2], dtype)
+    sdfg.add_array("S", [2], dace.float64)
+    fp_arena.add_blocked_decode(sdfg.add_state(), dtype, "V", "S", "A")
+    decoded = np.zeros(4)
+    sdfg(A=decoded, V=np.array([[1, 2], [3, -4]], np.int8), S=np.array([0.5, 2.0]))
+    np.testing.assert_array_equal(decoded, [0.5, 1.0, 6.0, -8.0])

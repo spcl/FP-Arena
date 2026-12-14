@@ -1,24 +1,31 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Result records returned by the analysis drivers, one per precision point. Each
-serialises to a plain dict (``to_dict``) for the results database.
+Result records returned by the analysis drivers, one per precision point. Each is
+a pydantic model, stored and loaded as JSON by the results database.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict
 
 from fp_arena.search.config import PrecisionMap
-
-if TYPE_CHECKING:
-    from fp_arena.search.knobs import Knob
+from fp_arena.search.knobs import Knob
 
 
-@dataclass
-class ErrorStats:
+class Record(BaseModel):
+    """
+    Base of the stored records. Non-finite floats (a ``-inf`` SNR) are written as
+    the JSON constants ``-Infinity`` / ``NaN`` and read back.
+    """
+
+    model_config = ConfigDict(extra="forbid", ser_json_inf_nan="constants")
+
+
+class ErrorStats(Record):
     """
     Error metrics of an array versus a reference, reduced over elements and samples.
 
@@ -53,6 +60,10 @@ class ErrorStats:
     linf_norm: float
     snr: float
     snr_var: float
+
+    def metric(self, name: str) -> float:
+        """:returns: the value of the metric ``name`` (a field of this class)."""
+        return float(vars(self)[name])
 
 
 def proportional(floor: float, factor: float) -> float:
@@ -113,8 +124,7 @@ METRICS: dict[str, Metric] = {
 }
 
 
-@dataclass
-class PerfResult:
+class PerfResult(Record):
     """
     Per-repetition phase timings (milliseconds) for one precision point, with
     ``total = h2d + cast_in + kernel + cast_out + d2h``. Only raw lists are kept;
@@ -122,24 +132,21 @@ class PerfResult:
     """
 
     precision: PrecisionMap
-    total_times: list[float] = field(default_factory=list)
-    h2d_times: list[float] = field(
-        default_factory=list
-    )  # host->device transfer (GPU only)
-    d2h_times: list[float] = field(
-        default_factory=list
-    )  # device->host transfer (GPU only)
-    cast_in_times: list[float] = field(default_factory=list)  # input precision cast
-    cast_out_times: list[float] = field(default_factory=list)  # output precision cast
-    kernel_times: list[float] = field(default_factory=list)  # compute
+    total_times: list[float] = []
+    h2d_times: list[float] = []  # host->device transfer (GPU only)
+    d2h_times: list[float] = []  # device->host transfer (GPU only)
+    cast_in_times: list[float] = []  # input precision cast
+    cast_out_times: list[float] = []  # output precision cast
+    kernel_times: list[float] = []  # compute
     seed: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def times(self, phase: str) -> list[float]:
+        """:returns: the repetition timings of ``phase`` (``total``, ``kernel``, ...)."""
+        times: list[float] = vars(self)[f"{phase}_times"]
+        return times
 
 
-@dataclass
-class ErrorResult:
+class ErrorResult(Record):
     """Per-array error for one precision point."""
 
     precision: PrecisionMap
@@ -147,12 +154,8 @@ class ErrorResult:
     n_samples: int
     seed: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
-
-@dataclass
-class PerturbationResult:
+class PerturbationResult(Record):
     """
     Per-array output deviation induced by perturbing the single input
     ``perturbed``, versus the clean run at the same precision point.
@@ -164,12 +167,8 @@ class PerturbationResult:
     n_samples: int
     seed: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
-
-@dataclass
-class ConstraintResult:
+class ConstraintResult(Record):
     """
     One budget constraint checked on one output array of one precision point.
 
@@ -184,8 +183,7 @@ class ConstraintResult:
     ok: bool
 
 
-@dataclass
-class SearchCandidate:
+class SearchCandidate(Record):
     """One feasible config the selection *search* measured."""
 
     #: The lowered pins (knobs left at their highest rung are omitted).
@@ -194,13 +192,12 @@ class SearchCandidate:
     #: Speedup over the all-highest root.
     speedup: float
     #: The precision the propagation left each unpinned array at.
-    inferred: PrecisionMap = field(default_factory=dict)
+    inferred: PrecisionMap = {}
     #: Static fp instruction count per precision, from the PTX (GPU builds only).
     instruction_mix: dict[str, int] | None = None
 
 
-@dataclass
-class SearchFailure:
+class SearchFailure(Record):
     """One config the search could not evaluate because it failed to build."""
 
     #: The lowered pins of the config that failed.
@@ -209,8 +206,7 @@ class SearchFailure:
     error: str
 
 
-@dataclass
-class SearchEvaluation:
+class SearchEvaluation(Record):
     """
     One config the search settled, in the order it was settled.
 
@@ -251,12 +247,8 @@ class SearchEvaluation:
     #: Static fp instruction count per precision, from the PTX (GPU builds only).
     instruction_mix: dict[str, int] | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
-
-@dataclass
-class SearchResult:
+class SearchResult(Record):
     """The outcome of a selection search (``fp_arena.search.search``)."""
 
     #: The fastest feasible config, or ``None`` if none was feasible.
@@ -274,25 +266,25 @@ class SearchResult:
     n_pruned: int
     n_timed: int
     #: Every feasible config that was measured, fastest first.
-    candidates: list[SearchCandidate] = field(default_factory=list)
+    candidates: list[SearchCandidate] = []
     #: Set when even the all-highest root was over budget.
     unsatisfiable: bool = False
     #: Configs that failed to build and were skipped.
-    failures: list[SearchFailure] = field(default_factory=list)
+    failures: list[SearchFailure] = []
     #: Every config the search settled, in order, root first.
-    evaluations: list[SearchEvaluation] = field(default_factory=list)
+    evaluations: list[SearchEvaluation] = []
     #: The whole lattice was enumerated without pruning, every config timed.
     exhaustive: bool = False
     #: Objective milliseconds of the all-highest root.
     root_ms: float | None = None
     #: The screening's probes, ``{format: {input: {output: stats}}}``.
-    probes: dict[str, dict[str, dict[str, ErrorStats]]] = field(default_factory=dict)
+    probes: dict[str, dict[str, dict[str, ErrorStats]]] = {}
     #: Equal per-source shares of the output budget used by screening.
-    site_limits: dict[str, dict[str, float]] = field(default_factory=dict)
+    site_limits: dict[str, dict[str, float]] = {}
     #: ``{input: lowest format whose probe stays within its per-site budget share}``.
-    safe_format: dict[str, str] = field(default_factory=dict)
+    safe_format: dict[str, str] = {}
     #: ``{input: worst fraction of its per-site limits its fp16 probe consumes}``.
-    sensitivity: dict[str, float] = field(default_factory=dict)
+    sensitivity: dict[str, float] = {}
     #: Wall-clock seconds of the screening and of the whole search.
     screening_s: float = 0.0
     duration_s: float = 0.0
@@ -303,6 +295,3 @@ class SearchResult:
     def precision(self) -> PrecisionMap:
         """The winning config, or ``{}``"""
         return dict(self.best) if self.best is not None else {}
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)

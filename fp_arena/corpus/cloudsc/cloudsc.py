@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# DaCe programs name symbols in annotations (dace.float64[N]) and define names in branches the DaCe frontend merges.
+# pyright: reportInvalidTypeForm=false, reportPossiblyUnboundVariable=false
 """Copied from https://github.com/spcl/dace/blob/21f1ed0009098827eca7a8c1bc894ee03df81f8a/tests/corpus/cloudsc/cloudsc.py"""
 
 """Inlined CloudSC (ECMWF dwarf-p-cloudsc) cloud microphysics kernel as a single ``dace.program``.
@@ -8,9 +10,10 @@ SDFG that compiles and runs standalone. Input data generation lives in
 ``generate_data_for_cloudsc.py``.
 """
 
-import numpy as np
-import dace
 from pathlib import Path
+
+import dace
+import numpy as np
 
 klon = dace.symbol("klon", dtype=dace.int32)
 klev = dace.symbol("klev", dtype=dace.int32)
@@ -184,7 +187,7 @@ def cloudsc_py(
     yrecldp_rcl_cdenom1: dace.float64,
     yrecldp_rcl_cdenom2: dace.float64,
     yrecldp_rcl_cdenom3: dace.float64,
-):
+) -> None:
     zlcond1 = np.ndarray(shape=(klon,), dtype=np.float64)
     zlcond2 = np.ndarray(shape=(klon,), dtype=np.float64)
     zlevapl = np.ndarray(shape=(klon,), dtype=np.float64)
@@ -1777,8 +1780,10 @@ def cloudsc_py(
 if __name__ == "__main__":
     # Imported here, not at module scope: this file is also the kernel corpus, and
     # importing it to reach `cloudsc_py` must not require the transformation stack.
+    from dace.transformation.layout.split_array import (  # pyright: ignore[reportMissingImports]  # not in released DaCe
+        SplitArray,
+    )
     from dace.transformation.passes import ScalarToSymbolPromotion
-    from dace.transformation.layout.split_array import SplitArray
 
     NAME_ORDER = ["ncldql", "ncldqi", "ncldqr", "ncldqs", "ncldqv"]
     NAME_MAP = {i: NAME_ORDER[i] for i in range(5)}

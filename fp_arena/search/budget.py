@@ -25,7 +25,7 @@ def noise_floor(
     for r in results:
         for array, stats in r.errors.items():
             for m in metrics:
-                value = float(getattr(stats, m))
+                value = stats.metric(m)
                 current = floor[m].get(array)
                 floor[m][array] = (
                     value if current is None else METRICS[m].worse(current, value)
@@ -96,7 +96,7 @@ def check(
     for metric in sorted(limits):
         for array in sorted(limits[metric]):
             stats = errors.get(array)
-            value = float("nan") if stats is None else float(getattr(stats, metric))
+            value = float("nan") if stats is None else stats.metric(metric)
             limit = limits[metric][array]
             out.append(
                 ConstraintResult(

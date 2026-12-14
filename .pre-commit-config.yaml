@@ -1,0 +1,22 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# Setup: pip install -e ".[dev]" && pre-commit install
+# Every file: pre-commit run --all-files (CI runs mypy and pyright the same way)
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-yaml
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy (strict)
+        entry: mypy
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: pyright
+        name: pyright (standard)
+        entry: pyright
+        language: system
+        types: [python]
+        pass_filenames: false

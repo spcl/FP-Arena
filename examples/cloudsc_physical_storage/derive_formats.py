@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
@@ -42,7 +43,14 @@ HERE = Path(__file__).resolve().parent
 CLOUDSC = HERE.parents[1] / "fp_arena" / "corpus" / "cloudsc"
 
 
-def _q(meaning, units, hi, floor, unc, basis):
+def _q(
+    meaning: str,
+    units: str,
+    hi: float,
+    floor: float,
+    unc: dict[str, float],
+    basis: str,
+) -> dict[str, Any]:
     return dict(meaning=meaning, units=units, hi=hi, floor=floor, unc=unc, basis=basis)
 
 
@@ -53,7 +61,7 @@ _FLUX = dict(units="kg m-2 s-1", hi=1e-1, floor=1e-12, unc={"rel": 0.1},
              basis="precipitation flux; gauges/radar 10-30%")
 _FLUX_MODEL = dict(units="kg m-2 s-1", hi=1e-2, floor=1e-14, unc={"rel": 0.5}, basis=MODEL)
 
-SPEC: dict[str, dict] = {
+SPEC: dict[str, dict[str, Any]] = {
     # State and forcing.
     "pt": _q("temperature", "K", 350.0, 100.0, {"abs": 0.2}, "radiosonde 0.2-0.5 K"),
     "pq": _q("specific humidity", "kg/kg", 0.04, 1e-9, {"rel": 0.05}, "radiosonde ~5% (lower troposphere)"),
@@ -122,7 +130,7 @@ def exponent_bits(hi: float, floor: float) -> int:
     raise ValueError(f"no exponent size holds [{floor}, {hi}]")
 
 
-def mantissa_bits(hi: float, unc: dict) -> int:
+def mantissa_bits(hi: float, unc: dict[str, float]) -> int:
     if "rel" in unc:
         return max(0, math.ceil(-math.log2(unc["rel"])))
     return max(0, math.ceil(math.floor(math.log2(hi)) - math.log2(unc["abs"])))

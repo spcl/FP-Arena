@@ -4,13 +4,15 @@ Statistical correctness tests for the FP-Arena stochastic-rounding types,
 exercised end-to-end through DaCe (build -> compile -> run).
 """
 
-import numpy as np
 import dace
+import numpy as np
 
 import fp_arena
 
 
-def _cast_sdfg(name: str, in_dtype, out_dtype, n: int) -> dace.SDFG:
+def _cast_sdfg(
+    name: str, in_dtype: dace.dtypes.typeclass, out_dtype: dace.dtypes.typeclass, n: int
+) -> dace.SDFG:
     """Build an SDFG that casts every element of ``A`` (``in_dtype``) into ``C`` (``out_dtype``)."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [n], in_dtype)
@@ -32,7 +34,7 @@ def _cast_sdfg(name: str, in_dtype, out_dtype, n: int) -> dace.SDFG:
     return sdfg
 
 
-def _add_sdfg(name: str, dtype, n: int) -> dace.SDFG:
+def _add_sdfg(name: str, dtype: dace.dtypes.typeclass, n: int) -> dace.SDFG:
     """Build an SDFG that computes ``C = A + B`` element-wise in ``dtype``."""
     sdfg = dace.SDFG(name)
     for nm in ("A", "B", "C"):
@@ -52,7 +54,7 @@ def _add_sdfg(name: str, dtype, n: int) -> dace.SDFG:
     return sdfg
 
 
-def test_fp32sr_probability_proportional_to_distance():
+def test_fp32sr_probability_proportional_to_distance() -> None:
     n = 2_000_000
     base = 2.0**24  # exactly representable in float32; the float32 ulp here is 2.0
     upper = base + 2.0
@@ -70,7 +72,7 @@ def test_fp32sr_probability_proportional_to_distance():
     assert abs(p_up - frac) < 0.01, p_up
 
 
-def test_fp32sr_exact_value_is_deterministic():
+def test_fp32sr_exact_value_is_deterministic() -> None:
     n = 4096
     value = 0.5  # exactly representable in float32 -> no rounding
     sdfg = _cast_sdfg("f32sr_exact", dace.float64, fp_arena.float32sr, n)
@@ -80,7 +82,7 @@ def test_fp32sr_exact_value_is_deterministic():
     assert np.all(C == np.float32(0.5))
 
 
-def test_fp64sr_half_ulp_rounds_half_the_time():
+def test_fp64sr_half_ulp_rounds_half_the_time() -> None:
     n = 2_000_000
     a = 1.0
     b = 2.0**-53  # exactly half a ulp above 1.0
@@ -97,7 +99,7 @@ def test_fp64sr_half_ulp_rounds_half_the_time():
     assert abs(p_up - 0.5) < 0.01, p_up
 
 
-def test_fp64sr_quarter_ulp_rounds_a_quarter_of_the_time():
+def test_fp64sr_quarter_ulp_rounds_a_quarter_of_the_time() -> None:
     # Exercises the integer rounding threshold at a non-trivial probability.
     n = 2_000_000
     a = 1.0
@@ -115,7 +117,7 @@ def test_fp64sr_quarter_ulp_rounds_a_quarter_of_the_time():
     assert abs(p_up - 0.25) < 0.01, p_up
 
 
-def test_fp64sr_exact_sum_is_deterministic():
+def test_fp64sr_exact_sum_is_deterministic() -> None:
     n = 4096
     sdfg = _add_sdfg("f64sr_exact", fp_arena.float64sr, n)
     A = np.full(n, 1.0, np.float64)
@@ -134,7 +136,7 @@ def _p_up(sdfg: dace.SDFG, value: float, low: float, high: float, n: int) -> flo
     return float(np.mean(C == np.float16(high)))
 
 
-def test_fp16sr_probability_proportional_to_distance():
+def test_fp16sr_probability_proportional_to_distance() -> None:
     n = 2_000_000
     sdfg = _cast_sdfg("f16sr_cast", dace.float64, fp_arena.float16sr, n)
     # The half ulp at 1024 is 1.0.
@@ -142,7 +144,7 @@ def test_fp16sr_probability_proportional_to_distance():
     assert abs(p_up - 0.3) < 0.01, p_up
 
 
-def test_fp16sr_subnormal_probability():
+def test_fp16sr_subnormal_probability() -> None:
     n = 2_000_000
     tiny = 2.0**-24  # smallest half subnormal
     sdfg = _cast_sdfg("f16sr_subnormal", dace.float64, fp_arena.float16sr, n)
@@ -150,7 +152,7 @@ def test_fp16sr_subnormal_probability():
     assert abs(p_up - 0.25) < 0.01, p_up
 
 
-def test_fp16sr_exact_and_special_values_are_deterministic():
+def test_fp16sr_exact_and_special_values_are_deterministic() -> None:
     finite = [0.5, -3.0, 65504.0, 2.0**-24, 0.0]
     values = np.array(finite + [np.inf, -np.inf, 1e6], np.float64)
     expected = np.array(finite + [np.inf, -np.inf, np.inf], np.float16)
@@ -160,7 +162,7 @@ def test_fp16sr_exact_and_special_values_are_deterministic():
     np.testing.assert_array_equal(C, expected)
 
 
-def test_fp32sr_nan_payloads_and_infinities_are_preserved():
+def test_fp32sr_nan_payloads_and_infinities_are_preserved() -> None:
     bits = np.array(
         [
             0x7FF0000000000001,  # NaN whose payload is below fp32's mantissa.
@@ -180,7 +182,7 @@ def test_fp32sr_nan_payloads_and_infinities_are_preserved():
     assert np.isposinf(out[2]) and np.isneginf(out[3])
 
 
-def test_fp16sr_add_half_ulp_rounds_half_the_time():
+def test_fp16sr_add_half_ulp_rounds_half_the_time() -> None:
     n = 2_000_000
     sdfg = _add_sdfg("f16sr_add", fp_arena.float16sr, n)
     # The half ulp at 2048 is 2.0, so 2048 + 1 lies halfway to 2050.

@@ -30,6 +30,7 @@ from fp_arena.search import ResultStore  # noqa: E402
 
 
 def main() -> None:
+    assert __doc__ is not None
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--formats", type=Path, default=HERE / "formats.json")
     parser.add_argument("--n-samples", type=int, default=1)

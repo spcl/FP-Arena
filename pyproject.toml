@@ -1,10 +1,11 @@
+# Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "fp-arena"
-version = "0.1.2"
+version = "0.3.0"
 description = "A rapid-prototyping environment for custom floating-point types in DaCe"
 readme = "README.md"
 license = "BSD-3-Clause"
@@ -27,25 +28,32 @@ keywords = ["dace", "floating-point", "stochastic-rounding", "reduced-precision"
 # whole of FP-Arena) or `dace` (spcl's dace; everything except GPU vectorization, which is a no-op without extended's
 # vectorization passes). With your own DaCe checkout, install FP-Arena without an extra.
 dependencies = [
+    "networkx",
     "numpy",
-    "ordered-set",
+    "pydantic>=2",
     "scipy",
     "tqdm",
 ]
 
 [project.optional-dependencies]
-extended = ["dace-extended>=1.0.7"]
+extended = ["dace-extended>=1.1.4"]
 dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
-    "pytest-xdist",
     "ml_dtypes",
 ]
 corpus = [
     "h5py",
 ]
+typing = [
+    "mypy",
+    "pyright[nodejs]",
+    "scipy-stubs",
+    "types-networkx",
+    "types-tqdm",
+]
 dev = [
-    "fp-arena[testing,extended]",
+    "fp-arena[testing,extended,typing]",
 ]
 
 [project.urls]
@@ -59,10 +67,35 @@ where = ["."]
 include = ["fp_arena*"]
 
 [tool.setuptools.package-data]
-fp_arena = ["runtime/include/**/*.h"]
+fp_arena = ["runtime/include/**/*.h", "corpus/cloudsc/*.h5"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--color=yes"
 # Needs a CUDA toolchain and device; deselect with -m "not gpu".
 markers = ["gpu"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["fp_arena", "tests", "examples"]
+# typings holds the one DaCe stub (typings/dace)
+mypy_path = ["typings"]
+
+[[tool.mypy.overrides]]
+# untyped dependencies: their names are Any, so code that uses them is checked only at its own annotations
+module = ["dace.*", "sympy.*", "ml_dtypes.*", "h5py.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# these subclass DaCe and sympy classes (typeclass, ExpandTransformation, LibraryNode, Function), which are untyped; the subclass's own members stay checked
+module = ["fp_arena.dtypes", "fp_arena.blocked_nodes", "fp_arena.blocked_symbolic", "fp_arena.transformations.change_and_propagate_fp_types"]
+disallow_subclassing_any = false
+
+[tool.pyright]
+typeCheckingMode = "standard"
+pythonVersion = "3.12"
+include = ["fp_arena", "tests", "examples"]
+reportMissingTypeStubs = false
+# untyped libraries (DaCe) are Unknown, as under mypy: DaCe program bodies index arrays with symbols
+useLibraryCodeForTypes = false
