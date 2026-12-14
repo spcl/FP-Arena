@@ -27,6 +27,7 @@ from dace.transformation.transformation import ExpandTransformation
 from networkx.utils import UnionFind
 from tqdm.auto import tqdm
 
+from fp_arena import flavour
 from fp_arena.dtypes import (
     StorageFloat,
     StorageOnly,
@@ -1249,16 +1250,10 @@ class _HalfTernaryCaster(ast.NodeTransformer):
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
         self.generic_visit(node)
         arms = (node.body, node.orelse)
-        try:
-            types = [
-                type_inference.infer_expr_type(ast.unparse(a), self._symbols)
-                for a in arms
-            ]
-            if dace.float16 not in types or types[0] == types[1]:
-                return node
-            common = dace.dtypes.result_type_of(*types).to_string()
-        except Exception:
+        types = [type_inference.infer_expr_type(ast.unparse(a), self._symbols) for a in arms]
+        if dace.float16 not in types or types[0] == types[1]:
             return node
+        common = dace.dtypes.result_type_of(*types).to_string()
         node.body, node.orelse = (_dace_cast(a, common) for a in arms)
         return node
 
@@ -1278,10 +1273,7 @@ class _HalfPowCaster(ast.NodeTransformer):
 
     def widen_half(self, operand: ast.expr) -> ast.expr:
         """``operand``, cast to float32 if it is a half."""
-        try:
-            dtype = type_inference.infer_expr_type(ast.unparse(operand), self._symbols)
-        except Exception:
-            return operand
+        dtype = type_inference.infer_expr_type(ast.unparse(operand), self._symbols)
         return _dace_cast(operand, "float32") if dtype == dace.float16 else operand
 
 
@@ -1301,10 +1293,7 @@ def _cast_half_operands(
             if needle not in code:
                 continue
             symbols = {**node.in_connectors, **node.out_connectors}
-            try:
-                symbols.update(type_inference.infer_types(code, symbols))
-            except Exception:
-                continue
+            symbols.update(type_inference.infer_types(code, symbols))
             tree = ast.fix_missing_locations(
                 make_caster(symbols).visit(ast.parse(code))
             )
@@ -1346,7 +1335,7 @@ def _defines_literal(expr: str) -> bool:
 def _has_control_flow_constants(sdfgs: list[dace.SDFG]) -> bool:
     for sd in sdfgs:
         if any(
-            _is_fp(getattr(d, "dtype", None)) for d, _ in sd.constants_prop.values()
+            _is_fp(d.dtype) for d, _ in sd.constants_prop.values()
         ):
             return True
         for e in sd.all_interstate_edges():
@@ -1450,11 +1439,11 @@ def _constant_scalars(sdfg: dace.SDFG) -> list[str]:
 # entry, and makes the body read the copy; the signature keeps the original.
 # Returns the names of the copies.
 def _set_symbol_type(sdfg: dace.SDFG, name: str, dtype: dace.dtypes.typeclass) -> None:
-    """Retype the declared symbol ``name`` of ``sdfg``. DaCe ``extended`` keeps symbols in a registry whose
-    ``symbols`` mapping is read-only; older DaCe exposes a plain dictionary."""
-    repo = getattr(sdfg, "symbol_repo", None)
-    if repo is not None:
-        repo.set_type(name, dtype)
+    """Retype the declared symbol ``name`` of ``sdfg``."""
+    # shortcut: spcl's dace keeps symbols in a plain dictionary until the symbol registry (spcl/dace#2673) lands
+    # there; then only ``symbol_repo.set_type`` stays and this branch goes.
+    if flavour.EXTENDED:
+        sdfg.symbol_repo.set_type(name, dtype)
     else:
         sdfg.symbols[name] = dtype
 
@@ -1781,7 +1770,7 @@ def change_and_propagate_fp_types(
         literal_tasklets = _tasklets_with_literals(sdfgs)
         for sd in sdfgs:
             for desc, _value in sd.constants_prop.values():
-                if _is_fp(getattr(desc, "dtype", None)):
+                if _is_fp(desc.dtype):
                     desc.dtype = strong_constant
 
     # Unify the two sides of every NestedSDFG boundary, views and MPI message
