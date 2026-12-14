@@ -8,6 +8,11 @@ repos:
       - id: check-yaml
   - repo: local
     hooks:
+      - id: no-leading-underscore-names
+        name: no leading-underscore names / redundant import aliases (added lines)
+        entry: python tools/check_names.py
+        language: system
+        files: '\.py$'
       - id: mypy
         name: mypy (strict)
         entry: mypy

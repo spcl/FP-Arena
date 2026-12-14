@@ -424,6 +424,41 @@ def test_search_deletes_graded_build_folders(
     assert [os.path.isdir(f) for f in built] == [keep] * len(built)
 
 
+# Reproducer (never remove): on NFS a graded folder could not be removed while its grade worker still mapped the
+# library, and the error was ignored, so folders leaked; the grade pool now restarts before its folders are removed.
+def test_search_recycles_the_grade_pool_before_removing_graded_folders(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    built: list[str] = []
+    original = search._compile_task
+
+    def _compile(pin_map: PrecisionMap) -> tuple[str, dict[str, int] | None]:
+        folder, mix = original(pin_map)
+        built.append(folder)
+        return folder, mix
+
+    monkeypatch.setattr(search, "_compile_task", _compile)
+    monkeypatch.setattr(search, "GRADES_PER_WORKER", 1)
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
+    _InlinePool.shutdown_calls = []
+
+    with dace.config.set_temporary("default_build_folder", value=str(tmp_path)):
+        run_search(
+            SelectionSearchConfig(
+                experiment=_experiment(_AXPY),
+                budget=ErrorBudget(limits={"rel_max": 1e-3}),
+                reference="fp64",
+                n_samples=1,
+                n_warmup=1,
+                n_reps=2,
+            )
+        )
+
+    recycles = _InlinePool.shutdown_calls.count(False)
+    assert recycles >= 1, _InlinePool.shutdown_calls
+    assert len(built) > 1 and not [f for f in built if os.path.isdir(f)]
+
+
 def test_search_build_failure_of_the_root_is_fatal(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without the root there is no baseline, so its build failure propagates."""
 
