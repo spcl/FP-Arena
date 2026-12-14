@@ -33,21 +33,21 @@ StoredPayload = (
 )
 
 #: The result type stored under each ``kind`` column value.
-_RESULT_OF: dict[str, type[StoredPayload]] = {
+RESULT_OF: dict[str, type[StoredPayload]] = {
     "performance": PerfResult,
     "error": ErrorResult,
     "perturbation": PerturbationResult,
     "search": SearchResult,
     "search_evaluation": SearchEvaluation,
 }
-_KIND_OF = {result: kind for kind, result in _RESULT_OF.items()}
+_KIND_OF = {result: kind for kind, result in RESULT_OF.items()}
 
 #: Non-finite floats are written as the JSON constants ``-Infinity`` / ``NaN``.
-_JSON = ConfigDict(ser_json_inf_nan="constants")
-_PRECISION = TypeAdapter(PrecisionMap, config=_JSON)
-_SYMBOLS = TypeAdapter(dict[str, int | float], config=_JSON)
-_SCALARS = TypeAdapter(dict[str, int | float | bool | str], config=_JSON)
-_VECTORIZATION = TypeAdapter(dict[str, Any] | None, config=_JSON)
+JSON_CONFIG = ConfigDict(ser_json_inf_nan="constants")
+PRECISION_JSON = TypeAdapter(PrecisionMap, config=JSON_CONFIG)
+SYMBOLS_JSON = TypeAdapter(dict[str, int | float], config=JSON_CONFIG)
+SCALARS_JSON = TypeAdapter(dict[str, int | float | bool | str], config=JSON_CONFIG)
+VECTORIZATION_JSON = TypeAdapter(dict[str, Any] | None, config=JSON_CONFIG)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS results (
@@ -72,7 +72,7 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-def _vectorization_fields(config: VectorizeConfig | None) -> dict[str, Any] | None:
+def vectorization_fields(config: VectorizeConfig | None) -> dict[str, Any] | None:
     """The applied vectorization config as JSON fields; ``None`` (no vectorization) stays ``None``."""
     if config is None:
         return None
@@ -133,10 +133,10 @@ class ResultStore:
                     kind,
                     experiment,
                     datetime.now(timezone.utc).isoformat(),
-                    _PRECISION.dump_json(result.precision).decode(),
-                    _SYMBOLS.dump_json(dict(symbols or {})).decode(),
-                    _SCALARS.dump_json(dict(scalars or {})).decode(),
-                    _VECTORIZATION.dump_json(_vectorization_fields(vectorization)).decode(),
+                    PRECISION_JSON.dump_json(result.precision).decode(),
+                    SYMBOLS_JSON.dump_json(dict(symbols or {})).decode(),
+                    SCALARS_JSON.dump_json(dict(scalars or {})).decode(),
+                    VECTORIZATION_JSON.dump_json(vectorization_fields(vectorization)).decode(),
                     result.model_dump_json(),
                 ),
             )
@@ -165,11 +165,11 @@ class ResultStore:
                 kind=r["kind"],
                 experiment=r["experiment"],
                 created_at=r["created_at"],
-                precision=_PRECISION.validate_json(r["precision"]),
-                symbols=_SYMBOLS.validate_json(r["symbols"]),
-                scalars=_SCALARS.validate_json(r["scalars"]),
-                payload=_RESULT_OF[r["kind"]].model_validate_json(r["payload"]),
-                vectorization=_VECTORIZATION.validate_json(r["vectorization"]),
+                precision=PRECISION_JSON.validate_json(r["precision"]),
+                symbols=SYMBOLS_JSON.validate_json(r["symbols"]),
+                scalars=SCALARS_JSON.validate_json(r["scalars"]),
+                payload=RESULT_OF[r["kind"]].model_validate_json(r["payload"]),
+                vectorization=VECTORIZATION_JSON.validate_json(r["vectorization"]),
             )
             for r in rows
         ]
