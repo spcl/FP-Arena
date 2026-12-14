@@ -158,7 +158,7 @@ def fit_scale_call(dtype: BlockedFloat, maximum: str) -> str:
 
 
 def decode_code(dtype: BlockedFloat) -> str:
-    return f"_out = fp_arena::blocked::decode<{dtype.compute_ctype}>(_data, _scale);"
+    return f"_decoded = fp_arena::blocked::decode<{dtype.compute_ctype}>(_data, _scale);"
 
 
 def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str]) -> str:
@@ -172,12 +172,12 @@ def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[
     lines = [
         f"{compute} fp_max = 0;",
         f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "_status[fp_offset] = 0;",
+        "_lane_status[fp_offset] = 0;",
         *lane_declarations(rank, tile),
         f"if ({valid}) {{",
         f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
         "if (!std::isfinite(fp_value)) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
+        "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
         "} else {",
         "fp_max = std::max(fp_max, std::abs(fp_value));",
         "}",
@@ -185,33 +185,36 @@ def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[
         "}",
         f"auto fp_fitted = {fit_scale_call(dtype, 'fp_max')};",
         "if (fp_fitted.code != fp_arena::blocked::status::ok) {",
-        "_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
+        "_lane_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
         "}",
         f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
         *lane_declarations(rank, tile),
-        f"if ({valid} && _status[fp_offset] == 0) {{",
+        f"if ({valid} && _lane_status[fp_offset] == 0) {{",
         f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
         f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value);",
         "if (fp_result.code != fp_arena::blocked::status::ok) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
+        "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
         "}",
         "}",
         "}",
         "bool fp_ok = true;",
         f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "fp_ok = fp_ok && _status[fp_offset] == 0;",
+        "fp_ok = fp_ok && _lane_status[fp_offset] == 0;",
         "}",
         "if (fp_ok) {",
         f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
         *lane_declarations(rank, tile),
         f"if ({valid}) {{",
         f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        f"_values[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value).value;",
+        f"_payload[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value).value;",
         "} else {",
-        "_values[fp_offset] = 0;",
+        "_payload[fp_offset] = 0;",
         "}",
         "}",
-        "_scale = fp_fitted.value;",
+        "_new_scale = fp_fitted.value;",
+        "} else {",
+        # A refused tile keeps its scale: the scalar output is written back on every path
+        "_new_scale = _prior_scale;",
         "}",
     ]
     return "\n".join(lines)
@@ -226,19 +229,19 @@ def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list
     volume = dtype.format.volume
     _, _, valid = lane_geometry(tile, logical_shape, blocks)
     lines = [
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _status[fp_offset] = 0; }}",
+        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _lane_status[fp_offset] = 0; }}",
         f"{compute} fp_max = 0;",
         f"const {scale} fp_old_scale = _old_scale;",
         "const bool fp_old_ok = std::isfinite(fp_old_scale) && fp_old_scale > 0;",
         "if (!fp_old_ok) {",
-        "_status[0] = static_cast<std::int32_t>(fp_arena::blocked::status::invalid_scale);",
+        "_lane_status[0] = static_cast<std::int32_t>(fp_arena::blocked::status::invalid_scale);",
         "}",
         f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
         *lane_declarations(rank, tile),
         f"if (fp_old_ok && {valid}) {{",
         f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
         "if (!std::isfinite(fp_value)) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
+        "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
         "} else {",
         "fp_max = std::max(fp_max, std::abs(fp_value));",
         "}",
@@ -252,8 +255,8 @@ def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list
             [
                 f"auto fp_fitted = {fit_scale_call(dtype, 'fp_max')};",
                 f"const {scale} fp_new_scale = fp_fitted.value;",
-                "if (fp_fitted.code != fp_arena::blocked::status::ok && _status[0] == 0) {",
-                "_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
+                "if (fp_fitted.code != fp_arena::blocked::status::ok && _lane_status[0] == 0) {",
+                "_lane_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
                 "}",
             ]
         )
@@ -261,34 +264,34 @@ def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list
         [
             f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
             *lane_declarations(rank, tile),
-            f"if (_status[fp_offset] == 0 && {valid}) {{",
+            f"if (_lane_status[fp_offset] == 0 && {valid}) {{",
             f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
             f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale);",
             "if (fp_result.code != fp_arena::blocked::status::ok) {",
-            "_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
+            "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
             "}",
             "}",
             "}",
             "bool fp_ok = true;",
             f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            "fp_ok = fp_ok && _status[fp_offset] == 0;",
+            "fp_ok = fp_ok && _lane_status[fp_offset] == 0;",
             "}",
             "if (fp_ok) {",
             f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
             *lane_declarations(rank, tile),
             f"if ({valid}) {{",
             f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-            f"_values[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale).value;",
+            f"_payload[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale).value;",
             "} else {",
-            "_values[fp_offset] = 0;",
+            "_payload[fp_offset] = 0;",
             "}",
             "}",
-            "_scale = fp_new_scale;",
+            "_new_scale = fp_new_scale;",
             "} else {",
             # A refused block keeps its old payload and scale: every output is written on both paths
             f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ "
-            "_values[fp_offset] = _old_values[fp_offset]; }",
-            "_scale = fp_old_scale;",
+            "_payload[fp_offset] = _old_values[fp_offset]; }",
+            "_new_scale = fp_old_scale;",
             "}",
         ]
     )
@@ -313,13 +316,13 @@ def build_decode_map(
     codec = state.add_tasklet(
         label,
         {"_data": dace.int8, "_scale": dtype.scale_typeclass},
-        {"_out": dtype.compute_typeclass},
+        {"_decoded": dtype.compute_typeclass},
         decode_code(dtype),
         language=dace.Language.CPP,
     )
     add_map_read(sdfg, state, entry, values, f"{values}[{', '.join(blocks + within)}]", codec, "_data")
     add_map_read(sdfg, state, entry, scales, f"{scales}[{', '.join(blocks)}]", codec, "_scale")
-    add_map_write(sdfg, state, exit_node, output, f"{output}[{', '.join(parameters)}]", codec, "_out")
+    add_map_write(sdfg, state, exit_node, output, f"{output}[{', '.join(parameters)}]", codec, "_decoded")
 
 
 def build_encode_map(
@@ -340,8 +343,12 @@ def build_encode_map(
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
         label,
-        {"_input": dace.pointer(dtype.compute_typeclass)},
-        {"_values": dace.pointer(dace.int8), "_scale": dtype.scale_typeclass, "_status": dace.pointer(dace.int32)},
+        {"_input": dace.pointer(dtype.compute_typeclass), "_prior_scale": dtype.scale_typeclass},
+        {
+            "_payload": dace.pointer(dace.int8),
+            "_new_scale": dtype.scale_typeclass,
+            "_lane_status": dace.pointer(dace.int32),
+        },
         encode_code(dtype, logical_shape, parameters),
         language=dace.Language.CPP,
     )
@@ -350,9 +357,10 @@ def build_encode_map(
     state.add_edge(state.add_read(source), None, entry, "IN_fp_input", array_memlet(sdfg, source))
     state.add_edge(entry, "OUT_fp_input", codec, "_input", array_memlet(sdfg, source))
     blocks = ", ".join(parameters)
-    add_map_write(sdfg, state, exit_node, values, f"{values}[{blocks}, {tile_suffix}]", codec, "_values")
-    add_map_write(sdfg, state, exit_node, scales, f"{scales}[{blocks}]", codec, "_scale")
-    add_map_write(sdfg, state, exit_node, status, f"{status}[{blocks}, {tile_suffix}]", codec, "_status")
+    add_map_write(sdfg, state, exit_node, values, f"{values}[{blocks}, {tile_suffix}]", codec, "_payload")
+    add_map_read(sdfg, state, entry, scales, f"{scales}[{blocks}]", codec, "_prior_scale")
+    add_map_write(sdfg, state, exit_node, scales, f"{scales}[{blocks}]", codec, "_new_scale")
+    add_map_write(sdfg, state, exit_node, status, f"{status}[{blocks}, {tile_suffix}]", codec, "_lane_status")
 
 
 def build_rescale_map(
@@ -380,7 +388,11 @@ def build_rescale_map(
     codec = state.add_tasklet(
         label,
         inputs,
-        {"_values": dace.pointer(dace.int8), "_scale": dtype.scale_typeclass, "_status": dace.pointer(dace.int32)},
+        {
+            "_payload": dace.pointer(dace.int8),
+            "_new_scale": dtype.scale_typeclass,
+            "_lane_status": dace.pointer(dace.int32),
+        },
         rescale_code(dtype, logical_shape, blocks, proposed is not None),
         language=dace.Language.CPP,
     )
@@ -388,9 +400,9 @@ def build_rescale_map(
     add_map_read(sdfg, state, entry, scales, scale_expression, codec, "_old_scale")
     if proposed is not None:
         add_map_read(sdfg, state, entry, proposed, f"{proposed}[{', '.join(blocks)}]", codec, "_proposed_scale")
-    add_map_write(sdfg, state, exit_node, values, values_expression, codec, "_values")
-    add_map_write(sdfg, state, exit_node, scales, scale_expression, codec, "_scale")
-    add_map_write(sdfg, state, exit_node, status, status_expression, codec, "_status")
+    add_map_write(sdfg, state, exit_node, values, values_expression, codec, "_payload")
+    add_map_write(sdfg, state, exit_node, scales, scale_expression, codec, "_new_scale")
+    add_map_write(sdfg, state, exit_node, status, status_expression, codec, "_lane_status")
 
 
 def connector_descriptor(node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG, connector: str) -> Any:

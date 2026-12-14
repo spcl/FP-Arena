@@ -541,12 +541,12 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
     codec = state.add_tasklet(
         f"blocked_decode_{binding.values}_{index}",
         {"_data": dace.int8, "_scale": scale_type},
-        {"_out": compute_type},
+        {"_decoded": compute_type},
         decode_code(dtype),
         language=dace.Language.CPP,
     )
     codec.in_connectors.update({"_data": dace.int8, "_scale": scale_type})
-    codec.out_connectors["_out"] = compute_type
+    codec.out_connectors["_decoded"] = compute_type
     source, source_connector = edge.src, edge.src_conn
     destination_connector = edge.dst_conn
     original_memlet = dace.Memlet.from_memlet(edge.data)
@@ -559,7 +559,7 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
         f"blocked_decoded_{binding.values}_{index}", compute_type, transient=True, find_new_name=True
     )
     temporary = state.add_access(temporary_name)
-    state.add_edge(codec, "_out", temporary, None, dace.Memlet(data=temporary_name))
+    state.add_edge(codec, "_decoded", temporary, None, dace.Memlet(data=temporary_name))
     state.add_edge(temporary, None, plan.tasklet, destination_connector, dace.Memlet(data=temporary_name))
     plan.tasklet.in_connectors[destination_connector] = compute_type
 
