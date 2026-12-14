@@ -1028,8 +1028,8 @@ class _ExpandFusionBarrier(ExpandTransformation):
             node.name,
             set(),
             set(),
-            "// Fusion barrier",
-            language=dace.Language.CPP,
+            "pass",
+            language=dace.Language.Python,
             side_effects=True,
         )
 
