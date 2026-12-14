@@ -131,6 +131,8 @@ python examples/blocked_heat3d.py --n 24 --steps 4 --reps 5
 
 It prints the maximum and RMS error of the final A relative to max|A|, the number of refused stores, and the
 median wall time of each program.
+With `--gpu` every program is transformed to run on an NVIDIA GPU and the same table is printed (times include the
+host-device copies).
 Diffusion shrinks the fields, so the fixed scales of `fused` spend fewer payload levels on the values, and
 `fused+rescale` wins some of that precision back. The error is about 1/127 of a tile's largest value per encode.
 A rescale fits each tile to its current maximum, which leaves no headroom: in the next half step a larger value

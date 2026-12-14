@@ -3,6 +3,7 @@
 
 import json
 import pickle
+from collections.abc import Callable
 from typing import Any
 
 import dace
@@ -184,3 +185,131 @@ def test_decode_node_accepts_values_typed_as_the_blocked_float() -> None:
     decoded = np.zeros(4)
     sdfg(A=decoded, V=np.array([[1, 2], [3, -4]], np.int8), S=np.array([0.5, 2.0]))
     np.testing.assert_array_equal(decoded, [0.5, 1.0, 6.0, -8.0])
+
+
+def gpu_copy(
+    build: Callable[[str], tuple[dace.SDFG, dict[str, np.ndarray]]],
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Run ``build``'s program on the CPU and, transformed to GPU, on the GPU: the arrays of both runs."""
+    results = []
+    for suffix in ("cpu", "gpu"):
+        sdfg, arguments = build(suffix)
+        if suffix == "gpu":
+            sdfg.apply_gpu_transformations()
+        sdfg(**arguments)
+        results.append(arguments)
+    return results[0], results[1]
+
+
+def assert_same_arrays(cpu: dict[str, np.ndarray], gpu: dict[str, np.ndarray]) -> None:
+    for name in cpu:
+        np.testing.assert_array_equal(gpu[name], cpu[name], err_msg=name)
+
+
+def test_gpu_program_calls_the_codec_in_a_kernel() -> None:
+    dtype = fp_arena.blocked_float(tile=(2, 1, 1))
+    adders: dict[str, Callable[[dace.SDFGState], Any]] = {
+        "encode": lambda state: fp_arena.add_blocked_encode(state, dtype, "A", "V", "S", "St"),
+        "rescale": lambda state: fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (6,)),
+        "decode": lambda state: fp_arena.add_blocked_decode(state, dtype, "V", "S", "A"),
+    }
+    for name, add in adders.items():
+        sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_codegen_{name}", (6,))
+        add(state)
+        sdfg.apply_gpu_transformations()
+        code = "\n".join(file.clean_code for file in sdfg.generate_code())
+        assert "__global__" in code and "fp_arena::blocked::" in code and "fp_arena/blocked_float.h" in code
+
+
+@pytest.mark.gpu
+def test_decode_node_on_gpu_matches_cpu_and_reference() -> None:
+    native = np.random.default_rng(1).normal(size=(5, 3, 4)) * np.logspace(-3, 3, 4)
+    stored = reference_encode(native, FORMAT_3D.format)
+
+    def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
+        sdfg, state = blocked_sdfg(FORMAT_3D, f"blocked_nodes_decode_{suffix}", (5, 3, 4))
+        fp_arena.add_blocked_decode(state, FORMAT_3D, "V", "S", "A")
+        return sdfg, {"V": stored.values.copy(), "S": stored.scales.copy(), "A": np.zeros((5, 3, 4))}
+
+    cpu, gpu = gpu_copy(build)
+    assert_same_arrays(cpu, gpu)
+    np.testing.assert_array_equal(gpu["A"], reference_decode(stored))
+
+
+@pytest.mark.gpu
+def test_encode_node_on_gpu_matches_cpu_and_reference() -> None:
+    native = np.random.default_rng(0).normal(size=(5, 3, 4)) * np.logspace(-3, 3, 4)
+
+    def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
+        sdfg, state = blocked_sdfg(FORMAT_3D, f"blocked_nodes_encode_{suffix}", (5, 3, 4))
+        fp_arena.add_blocked_encode(state, FORMAT_3D, "A", "V", "S", "St")
+        return sdfg, {
+            "A": native.copy(),
+            "V": np.zeros((3, 2, 2, 2, 2, 2), np.int8),
+            "S": np.zeros((3, 2, 2)),
+            "St": np.ones((3, 2, 2, 2, 2, 2), np.int32),
+        }
+
+    cpu, gpu = gpu_copy(build)
+    assert_same_arrays(cpu, gpu)
+    fp_arena.check_blocked_status({"St": gpu["St"]})
+    expected = reference_encode(native, FORMAT_3D.format)
+    np.testing.assert_array_equal(gpu["V"], expected.values)
+    np.testing.assert_array_equal(gpu["S"], expected.scales)
+
+
+@pytest.mark.gpu
+def test_failed_encode_tile_on_gpu_publishes_nothing_and_status_raises() -> None:
+    dtype = fp_arena.blocked_float(tile=(2, 1, 1))
+    native = np.array([1.0, 2.0, np.nan, 3.0, 4.0, 5.0])
+
+    def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
+        sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_failure_{suffix}", (6,))
+        fp_arena.add_blocked_encode(state, dtype, "A", "V", "S", "St")
+        return sdfg, {
+            "A": native.copy(),
+            "V": np.full((3, 2), 7, np.int8),
+            "S": np.full(3, 9.0),
+            "St": np.zeros((3, 2), np.int32),
+        }
+
+    cpu, gpu = gpu_copy(build)
+    assert_same_arrays(cpu, gpu)
+    with pytest.raises(fp_arena.BlockedStoreError) as error:
+        fp_arena.check_blocked_status({"St": gpu["St"]})
+    assert error.value.flat_index == 2 and error.value.code == 2
+    np.testing.assert_array_equal(gpu["V"][1], [7, 7])
+    assert gpu["S"][1] == 9.0
+    expected = reference_encode(native[[0, 1, 4, 5]], dtype.format)
+    np.testing.assert_array_equal(gpu["V"][[0, 2]], expected.values)
+    np.testing.assert_array_equal(gpu["S"][[0, 2]], expected.scales)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("proposed", [False, True])
+def test_rescale_node_on_gpu_matches_cpu_and_reference(proposed: bool) -> None:
+    dtype = fp_arena.blocked_float(tile=(4, 1, 1), policy="power_of_two")
+    stored = reference_encode(np.linspace(-3.0, 3.0, 10), dtype.format)
+    shrunk = BlockedArrays((stored.values // 8).astype(np.int8), stored.scales, (10,), dtype.format)
+    new_scales = stored.scales / 4
+
+    def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
+        sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_rescale_{proposed}_{suffix}", (10,))
+        arguments = {
+            "A": np.zeros(10),
+            "V": shrunk.values.copy(),
+            "S": shrunk.scales.copy(),
+            "St": np.ones((3, 4), np.int32),
+        }
+        if proposed:
+            sdfg.add_array("P", [3], dace.float64)
+            arguments["P"] = new_scales.copy()
+        fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (10,), "P" if proposed else None)
+        return sdfg, arguments
+
+    cpu, gpu = gpu_copy(build)
+    assert_same_arrays(cpu, gpu)
+    fp_arena.check_blocked_status({"St": gpu["St"]})
+    expected = reference_rescale(shrunk, scales=new_scales if proposed else None)
+    np.testing.assert_array_equal(gpu["V"], expected.values)
+    np.testing.assert_array_equal(gpu["S"], expected.scales)

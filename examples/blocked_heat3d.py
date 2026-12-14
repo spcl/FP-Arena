@@ -14,9 +14,11 @@ Four programs advance the same heat3d stencil (``fp_arena.corpus.heat3d``) by ``
 
 The initial A and B are zero-mean normal fields (seed 0), which diffusion shrinks: fixed scales then spend
 fewer payload levels on the shrinking values, which a rescale wins back. It prints, per program, the error of the final A against fp64 (maximum and RMS, relative to max|A|) and the
-median wall time of ``--reps`` runs (compiled once, inputs copied outside the timed call). CPU only.
+median wall time of ``--reps`` runs (compiled once, inputs copied outside the timed call). ``--gpu`` transforms
+every program to run on an NVIDIA GPU (the times then include the host-device copies).
 
     python examples/blocked_heat3d.py --n 24 --steps 4
+    python examples/blocked_heat3d.py --n 24 --steps 4 --gpu
 """
 
 from __future__ import annotations
@@ -174,14 +176,21 @@ def median_time(run: Callable[[], Any], reps: int) -> float:
     return float(np.median(times))
 
 
-def codec_sdfgs(problem: Problem) -> tuple[Any, Any]:
+def compile_program(sdfg: dace.SDFG, gpu: bool) -> Any:
+    """Compile ``sdfg``, moved to the GPU first when ``gpu``."""
+    if gpu:
+        sdfg.apply_gpu_transformations()
+    return sdfg.compile()
+
+
+def codec_sdfgs(problem: Problem, gpu: bool) -> tuple[Any, Any]:
     """Compiled whole-array encode (A -> V, S, St) and decode (V, S -> A) programs, for inputs and errors."""
     encoder, _ = blocked_pair_sdfg(problem, "blocked_heat3d_encode")
     encoder.add_array("St", [*problem.grid, *problem.logical_tile], dace.int32)
     fp_arena.add_blocked_encode(encoder.start_state, problem.dtype, "A", "V", "S", "St")
     decoder, _ = blocked_pair_sdfg(problem, "blocked_heat3d_decode")
     fp_arena.add_blocked_decode(decoder.start_state, problem.dtype, "V", "S", "A")
-    return encoder.compile(), decoder.compile()
+    return compile_program(encoder, gpu), compile_program(decoder, gpu)
 
 
 def blocked_pair_sdfg(problem: Problem, name: str) -> tuple[dace.SDFG, Any]:
@@ -210,6 +219,7 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=4, help="time steps (each is two half steps)")
     parser.add_argument("--tile", type=int, nargs=3, default=(4, 4, 4), metavar=("X", "Y", "Z"))
     parser.add_argument("--policy", choices=("linear", "power_of_two"), default="linear")
+    parser.add_argument("--gpu", action="store_true", help="run every program on the GPU")
     parser.add_argument("--reps", type=int, default=5, help="timed runs per program (median)")
     arguments = parser.parse_args()
     problem = Problem(arguments.n, arguments.steps, fp_arena.blocked_float(tile=tuple(arguments.tile), policy=arguments.policy))
@@ -218,14 +228,14 @@ def main() -> None:
     initial_a = rng.normal(0.0, 10.0, (n, n, n))
     initial_b = rng.normal(0.0, 10.0, (n, n, n))
 
-    native = native_sdfg(problem, "blocked_heat3d_fp64").compile()
+    native = compile_program(native_sdfg(problem, "blocked_heat3d_fp64"), arguments.gpu)
     reference_a, reference_b = initial_a.copy(), initial_b.copy()
     native(A=reference_a, B=reference_b, N=n)
     corpus_a, corpus_b = initial_a.copy(), initial_b.copy()
     heat3d_kernel(TSTEPS=problem.steps + 1, A=corpus_a, B=corpus_b, N=n)
     np.testing.assert_allclose(reference_a, corpus_a, rtol=1e-12)
 
-    encoder, decoder = codec_sdfgs(problem)
+    encoder, decoder = codec_sdfgs(problem, arguments.gpu)
 
     def encoded(native_array: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         values = np.zeros([*problem.grid, *problem.logical_tile], np.int8)
@@ -243,7 +253,7 @@ def main() -> None:
     rows = []
     rows.append(("fp64", 0.0, 0.0, 0, median_time(lambda: native(A=initial_a.copy(), B=initial_b.copy(), N=n), arguments.reps)))
 
-    whole = whole_sdfg(problem).compile()
+    whole = compile_program(whole_sdfg(problem), arguments.gpu)
     stored = {"A": encoded(initial_a), "B": encoded(initial_b)}
 
     def run_whole() -> dict[str, np.ndarray]:
@@ -262,7 +272,7 @@ def main() -> None:
 
     for label, rescale in (("fused", False), ("fused+rescale", True)):
         lowered = fused_sdfg(problem, rescale)
-        program = lowered.sdfg.compile()
+        program = compile_program(lowered.sdfg, arguments.gpu)
         statuses = [name for name, descriptor in lowered.sdfg.arrays.items() if name.endswith("status")]
 
         def run_fused() -> tuple[np.ndarray, dict[str, np.ndarray]]:
