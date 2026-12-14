@@ -159,6 +159,31 @@ FP_ARENA_HD inline auto encode(C value, T scale) -> encode_result<C, D, T> {
   return {static_cast<D>(rounded), status::ok};
 }
 
+// Scalar calls behind the Python spellings blocked_encode, blocked_encode_status and blocked_fit_scale*
+// (fp_arena/blocked_symbolic.py). They only unpack the checked results above: a tasklet assigns
+// one value per call, so the payload and its status are two calls, and a failed fit returns NaN,
+// which every later encode with that scale reports as invalid_scale.
+template <ieee_compute C, ieee_compute T> FP_ARENA_HD inline auto encode_value(C value, T scale) -> std::int8_t {
+  return encode<C, std::int8_t, T>(value, scale).value;
+}
+
+template <ieee_compute C, ieee_compute T> FP_ARENA_HD inline auto encode_status(C value, T scale) -> std::int32_t {
+  return static_cast<std::int32_t>(encode<C, std::int8_t, T>(value, scale).code);
+}
+
+template <scale_policy Policy, ieee_compute C> FP_ARENA_HD inline auto fit_scale_value(C maximum) -> C {
+  const auto fitted = fit_scale<C, std::int8_t, Policy, C>(maximum);
+  return fitted.code == status::ok ? fitted.value : std::numeric_limits<C>::quiet_NaN();
+}
+
+template <ieee_compute C> FP_ARENA_HD inline auto fit_scale_linear(C maximum) -> C {
+  return fit_scale_value<scale_policy::linear>(maximum);
+}
+
+template <ieee_compute C> FP_ARENA_HD inline auto fit_scale_power_of_two(C maximum) -> C {
+  return fit_scale_value<scale_policy::power_of_two>(maximum);
+}
+
 inline constexpr std::size_t default_tile_x = 64;
 
 template <std::size_t X = default_tile_x, std::size_t Y = 1, std::size_t Z = 1, signed_storage D = std::int8_t,

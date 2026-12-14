@@ -88,8 +88,8 @@ module = ["dace.*", "sympy.*", "ml_dtypes.*", "h5py.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-# these subclass DaCe classes (typeclass, ExpandTransformation, LibraryNode), which are untyped; the subclass's own members stay checked
-module = ["fp_arena.dtypes", "fp_arena.transformations.change_and_propagate_fp_types"]
+# these subclass DaCe and sympy classes (typeclass, ExpandTransformation, LibraryNode, Function), which are untyped; the subclass's own members stay checked
+module = ["fp_arena.dtypes", "fp_arena.blocked_nodes", "fp_arena.blocked_symbolic", "fp_arena.transformations.change_and_propagate_fp_types"]
 disallow_subclassing_any = false
 
 [tool.pyright]

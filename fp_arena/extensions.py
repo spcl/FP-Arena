@@ -20,6 +20,8 @@ from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.nodes import full_class_path
 
+from fp_arena.blocked_nodes import BlockedDecode, BlockedEncode, BlockedRescale
+from fp_arena.blocked_symbolic import BLOCKED_CALLS
 from fp_arena.environments import (
     MPFR,
     FPArenaBlocked,
@@ -48,7 +50,8 @@ ENVIRONMENTS = (
     (FPArenaSR, ("fp_arena::float16sr", "fp_arena::float32sr", "fp_arena::float64sr")),
     (MPFR, ("dace::mpfr",)),
     (FPArenaStorage, ("fp_arena::storage_float",)),
-    (FPArenaBlocked, ("fp_arena::blocked::",)),
+    # The C++ namespace, and the Python spellings of the codec calls (``blocked_decode(`` ...)
+    (FPArenaBlocked, ("fp_arena::blocked::", *(f"{name}(" for name in BLOCKED_CALLS))),
 )
 
 # The environments whose types need a build without fast-math.
@@ -56,7 +59,10 @@ PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, FPArenaBlocked, MPFR)
 
 
 def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
-    """:returns: every data C type and tasklet body in ``sdfg`` and its nested SDFGs."""
+    """:returns: every data C type and tasklet body in ``sdfg`` and its nested SDFGs.
+
+    A blocked library node, not yet expanded, stands for its codec calls.
+    """
     for nested in sdfg.all_sdfgs_recursive():
         for desc in nested.arrays.values():
             yield desc.dtype.ctype
@@ -64,6 +70,8 @@ def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
             for node in state.nodes():
                 if isinstance(node, nodes.Tasklet):
                     yield node.code.as_string
+                elif isinstance(node, (BlockedDecode, BlockedEncode, BlockedRescale)):
+                    yield "fp_arena::blocked::"
 
 
 def required_environments(sdfg: dace.SDFG) -> set[str]:

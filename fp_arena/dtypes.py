@@ -9,7 +9,7 @@ at import time; DaCe itself is not changed.
 
 import ctypes
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import dace
@@ -18,7 +18,9 @@ from dace import dtypes as dace_dtypes
 from dace import serialize as dace_serialize
 from dace import typeclass
 from dace.libraries.standard.nodes.fill import common as fill_common
+from pydantic import BaseModel, ConfigDict
 
+from fp_arena.blocked import BlockedFormat, validate_compute_dtype
 from fp_arena.storage import StorageFormat, encode, quantize
 
 
@@ -223,6 +225,162 @@ STORAGE_FLOAT_PRESETS = {
 }
 
 
+BLOCKED_CTYPES = {"float32": "float", "float64": "double"}
+
+
+class BlockedFloatJson(BaseModel):
+    """The JSON form of a :class:`BlockedFloat`."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    type: str
+    data_dtype: str
+    scale_dtype: str
+    tile: tuple[int, int, int]
+    policy: str
+    compute_dtype: str
+
+
+class BlockedFloat(typeclass):
+    """
+    Blocked floating-point storage: an integer payload per element and one scale per tile.
+
+    The typeclass is the payload integer (``std::int8_t``), so an array of it holds the packed
+    payload and a separate array holds the scales (the SoA layout). It describes the format:
+    payload and scale dtypes, ``(X, Y, Z)`` tile, scale policy and the native compute dtype a
+    value decodes to. The payload supports only decode, encode and rescale, never arithmetic.
+    Create one with :func:`blocked_float`; equal formats give the same object.
+    """
+
+    def __init__(self, fmt: BlockedFormat, compute_dtype: numpy.dtype) -> None:
+        self.format = fmt
+        self.compute_dtype = compute_dtype
+        self.type = fmt.data_dtype.type
+        self.bytes = fmt.data_dtype.itemsize
+        self.dtype = self
+        x, y, z = fmt.tile
+        self.typename = (
+            f"blocked_{fmt.data_dtype.name}_{fmt.scale_dtype.name}_{x}x{y}x{z}_{fmt.policy}_{compute_dtype.name}"
+        )
+        self.ctype = f"std::{fmt.data_dtype.name}_t"
+        self.ctype_unaligned = self.ctype
+        inject(self.typename, self)
+
+    @property
+    def scale_typeclass(self) -> typeclass:
+        """The native type of one tile scale."""
+        return dace_dtypes.typeclass(self.format.scale_dtype.type)
+
+    @property
+    def compute_typeclass(self) -> typeclass:
+        """The native type a payload value decodes to."""
+        return dace_dtypes.typeclass(self.compute_dtype.type)
+
+    @property
+    def compute_ctype(self) -> str:
+        """The C++ compute type of the codec calls (``float`` or ``double``)."""
+        return BLOCKED_CTYPES[self.compute_dtype.name]
+
+    @property
+    def scale_ctype(self) -> str:
+        """The C++ scale type of the codec calls (``float`` or ``double``)."""
+        return BLOCKED_CTYPES[self.format.scale_dtype.name]
+
+    @property
+    def payload_ctype(self) -> str:
+        """The C++ payload integer type."""
+        return self.ctype
+
+    def to_string(self) -> str:
+        return self.typename
+
+    def to_json(self) -> dict[str, Any]:
+        fmt = self.format
+        return BlockedFloatJson(
+            type="BlockedFloat",
+            data_dtype=fmt.data_dtype.name,
+            scale_dtype=fmt.scale_dtype.name,
+            tile=fmt.tile,
+            policy=fmt.policy,
+            compute_dtype=self.compute_dtype.name,
+        ).model_dump()
+
+    @staticmethod
+    def from_json(json_obj: dict[str, Any], context: Any = None) -> "BlockedFloat":
+        record = BlockedFloatJson.model_validate(json_obj)
+        if record.type != "BlockedFloat":
+            raise TypeError(f"Invalid type for BlockedFloat: {record.type!r}")
+        return blocked_float(record.data_dtype, record.scale_dtype, record.tile, record.policy, record.compute_dtype)
+
+    def __reduce__(
+        self,
+    ) -> tuple[Callable[[str, str, tuple[int, int, int], str, str], "BlockedFloat"], tuple[Any, ...]]:
+        fmt = self.format
+        return (
+            blocked_float,
+            (fmt.data_dtype.name, fmt.scale_dtype.name, fmt.tile, fmt.policy, self.compute_dtype.name),
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, BlockedFloat) and self.format == other.format and self.compute_dtype == other.compute_dtype
+        )
+
+    def __ne__(self, other: object) -> bool:
+        return not self == other
+
+    def __hash__(self) -> int:
+        return hash((self.format, self.compute_dtype))
+
+    def as_ctypes(self) -> type[ctypes.c_int8]:
+        return ctypes.c_int8
+
+    def as_numpy_dtype(self) -> numpy.dtype:
+        return cast(numpy.dtype, self.format.data_dtype)
+
+    def __repr__(self) -> str:
+        return f"fp_arena.{self.typename}"
+
+    @property
+    def base_type(self) -> "BlockedFloat":
+        return self
+
+
+@functools.cache
+def cached_blocked_float(
+    data_dtype: str, scale_dtype: str, tile: tuple[int, ...], policy: str, compute_dtype: str
+) -> BlockedFloat:
+    # BlockedFormat refuses a tile that is not three positive integers
+    fmt = BlockedFormat(data_dtype=data_dtype, scale_dtype=scale_dtype, tile=cast(tuple[int, int, int], tile), policy=policy)
+    return BlockedFloat(fmt, numpy.dtype(validate_compute_dtype(compute_dtype)))
+
+
+def blocked_float(
+    data_dtype: Any = "int8",
+    scale_dtype: Any = "float64",
+    tile: Sequence[int] = (64, 1, 1),
+    policy: str = "linear",
+    compute_dtype: Any = "float64",
+) -> BlockedFloat:
+    """
+    The blocked storage typeclass of one format, e.g. ``blocked_float(tile=(4, 4, 4))``.
+
+    :param data_dtype: Payload integer dtype (only ``int8`` is supported).
+    :param scale_dtype: Scale dtype, ``float32`` or ``float64``.
+    :param tile: ``(X, Y, Z)`` tile extents, X contiguous, ``X >= Y >= Z > 0``.
+    :param policy: Scale policy, ``linear`` or ``power_of_two``.
+    :param compute_dtype: Native dtype a value decodes to, ``float32`` or ``float64``.
+    :raises ValueError: for an unsupported format.
+    """
+    return cached_blocked_float(
+        numpy.dtype(data_dtype).name,
+        numpy.dtype(scale_dtype).name,
+        tuple(tile),
+        str(policy),
+        numpy.dtype(compute_dtype).name,
+    )
+
+
 class StorageOnly(typeclass):
     """Storage-only wrapper around *base*: ``storage_only(dace.float16)`` stores fp16.
 
@@ -344,11 +502,13 @@ def register() -> dict[str, SRFloat]:
 
     dace_serialize._DACE_SERIALIZE_TYPES.setdefault("StorageFloat", StorageFloat)
     dace_serialize._DACE_SERIALIZE_TYPES.setdefault("storage_only", StorageOnly)
+    dace_serialize._DACE_SERIALIZE_TYPES.setdefault("BlockedFloat", BlockedFloat)
     for name, tc in STORAGE_FLOAT_PRESETS.items():
         inject(name, tc)
 
     teach_dace_mpfr()
     teach_dace_storage()
+    teach_dace_blocked()
 
     return FP_ARENA_TYPECLASSES
 
@@ -432,3 +592,32 @@ def teach_dace_storage() -> None:
         return original_numpy_scalar(value, dtype)
 
     fill_common.numpy_scalar = numpy_scalar
+
+
+# Whether DaCe's type inference already refuses arithmetic on blocked payloads.
+blocked_taught = False
+
+
+def teach_dace_blocked() -> None:
+    """
+    A blocked payload is an integer only to the compiler: refuse to infer an arithmetic
+    result type for it, so a tasklet computing on the payload fails instead of doing
+    integer arithmetic. Decode it first; idempotent.
+    """
+    global blocked_taught
+    if blocked_taught:
+        return
+    blocked_taught = True
+
+    original_result_type_of = dace_dtypes.result_type_of
+
+    def result_type_of(lhs: typeclass, *rhs: typeclass) -> typeclass:
+        for operand in (lhs, *rhs):
+            if isinstance(operand, BlockedFloat):
+                raise TypeError(
+                    f"{operand.typename} is blocked storage: it supports only decode, encode and rescale, "
+                    "not arithmetic. Decode it to its compute type first"
+                )
+        return original_result_type_of(lhs, *rhs)
+
+    dace_dtypes.result_type_of = result_type_of

@@ -6,18 +6,35 @@ from __future__ import annotations
 import copy
 import json
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from itertools import product
 from typing import Any
 
 import dace
 import numpy as np
-from dace import memlet, nodes, symbolic
+from dace import nodes, symbolic
 from dace.sdfg import utils as sdfg_utils
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 
+from fp_arena.blocked_nodes import (
+    add_blocked_decode,
+    add_blocked_encode,
+    add_blocked_rescale,
+    add_map_read,
+    add_map_write,
+    decode_code,
+    expand_inline,
+    fit_scale_call,
+    lane_declarations,
+    lane_geometry,
+    logical_tile,
+    normalize_symbolic_expression,
+    symbolic_dimensions_match,
+    symbolic_expressions_match,
+)
+from fp_arena.dtypes import BlockedFloat, blocked_float
 from fp_arena.transformations.change_and_propagate_fp_types import (
     _add_fusion_barrier,
     _apply_connector_types,
@@ -79,6 +96,18 @@ class BlockedBinding:
     compute_dtype: str = "float64"
     scale_policy: str = "linear"
 
+    @property
+    def dtype(self) -> BlockedFloat:
+        """The blocked_float format of this pair."""
+        return blocked_float(self.data_dtype, self.scale_dtype, self.tile, self.scale_policy, self.compute_dtype)
+
+
+def record_dtype(record: Mapping[str, Any], policy: str) -> BlockedFloat:
+    """The blocked_float format of a validated metadata record, with ``policy``."""
+    return blocked_float(
+        record["data_dtype"], record["scale_dtype"], tuple(record["tile"]), policy, record["compute_dtype"]
+    )
+
 
 @dataclass(frozen=True)
 class LoweredBlockedArray:
@@ -126,24 +155,6 @@ class AccessPlan:
     coordinates: tuple[str, ...]
 
 
-def normalize_symbolic_expression(expression: Any) -> Any:
-    """Normalize canonical DaCe floor spellings used by packed storage contracts."""
-    expression = pystr_to_symbolic(str(expression)).replace(symbolic.__int_floor, symbolic.int_floor)
-
-    def biased_floor_to_ceil(numerator: Any, factor: Any) -> Any:
-        if factor.is_Integer and factor.is_positive:
-            bias = factor - 1
-            if numerator.is_Add and bias in numerator.args:
-                return symbolic.int_ceil(numerator - bias, factor)
-        return symbolic.int_floor(numerator, factor)
-
-    return expression.replace(symbolic.int_floor, biased_floor_to_ceil)
-
-
-def symbolic_expressions_match(left: Any, right: Any) -> bool:
-    return symbolic.equal(normalize_symbolic_expression(left), normalize_symbolic_expression(right)) is True
-
-
 def validate_metadata_record(
     record: Mapping[str, Any], values_name: str | None = None
 ) -> dict[str, Any]:
@@ -189,22 +200,6 @@ def validate_metadata_record(
     except (TypeError, ValueError) as error:
         raise BlockedLoweringError("blocked metadata record must be JSON-safe") from error
     return result
-
-
-def logical_tile(tile: Iterable[int], rank: int) -> tuple[int, ...]:
-    return tuple(reversed(tuple(tile)))[3 - rank :]
-
-
-def symbolic_ceil_grid(shape: Iterable[str], tile: Iterable[int], rank: int) -> tuple[str, ...]:
-    return tuple(f"int_ceil({extent}, {extent_tile})" for extent, extent_tile in zip(shape, logical_tile(tile, rank)))
-
-
-def symbolic_dimensions_match(actual: Iterable[Any], expected: Iterable[Any]) -> bool:
-    actual_dimensions = tuple(actual)
-    expected_dimensions = tuple(expected)
-    return len(actual_dimensions) == len(expected_dimensions) and all(
-        symbolic_expressions_match(left, right) for left, right in zip(actual_dimensions, expected_dimensions)
-    )
 
 
 def validate_values_scales_ownership(scales_by_values: Mapping[str, str]) -> None:
@@ -538,68 +533,16 @@ def validate_map_output_groups(
     return groups
 
 
-def array_memlet(sdfg: dace.SDFG, name: str) -> dace.Memlet:
-    return memlet.Memlet.from_array(name, sdfg.arrays[name])
-
-
-def add_map_read(
-    sdfg: dace.SDFG,
-    state: dace.SDFGState,
-    entry: nodes.MapEntry | None,
-    name: str,
-    scalar: str,
-    destination: nodes.Tasklet,
-    connector: str,
-) -> None:
-    access = state.add_read(name)
-    if entry is None:
-        state.add_edge(access, None, destination, connector, dace.Memlet(expr=scalar))
-        return
-    tag = f"fp_{connector}_{len(entry.in_connectors)}"
-    entry.add_in_connector(f"IN_{tag}")
-    entry.add_out_connector(f"OUT_{tag}")
-    state.add_edge(access, None, entry, f"IN_{tag}", array_memlet(sdfg, name))
-    state.add_edge(entry, f"OUT_{tag}", destination, connector, dace.Memlet(expr=scalar))
-
-
-def add_map_write(
-    sdfg: dace.SDFG,
-    state: dace.SDFGState,
-    exit_node: nodes.MapExit | None,
-    name: str,
-    expression: str,
-    source: nodes.Tasklet,
-    connector: str,
-    dynamic: bool = False,
-) -> None:
-    access = state.add_write(name)
-    if exit_node is None:
-        state.add_edge(source, connector, access, None, dace.Memlet(expr=expression, dynamic=dynamic))
-        return
-    tag = f"fp_{connector}_{len(exit_node.in_connectors)}"
-    exit_node.add_in_connector(f"IN_{tag}")
-    exit_node.add_out_connector(f"OUT_{tag}")
-    state.add_edge(source, connector, exit_node, f"IN_{tag}", dace.Memlet(expr=expression, dynamic=dynamic))
-    state.add_edge(exit_node, f"OUT_{tag}", access, None, array_memlet(sdfg, name))
-
-
-def codec_names(scale_dtype: str, compute_dtype: str, policy: str) -> tuple[str, str, str]:
-    compute = "double" if compute_dtype == "float64" else "float"
-    scale = "double" if scale_dtype == "float64" else "float"
-    scale_policy = "power_of_two" if policy == "power_of_two" else "linear"
-    return compute, scale, scale_policy
-
-
 def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
     state, edge, binding = plan.state, plan.edge, plan.binding
-    compute, _, _ = codec_names(binding.scale_dtype, binding.compute_dtype, binding.scale_policy)
-    compute_type = NATIVE_DTYPES[binding.compute_dtype]
-    scale_type = NATIVE_DTYPES[binding.scale_dtype]
+    dtype = binding.dtype
+    compute_type = dtype.compute_typeclass
+    scale_type = dtype.scale_typeclass
     codec = state.add_tasklet(
         f"blocked_decode_{binding.values}_{index}",
         {"_data": dace.int8, "_scale": scale_type},
         {"_out": compute_type},
-        f"_out = fp_arena::blocked::decode<{compute}>(_data, _scale);",
+        decode_code(dtype),
         language=dace.Language.CPP,
     )
     codec.in_connectors.update({"_data": dace.int8, "_scale": scale_type})
@@ -623,11 +566,11 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
 
 def rewrite_write(sdfg: dace.SDFG, plan: AccessPlan, index: int, status_name: str) -> None:
     state, edge, binding = plan.state, plan.edge, plan.binding
-    compute, _, _ = codec_names(binding.scale_dtype, binding.compute_dtype, binding.scale_policy)
-    compute_type = NATIVE_DTYPES[binding.compute_dtype]
-    scale_type = NATIVE_DTYPES[binding.scale_dtype]
+    dtype = binding.dtype
+    compute_type = dtype.compute_typeclass
+    scale_type = dtype.scale_typeclass
     code = f"""
-        auto fp_result = fp_arena::blocked::encode<{compute}>(_value, _scale);
+        auto fp_result = fp_arena::blocked::encode<{dtype.compute_ctype}>(_value, _scale);
         _status = _old_status;
         if (fp_result.code == fp_arena::blocked::status::ok) {{
             _data[0] = fp_result.value;
@@ -670,10 +613,11 @@ def rewrite_write(sdfg: dace.SDFG, plan: AccessPlan, index: int, status_name: st
 
 
 def map_output_rescale_code(binding: BlockedBinding, blocks: list[str]) -> str:
-    compute, scale, policy = codec_names(binding.scale_dtype, binding.compute_dtype, binding.scale_policy)
+    dtype = binding.dtype
+    compute = dtype.compute_ctype
     rank = len(binding.logical_shape)
-    volume = binding.tile[0] * binding.tile[1] * binding.tile[2]
-    _, _, valid = lane_geometry(binding, blocks)
+    volume = dtype.format.volume
+    _, _, valid = lane_geometry(binding.tile, binding.logical_shape, blocks)
     native_values = ", ".join(f"_value_{index}" for index in range(volume))
     old_statuses = ", ".join(f"_old_status_{index}" for index in range(volume))
     lines = [
@@ -696,8 +640,7 @@ def map_output_rescale_code(binding: BlockedBinding, blocks: list[str]) -> str:
         "}",
         "}",
         "}",
-        f"auto fp_fitted = fp_arena::blocked::fit_scale<{scale}, std::int8_t, "
-        f"fp_arena::blocked::scale_policy::{policy}>(fp_max);",
+        f"auto fp_fitted = {fit_scale_call(dtype, 'fp_max')};",
         "if (fp_fitted.code != fp_arena::blocked::status::ok && _status[0] == 0) {",
         "_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
         "}",
@@ -816,149 +759,24 @@ def refresh_boundaries(sdfg: dace.SDFG, bindings: Mapping[str, BlockedBinding]) 
                 )
 
 
-def native_flat_index(logical_shape: tuple[str, ...], parameters: list[str]) -> str:
-    terms = []
-    for dimension, parameter in enumerate(parameters):
-        factors = [f"({extent})" for extent in logical_shape[dimension + 1 :]]
-        terms.append("*".join([f"({parameter})", *factors]) if factors else f"({parameter})")
-    return " + ".join(terms)
-
-
-def physical_indices(binding: BlockedBinding, parameters: list[str]) -> tuple[list[str], list[str]]:
-    tile = logical_tile(binding.tile, len(parameters))
-    blocks = [f"int_floor({parameter}, {extent})" for parameter, extent in zip(parameters, tile)]
-    within = [f"({parameter}) % {extent}" for parameter, extent in zip(parameters, tile)]
-    return blocks, within
-
-
-def lane_declarations(rank: int, tile: tuple[int, int, int]) -> list[str]:
-    x, y, _ = tile
-    lines = [f"const std::int64_t fp_lane_{rank - 1} = fp_offset % {x};"]
-    if rank >= 2:
-        lines.append(f"const std::int64_t fp_lane_{rank - 2} = (fp_offset / {x}) % {y};")
-    if rank == 3:
-        lines.append(f"const std::int64_t fp_lane_0 = fp_offset / {x * y};")
-    return lines
-
-
-def lane_geometry(binding: BlockedBinding, blocks: list[str]) -> tuple[list[str], list[str], str]:
-    rank = len(blocks)
-    tile = logical_tile(binding.tile, rank)
-    lanes = [f"fp_lane_{dimension}" for dimension in range(rank)]
-    logical = [f"({blocks[dimension]} * {tile[dimension]} + {lanes[dimension]})" for dimension in range(rank)]
-    valid = " && ".join(f"{logical[dimension]} < {binding.logical_shape[dimension]}" for dimension in range(rank))
-    return lanes, logical, valid
-
-
 def add_output_decoder(sdfg: dace.SDFG, state: dace.SDFGState, binding: BlockedBinding) -> None:
-    rank = len(binding.logical_shape)
-    parameters = [f"fp_out_{dimension}" for dimension in range(rank)]
-    ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, binding.logical_shape)}
-    blocks, within = physical_indices(binding, parameters)
-    value_expression = f"{binding.values}[{', '.join(blocks + within)}]"
-    scale_expression = f"{binding.scales}[{', '.join(blocks)}]"
-    output_expression = f"{binding.source}[{', '.join(parameters)}]"
-    compute, _, _ = codec_names(binding.scale_dtype, binding.compute_dtype, binding.scale_policy)
-    compute_type = NATIVE_DTYPES[binding.compute_dtype]
-    entry, exit_node = state.add_map(f"blocked_decode_map_{binding.source}", ranges)
-    codec = state.add_tasklet(
-        f"blocked_output_decode_{binding.source}",
-        {"_data": dace.int8, "_scale": NATIVE_DTYPES[binding.scale_dtype]},
-        {"_out": compute_type},
-        f"_out = fp_arena::blocked::decode<{compute}>(_data, _scale);",
-        language=dace.Language.CPP,
+    node = add_blocked_decode(
+        state, binding.dtype, binding.values, binding.scales, binding.source, f"blocked_output_decode_{binding.source}"
     )
-    add_map_read(sdfg, state, entry, binding.values, value_expression, codec, "_data")
-    add_map_read(sdfg, state, entry, binding.scales, scale_expression, codec, "_scale")
-    add_map_write(sdfg, state, exit_node, binding.source, output_expression, codec, "_out")
-
-
-def input_encoder_code(binding: BlockedBinding, parameters: list[str]) -> str:
-    compute, scale, policy = codec_names(binding.scale_dtype, binding.compute_dtype, binding.scale_policy)
-    rank = len(parameters)
-    volume = binding.tile[0] * binding.tile[1] * binding.tile[2]
-    _, logical, valid = lane_geometry(binding, parameters)
-    flat = native_flat_index(binding.logical_shape, list(logical))
-    lines = [
-        f"{compute} fp_max = 0;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "_status[fp_offset] = 0;",
-        *lane_declarations(rank, binding.tile),
-        f"if ({valid}) {{",
-        f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        "if (!std::isfinite(fp_value)) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
-        "} else {",
-        "fp_max = std::max(fp_max, std::abs(fp_value));",
-        "}",
-        "}",
-        "}",
-        f"auto fp_fitted = fp_arena::blocked::fit_scale<{scale}, std::int8_t, "
-        f"fp_arena::blocked::scale_policy::{policy}>(fp_max);",
-        "if (fp_fitted.code != fp_arena::blocked::status::ok) {",
-        "_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
-        "}",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, binding.tile),
-        f"if ({valid} && _status[fp_offset] == 0) {{",
-        f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value);",
-        "if (fp_result.code != fp_arena::blocked::status::ok) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
-        "}",
-        "}",
-        "}",
-        "bool fp_ok = true;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "fp_ok = fp_ok && _status[fp_offset] == 0;",
-        "}",
-        "if (fp_ok) {",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, binding.tile),
-        f"if ({valid}) {{",
-        f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        f"_values[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value).value;",
-        "} else {",
-        "_values[fp_offset] = 0;",
-        "}",
-        "}",
-        "_scale = fp_fitted.value;",
-        "}",
-    ]
-    return "\n".join(lines)
+    expand_inline(sdfg, state, node)
 
 
 def add_input_encoder(sdfg: dace.SDFG, state: dace.SDFGState, binding: BlockedBinding, status_name: str) -> None:
-    rank = len(binding.logical_shape)
-    parameters = [f"fp_block_{dimension}" for dimension in range(rank)]
-    ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, binding.block_grid)}
-    tile = logical_tile(binding.tile, rank)
-    tile_suffix = ", ".join(f"0:{extent}" for extent in tile)
-    value_expression = f"{binding.values}[{', '.join(parameters)}, {tile_suffix}]"
-    status_expression = f"{status_name}[{', '.join(parameters)}, {tile_suffix}]"
-    scale_expression = f"{binding.scales}[{', '.join(parameters)}]"
-    entry, exit_node = state.add_map(f"blocked_input_encode_map_{binding.source}", ranges)
-    compute_type = NATIVE_DTYPES[binding.compute_dtype]
-    scale_type = NATIVE_DTYPES[binding.scale_dtype]
-    codec = state.add_tasklet(
+    node = add_blocked_encode(
+        state,
+        binding.dtype,
+        binding.source,
+        binding.values,
+        binding.scales,
+        status_name,
         f"blocked_input_encode_{binding.source}",
-        {"_input": dace.pointer(compute_type)},
-        {
-            "_values": dace.pointer(dace.int8),
-            "_scale": scale_type,
-            "_status": dace.pointer(dace.int32),
-        },
-        input_encoder_code(binding, parameters),
-        language=dace.Language.CPP,
     )
-    input_access = state.add_read(binding.source)
-    entry.add_in_connector("IN_fp_input")
-    entry.add_out_connector("OUT_fp_input")
-    state.add_edge(input_access, None, entry, "IN_fp_input", array_memlet(sdfg, binding.source))
-    state.add_edge(entry, "OUT_fp_input", codec, "_input", array_memlet(sdfg, binding.source))
-    add_map_write(sdfg, state, exit_node, binding.values, value_expression, codec, "_values")
-    add_map_write(sdfg, state, exit_node, binding.scales, scale_expression, codec, "_scale")
-    add_map_write(sdfg, state, exit_node, status_name, status_expression, codec, "_status")
+    expand_inline(sdfg, state, node)
 
 
 def add_status_initializer(sdfg: dace.SDFG, state: dace.SDFGState, status_name: str) -> None:
@@ -1104,99 +922,6 @@ def rescale_blocked_map_outputs(
     )
 
 
-def rescale_code(
-    record: Mapping[str, Any],
-    blocks: list[str],
-    proposed_name: str | None,
-    policy: str,
-) -> str:
-    compute, scale, policy_name = codec_names(record["scale_dtype"], record["compute_dtype"], policy)
-    rank = record["rank"]
-    tile = tuple(record["tile"])
-    volume = tile[0] * tile[1] * tile[2]
-    temporary_binding = BlockedBinding(
-        values="unused",
-        scales="unused",
-        source="unused",
-        original_descriptor=None,
-        logical_shape=tuple(record["logical_shape"]),
-        block_grid=tuple(record["block_grid"]),
-        tile=tile,
-        scale_dtype=record["scale_dtype"],
-        compute_dtype=record["compute_dtype"],
-        scale_policy=policy,
-    )
-    _, _, valid = lane_geometry(temporary_binding, blocks)
-    lines = [
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _status[fp_offset] = 0; }}",
-        f"{compute} fp_max = 0;",
-        f"const {scale} fp_old_scale = _old_scale;",
-        "const bool fp_old_ok = std::isfinite(fp_old_scale) && fp_old_scale > 0;",
-        "if (!fp_old_ok) {",
-        "_status[0] = static_cast<std::int32_t>(fp_arena::blocked::status::invalid_scale);",
-        "}",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, tile),
-        f"if (fp_old_ok && {valid}) {{",
-        f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-        "if (!std::isfinite(fp_value)) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
-        "} else {",
-        "fp_max = std::max(fp_max, std::abs(fp_value));",
-        "}",
-        "}",
-        "}",
-    ]
-    if proposed_name is None:
-        lines.extend(
-            [
-                f"auto fp_fitted = fp_arena::blocked::fit_scale<{scale}, std::int8_t, "
-                f"fp_arena::blocked::scale_policy::{policy_name}>(fp_max);",
-                f"const {scale} fp_new_scale = fp_fitted.value;",
-                "if (fp_fitted.code != fp_arena::blocked::status::ok && _status[0] == 0) {",
-                "_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
-                "}",
-            ]
-        )
-    else:
-        lines.append(f"const {scale} fp_new_scale = _proposed_scale;")
-    lines.extend(
-        [
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            *lane_declarations(rank, tile),
-            f"if (_status[fp_offset] == 0 && {valid}) {{",
-            f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-            f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale);",
-            "if (fp_result.code != fp_arena::blocked::status::ok) {",
-            "_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
-            "}",
-            "}",
-            "}",
-            "bool fp_ok = true;",
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            "fp_ok = fp_ok && _status[fp_offset] == 0;",
-            "}",
-            "if (fp_ok) {",
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            *lane_declarations(rank, tile),
-            f"if ({valid}) {{",
-            f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-            f"_values[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale).value;",
-            "} else {",
-            "_values[fp_offset] = 0;",
-            "}",
-            "}",
-            "_scale = fp_new_scale;",
-            "} else {",
-            # A refused block keeps its old payload and scale: every output is written on both paths
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _values[fp_offset] = _old_values[fp_offset]; }}",
-            "_scale = fp_old_scale;",
-            "}",
-        ]
-    )
-    return "\n".join(lines)
-
-
 def add_rescale_map(
     sdfg: dace.SDFG,
     state: dace.SDFGState,
@@ -1206,41 +931,15 @@ def add_rescale_map(
     proposed_name: str | None,
     policy: str,
 ) -> None:
-    rank = record["rank"]
-    blocks = [f"fp_rescale_block_{dimension}" for dimension in range(rank)]
-    ranges = {parameter: f"0:{extent}" for parameter, extent in zip(blocks, record["block_grid"])}
-    tile = logical_tile(record["tile"], rank)
-    suffix = ", ".join(f"0:{extent}" for extent in tile)
-    values_expression = f"{values_name}[{', '.join(blocks)}, {suffix}]"
-    scale_expression = f"{record['scales']}[{', '.join(blocks)}]"
-    status_expression = f"{status_name}[{', '.join(blocks)}, {suffix}]"
-    entry, exit_node = state.add_map(f"blocked_rescale_map_{values_name}", ranges)
-    scale_type = NATIVE_DTYPES[record["scale_dtype"]]
-    inputs = {
-        "_old_values": dace.pointer(dace.int8),
-        "_old_scale": scale_type,
-    }
-    if proposed_name is not None:
-        inputs["_proposed_scale"] = scale_type
-    codec = state.add_tasklet(
+    node = add_blocked_rescale(
+        state,
+        record_dtype(record, policy),
+        (values_name, record["scales"], status_name),
+        record["logical_shape"],
+        proposed_name,
         f"blocked_rescale_{values_name}",
-        inputs,
-        {
-            "_values": dace.pointer(dace.int8),
-            "_scale": scale_type,
-            "_status": dace.pointer(dace.int32),
-        },
-        rescale_code(record, blocks, proposed_name, policy),
-        language=dace.Language.CPP,
     )
-    add_map_read(sdfg, state, entry, values_name, values_expression, codec, "_old_values")
-    add_map_read(sdfg, state, entry, record["scales"], scale_expression, codec, "_old_scale")
-    if proposed_name is not None:
-        proposed_expression = f"{proposed_name}[{', '.join(blocks)}]"
-        add_map_read(sdfg, state, entry, proposed_name, proposed_expression, codec, "_proposed_scale")
-    add_map_write(sdfg, state, exit_node, values_name, values_expression, codec, "_values")
-    add_map_write(sdfg, state, exit_node, record["scales"], scale_expression, codec, "_scale")
-    add_map_write(sdfg, state, exit_node, status_name, status_expression, codec, "_status")
+    expand_inline(sdfg, state, node)
 
 
 def output_decode_states(sdfg: dace.SDFG, source: str) -> list[dace.SDFGState]:

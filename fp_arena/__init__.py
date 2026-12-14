@@ -17,15 +17,33 @@ from fp_arena.blocked import (
     quantize_with_scale,
     rescale,
 )
+from fp_arena.blocked_nodes import (
+    BlockedDecode,
+    BlockedEncode,
+    BlockedRescale,
+    add_blocked_decode,
+    add_blocked_encode,
+    add_blocked_rescale,
+)
+from fp_arena.blocked_symbolic import (
+    blocked_decode,
+    blocked_encode,
+    blocked_encode_status,
+    blocked_fit_scale,
+    blocked_fit_scale_power_of_two,
+)
+from fp_arena.blocked_symbolic import register as register_blocked_calls
 from fp_arena.dtypes import (
     FP_ARENA_TYPECLASSES,
     STORAGE_FLOAT_PRESETS,
+    BlockedFloat,
     Float16sr,
     Float32sr,
     Float64sr,
     StorageFloat,
     StorageOnly,
     Weak,
+    blocked_float,
     float16sr,
     float32sr,
     float64sr,
@@ -82,6 +100,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 # Register the types, add SDFG.enable_fp_arena_extensions, and enable SDFGs
 # that use the types automatically (undo with disable_auto_extensions()).
 register()
+register_blocked_calls()
 dace.SDFG.enable_fp_arena_extensions = enable_fp_arena_extensions
 enable_auto_extensions()
 
@@ -90,9 +109,13 @@ __all__ = [
     "BlockedArrays",
     "BlockedBinding",
     "BlockedCodecError",
+    "BlockedDecode",
+    "BlockedEncode",
+    "BlockedFloat",
     "BlockedFormat",
     "BlockedLoweringError",
     "BlockedLoweringResult",
+    "BlockedRescale",
     "BlockedRescaleResult",
     "BlockedStoreError",
     "LoweredBlockedArray",
@@ -110,7 +133,16 @@ __all__ = [
     "Float16sr",
     "Float32sr",
     "Float64sr",
+    "add_blocked_decode",
+    "add_blocked_encode",
+    "add_blocked_rescale",
     "attach_environments",
+    "blocked_decode",
+    "blocked_encode",
+    "blocked_encode_status",
+    "blocked_fit_scale",
+    "blocked_fit_scale_power_of_two",
+    "blocked_float",
     "change_and_propagate_fp_types",
     "check_blocked_status",
     "decode",
