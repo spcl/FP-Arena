@@ -74,16 +74,8 @@ BLOCKED_CALLS: dict[str, type[BlockedCall]] = {
 }
 
 
-def renamed_calls() -> dict[str, str]:
-    """The table of calls the C++ unparser emits under another name: ``renamed_calls`` in spcl's dace (2.0 and main),
-    ``_renamed_funcs`` in DaCe extended. Each line has exactly one of the two."""
-    unparser = vars(cppunparse.CPPUnparser)
-    table: dict[str, str] = unparser["renamed_calls"] if "renamed_calls" in unparser else unparser["_renamed_funcs"]
-    return table
-
-
 def register() -> None:
     """Make DaCe parse the calls in symbolic strings and lower them in tasklets; idempotent."""
     symbolic._PYSTR2SYM_locals.update(BLOCKED_CALLS)
     symbolic._pystr_to_symbolic_cached.cache_clear()
-    renamed_calls().update({name: call.cpp_name for name, call in BLOCKED_CALLS.items()})
+    cppunparse.CPPUnparser.renamed_calls.update({name: call.cpp_name for name, call in BLOCKED_CALLS.items()})
