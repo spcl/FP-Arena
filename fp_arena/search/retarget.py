@@ -6,6 +6,7 @@ The bridge between an :class:`ExperimentConfig` and DaCe: build a fresh SDFG and
 from __future__ import annotations
 
 import copy
+import sys
 import warnings
 from collections.abc import Callable, Sequence
 
@@ -17,10 +18,13 @@ from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopi
 try:
     from dace.transformation.passes.vectorization.config import VectorizeConfig
     from dace.transformation.passes.vectorization.enums import RemainderStrategy
-    from dace.transformation.passes.vectorization.vectorize_gpu import VectorizeGPU
+    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
     HAS_VECTORIZATION = True
 except ModuleNotFoundError:
+    # Only an absent package means "no vectorizer": a module renamed inside a present one is a broken import.
+    if sys.modules.get("dace.transformation.passes.vectorization") is not None:
+        raise
     HAS_VECTORIZATION = False
 
 from fp_arena.search import registry
@@ -271,7 +275,7 @@ def apply_target(
             sdfg.simplify()
         config = resolve_vectorize_config(target, gpu_vectorize, gpu_vectorize_config)
         if config is not None:
-            VectorizeGPU(config).apply_pass(sdfg, {})  # pyright: ignore[reportPossiblyUnboundVariable]  # config exists only with vectorization
+            VectorizeGPUMultiDim(config).apply_pass(sdfg, {})  # pyright: ignore[reportPossiblyUnboundVariable]  # config exists only with vectorization
         if gpu_block_size is not None:
             _set_gpu_block_size(sdfg, gpu_block_size)
         return

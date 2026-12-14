@@ -45,7 +45,7 @@ class ExperimentConfig:
     :param target: ``"cpu"`` (default) or ``"gpu"``;
     :param seed: base RNG seed for inputs and noise, shared across analyses.
     :param gpu_block_size: GPU thread-block size ``[x, y, z]`` (x = contiguous dim) set on every GPU_Device map; ``None`` uses DaCe's default.
-    :param gpu_vectorize: if True, runs VectorizeGPU()
+    :param gpu_vectorize: if True, runs VectorizeGPUMultiDim()
     :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`. A no-op on a DaCe without vectorization passes.
     :param gpu_offload: program-specific GPU offload ``(sdfg) -> None`` run in place of ``apply_gpu_transformations`` when ``target="gpu"``; ``None`` uses the generic offload. Must be a module-level function: the config is pickled to the search's workers.
     :param derived_outputs: extra outputs computed from a run's arguments after the call, ``{name: fn(args) -> ndarray}``.
