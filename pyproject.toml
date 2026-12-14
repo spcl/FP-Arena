@@ -30,6 +30,7 @@ keywords = ["dace", "floating-point", "stochastic-rounding", "reduced-precision"
 dependencies = [
     "numpy",
     "ordered-set",
+    "pydantic>=2",
     "scipy",
     "tqdm",
 ]
