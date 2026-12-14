@@ -485,6 +485,9 @@ def _grade_task(
     return graded
 
 
+#: Grades per measurement slot before the grade pool restarts, so the build folders its workers mapped can be removed.
+GRADES_PER_WORKER = 16
+
 #: Exceptions that condemn one config, not the search. The config is recorded and skipped.
 _CONFIG_FAILURES = (CompilationError, CodegenError, InvalidSDFGError)
 
@@ -949,8 +952,6 @@ def run_search(
     # init and pins to both; the compile pool runs on the remaining cores.
     grade_cpus, compile_cpus = _partition_cpus(devices, cfg.grade_cpus_per_device)
     device_queue = ctx.Queue()
-    for device, cpus in zip(devices, grade_cpus, strict=True):
-        device_queue.put((device, cpus))
     compile_pool = cf.ProcessPoolExecutor(
         n_compilers,
         mp_context=ctx,
@@ -967,21 +968,28 @@ def run_search(
     except BaseException:
         shutil.rmtree(samples_dir, ignore_errors=True)
         raise
-    grade_pool = cf.ProcessPoolExecutor(
-        n_slots,
-        mp_context=ctx,
-        initializer=_init_slot,
-        initargs=(
-            exp,
-            samples_dir,
-            cfg.n_samples,
-            limits,
-            cfg.n_warmup,
-            cfg.n_reps,
-            cfg.exhaustive,
-            device_queue,
-        ),
-    )
+
+    def start_grade_pool() -> cf.ProcessPoolExecutor:
+        """A grade pool whose workers each pop one (device, cores) pair at init."""
+        for device, cpus in zip(devices, grade_cpus, strict=True):
+            device_queue.put((device, cpus))
+        return cf.ProcessPoolExecutor(
+            n_slots,
+            mp_context=ctx,
+            initializer=_init_slot,
+            initargs=(
+                exp,
+                samples_dir,
+                cfg.n_samples,
+                limits,
+                cfg.n_warmup,
+                cfg.n_reps,
+                cfg.exhaustive,
+                device_queue,
+            ),
+        )
+
+    grade_pool = start_grade_pool()
     # Delete the build folders of configs that were compiled and graded
     cleaner = cf.ThreadPoolExecutor(1, thread_name_prefix="rm-build")
     removals: list[cf.Future[None]] = []
@@ -989,6 +997,22 @@ def run_search(
     def discard(folder: str | None) -> None:
         if folder is not None and not cfg.keep_builds:
             removals.append(cleaner.submit(shutil.rmtree, folder))
+
+    # A graded candidate's library stays mapped in its grade worker (a C++ library is rarely unloadable), and NFS
+    # refuses to remove a folder holding a mapped file. Graded folders wait here until their pool's workers exit:
+    # the pool is recycled after GRADES_PER_WORKER grades per slot.
+    mapped: list[str] = []
+    recycle_after = None if cfg.keep_builds else GRADES_PER_WORKER * n_slots
+
+    def recycle_due() -> bool:
+        return recycle_after is not None and len(mapped) + len(grade_futs) >= recycle_after
+
+    def recycle_grade_pool() -> cf.ProcessPoolExecutor:
+        grade_pool.shutdown(wait=True)
+        for folder in mapped:
+            discard(folder)
+        mapped.clear()
+        return start_grade_pool()
 
     root_ms = None
 
@@ -1022,7 +1046,7 @@ def run_search(
             _grade_task, root_folder, lowered(root)
         ).result()
         stats["graded"] += 1
-        discard(root_folder)
+        mapped.append(root_folder)
         errors_cache[root_key] = root_errors
         if not _feasible(root_errors, limits, cfg.budget):
             record(root, "infeasible", errors=root_errors, perf=root_perf)
@@ -1130,7 +1154,9 @@ def run_search(
             # Hand built jobs to free measurement slots first, re-checking their
             # configs: results that landed while it was building may have pruned
             # or covered them, sparing its measurement.
-            while ready and len(grade_futs) < n_slots:
+            if recycle_due() and not grade_futs:
+                grade_pool = recycle_grade_pool()
+            while ready and len(grade_futs) < n_slots and not recycle_due():
                 job = ready.pop()
                 job.configs = [c for c in job.configs if not skip(c)]
                 if not job.configs:  # all pruned or covered while it was built
@@ -1203,7 +1229,7 @@ def run_search(
                 job = grade_futs.pop(fut)
                 errors, perf = fut.result()
                 stats["graded"] += 1
-                discard(job.build_folder)
+                mapped.append(job.build_folder)
                 errors_cache[job.key] = errors
                 finish(job)
                 first, *rest = job.configs
@@ -1221,6 +1247,8 @@ def run_search(
         compile_pool.shutdown(wait=True, cancel_futures=True)
         grade_pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(samples_dir, ignore_errors=True)
+        for folder in mapped:
+            discard(folder)
         for job in jobs.values():
             if job.build_folder is not None:
                 discard(job.build_folder)
