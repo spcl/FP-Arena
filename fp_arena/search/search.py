@@ -5,9 +5,10 @@ Selection search
 Flow:
 
 0. Enumerate and select the knobs; compile the reference once.
-1. Perturb each input at fp16/fp32 magnitude on the baseline SDFG.
-2. Seed a per-input candidate for each safe input (based on perturbation), and
-   start a chain for each wide seed (all safe inputs, all fp32, all fp16).
+1. Perturb each input at fp16/fp32 magnitude on the baseline SDFG, reserving an
+   equal error-amplitude share of the output budget for every searched input.
+2. Seed a per-input candidate for each input safe within that share, and start a
+   chain for each wide seed (all safe inputs, all fp32, all fp16).
 3. Prioritise by benefit (big, low-sensitivity arrays lowered first) defined by the scoring function.
 4. Evaluate: error-check each candidate and time it if it meets the numeric
    limits; infeasible prunes its down-set, feasible expands its one-step-lower
@@ -980,6 +981,7 @@ def run_search(
             "exhaustive": cfg.exhaustive,
             "root_ms": root_ms,
             "probes": screening.probes,
+            "site_limits": screening.site_limits,
             "safe_format": screening.safe_format,
             "sensitivity": screening.sensitivity,
             "screening_s": screening_s,

@@ -30,7 +30,10 @@ Both extras install the `dace` package; take one. With your own DaCe checkout, `
   arrays change: computation and every other array keep the program's precision, values are rounded on store and
   widened on load.
 - **Experiments.** `fp_arena.search` measures error against a reference, runtime, and input sensitivity per
-  precision point, and searches for the cheapest point within an error budget.
+  precision point, and searches for the cheapest point within an error budget. Screening probes one input site at a
+  time and `resolve_site_limits` gives every searched site an equal error-amplitude share of the output budget. The
+  shares compose conservatively for additive one-site responses; every combined candidate is still checked against
+  the original whole-output budget. Screening does not provide per-tasklet perturbation or math/FMA/compiler knobs.
 
 ## Quick start
 

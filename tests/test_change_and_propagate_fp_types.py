@@ -7,7 +7,8 @@ import pytest
 from dace.libraries.standard.nodes import FillLibraryNode
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
-from dace.transformation.dataflow import MapFusion
+from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow import MapFusionVertical
 
 import fp_arena
 from fp_arena.corpus.heat3d import heat3d_kernel
@@ -174,7 +175,7 @@ def test_mixed_precision_promotes():
     sdfg.add_array("E", [1], dace.float32, transient=True)
 
     s = sdfg.add_state("s")
-    t = s.add_tasklet("t", {"a", "d"}, {"e"}, "e = a + d")
+    t = s.add_tasklet("t", dict.fromkeys(("a", "d")), {"e"}, "e = a + d")
     s.add_edge(s.add_read("A"), None, t, "a", dace.Memlet("A[0]"))
     s.add_edge(s.add_read("D"), None, t, "d", dace.Memlet("D[0]"))
     s.add_edge(t, "e", s.add_write("E"), None, dace.Memlet("E[0]"))
@@ -380,7 +381,7 @@ def test_unconnected_array_unchanged():
     sdfg = dace.SDFG("unconnected")
     sdfg.add_array("A", [1], dace.float32, transient=False)
     sdfg.add_array("B", [1], dace.float32, transient=True)
-    sdfg.add_array("X", [1], dace.float64, transient=True)  # not connected to A
+    sdfg.add_array("X", [1], dace.float64, transient=False)  # not connected to A
 
     s1 = sdfg.add_state("s1")
     s2 = sdfg.add_state("s2")
@@ -509,17 +510,17 @@ def test_three_level_lattice():
     s = sdfg.add_state("s")
     ab = s.add_access("AB")
 
-    t1 = s.add_tasklet("t1", {"a", "b"}, {"o"}, "o = a + b")
+    t1 = s.add_tasklet("t1", dict.fromkeys(("a", "b")), {"o"}, "o = a + b")
     s.add_edge(s.add_read("A"), None, t1, "a", dace.Memlet("A[0]"))
     s.add_edge(s.add_read("B"), None, t1, "b", dace.Memlet("B[0]"))
     s.add_edge(t1, "o", ab, None, dace.Memlet("AB[0]"))
 
-    t2 = s.add_tasklet("t2", {"a", "c"}, {"o"}, "o = a + c")
+    t2 = s.add_tasklet("t2", dict.fromkeys(("a", "c")), {"o"}, "o = a + c")
     s.add_edge(s.add_read("A"), None, t2, "a", dace.Memlet("A[0]"))
     s.add_edge(s.add_read("C"), None, t2, "c", dace.Memlet("C[0]"))
     s.add_edge(t2, "o", s.add_write("AC"), None, dace.Memlet("AC[0]"))
 
-    t3 = s.add_tasklet("t3", {"ab", "c"}, {"o"}, "o = ab + c")
+    t3 = s.add_tasklet("t3", dict.fromkeys(("ab", "c")), {"o"}, "o = ab + c")
     s.add_edge(ab, None, t3, "ab", dace.Memlet("AB[0]"))
     s.add_edge(s.add_read("C"), None, t3, "c", dace.Memlet("C[0]"))
     s.add_edge(t3, "o", s.add_write("ABC"), None, dace.Memlet("ABC[0]"))
@@ -537,8 +538,8 @@ def test_three_level_lattice():
 def test_cyclic_dependency_terminates():
     """A dependency cycle that no seed reaches keeps original precision and terminates."""
     sdfg = dace.SDFG("cycle")
-    sdfg.add_array("P", [1], dace.float64, transient=True)
-    sdfg.add_array("Q", [1], dace.float64, transient=True)
+    sdfg.add_array("P", [1], dace.float64, transient=False)
+    sdfg.add_array("Q", [1], dace.float64, transient=False)
 
     s1 = sdfg.add_state("s1")
     s2 = sdfg.add_state("s2")
@@ -616,7 +617,7 @@ def test_default_rules_used_and_not_merged():
         sdfg.add_array("C", [1], dace.float64, transient=True)  # join(f16, f64)
 
         s = sdfg.add_state("s")
-        t = s.add_tasklet("t", {"a", "b"}, {"c"}, "c = a + b")
+        t = s.add_tasklet("t", dict.fromkeys(("a", "b")), {"c"}, "c = a + b")
         s.add_edge(s.add_read("A"), None, t, "a", dace.Memlet("A[0]"))
         s.add_edge(s.add_read("B"), None, t, "b", dace.Memlet("B[0]"))
         s.add_edge(t, "c", s.add_write("C"), None, dace.Memlet("C[0]"))
@@ -702,7 +703,7 @@ def test_boundary_cast_inserted_for_fusion():
 
     # Fuse the two statements through a transient holding B's value.
     sdfg = prog.to_sdfg(simplify=True)
-    sdfg.apply_transformations_repeated(MapFusion)
+    sdfg.apply_transformations_repeated(MapFusionVertical)
 
     # fp16 transient written into fp32 B -> a cast must be inserted.
     change_and_propagate_fp_types(
@@ -817,6 +818,31 @@ def test_literal_only_transient_stays_double_without_constant_type():
     sdfg = _literal_flow_sdfg("y = 275.0", with_input=False)
     change_and_propagate_fp_types(sdfg, {"B": dace.float32})
     assert sdfg.arrays["T"].dtype == dace.float64
+
+
+def test_constant_type_propagates_through_nested_control_flow():
+    """Literal discovery and type propagation include states inside a LoopRegion."""
+    sdfg = dace.SDFG("nested_literal_flow_sentinel")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [1], dace.float64, transient=False)
+    sdfg.add_array("T", [1], dace.float64, transient=True)
+    sdfg.add_symbol("K", dace.int64)
+    loop = LoopRegion("loop", "k < K", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    literal = body.add_tasklet("literal", {"x"}, {"y"}, "y = x * 0.5")
+    body.add_edge(body.add_read("A"), None, literal, "x", dace.Memlet("A[0]"))
+    tmp = body.add_access("T")
+    body.add_edge(literal, "y", tmp, None, dace.Memlet("T[0]"))
+    copy = body.add_tasklet("copy", {"u"}, {"v"}, "v = u")
+    body.add_edge(tmp, None, copy, "u", dace.Memlet("T[0]"))
+    body.add_edge(copy, "v", body.add_write("B"), None, dace.Memlet("B[0]"))
+
+    constant = mpfr(128)
+    change_and_propagate_fp_types(sdfg, {}, constant_type=constant)
+    assert sdfg.arrays["T"].dtype == constant
+    assert "dace.mpfr128(0.5)" in literal.code.as_string
+    sdfg.validate()
 
 
 def _symbol_sdfg() -> dace.SDFG:
@@ -1669,7 +1695,7 @@ def test_mixed_operands_are_cast_to_the_join():
 
     st = sdfg.add_state("s")
     me, mx = st.add_map("m", {"i": f"0:{n}"})
-    t = st.add_tasklet("t", {"x", "y"}, {"z"}, "z = x + y")
+    t = st.add_tasklet("t", dict.fromkeys(("x", "y")), {"z"}, "z = x + y")
     for src in ("A", "B"):
         me.add_in_connector(f"IN_{src}")
         me.add_out_connector(f"OUT_{src}")

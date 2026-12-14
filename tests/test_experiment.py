@@ -95,14 +95,17 @@ def test_precision_roundtrip():
 
 def test_store_roundtrip():
     db = ResultStore(":memory:")
-    res = run_error(
-        ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp32"}], reference="fp64"),
-        store=db,
-    )
-    rows = db.query(kind="error")
-    assert len(rows) == 1
-    assert rows[0].precision == {"a": "fp32"}
-    assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
+    try:
+        res = run_error(
+            ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp32"}], reference="fp64"),
+            store=db,
+        )
+        rows = db.query(kind="error")
+        assert len(rows) == 1
+        assert rows[0].precision == {"a": "fp32"}
+        assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
+    finally:
+        db.close()
 
 
 def test_error_decreases_with_precision():
@@ -339,19 +342,22 @@ def test_perturbation_one_input_at_a_time():
 
 def test_perturbation_store_roundtrip():
     db = ResultStore(":memory:")
-    res = run_perturbation(
-        PerturbationAnalysisConfig(
-            _exp(),
-            noise={"a": Noise(relative=1e-3, relative_dist=stats.norm(0.0, 1.0))},
-            precisions=[{"a": "fp32"}],
-        ),
-        store=db,
-    )
-    rows = db.query(kind="perturbation")
-    assert len(rows) == 1
-    assert rows[0].precision == {"a": "fp32"}
-    assert rows[0].payload["perturbed"] == "a"
-    assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
+    try:
+        res = run_perturbation(
+            PerturbationAnalysisConfig(
+                _exp(),
+                noise={"a": Noise(relative=1e-3, relative_dist=stats.norm(0.0, 1.0))},
+                precisions=[{"a": "fp32"}],
+            ),
+            store=db,
+        )
+        rows = db.query(kind="perturbation")
+        assert len(rows) == 1
+        assert rows[0].precision == {"a": "fp32"}
+        assert rows[0].payload["perturbed"] == "a"
+        assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
+    finally:
+        db.close()
 
 
 def test_perturbation_unknown_input_raises():
@@ -593,13 +599,16 @@ def test_error_norms_non_finite_error_gives_minus_inf_snr():
 
 def test_error_metrics_persist_to_store():
     db = ResultStore(":memory:")
-    run_error(
-        ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp16"}], reference="fp64"),
-        store=db,
-    )
-    payload = db.query(kind="error")[0].payload["errors"]["c"]
-    for f in ("l1", "l2", "linf", "l1_norm", "l2_norm", "linf_norm", "snr", "snr_var"):
-        assert f in payload
+    try:
+        run_error(
+            ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp16"}], reference="fp64"),
+            store=db,
+        )
+        payload = db.query(kind="error")[0].payload["errors"]["c"]
+        for f in ("l1", "l2", "linf", "l1_norm", "l2_norm", "linf_norm", "snr", "snr_var"):
+            assert f in payload
+    finally:
+        db.close()
 
 
 def test_unknown_target_raises():

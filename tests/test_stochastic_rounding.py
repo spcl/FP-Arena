@@ -43,7 +43,7 @@ def _add_sdfg(name: str, dtype, n: int) -> dace.SDFG:
     c = state.add_write("C")
     me, mx = state.add_map("add", dict(i=f"0:{n}"))
     tasklet = state.add_tasklet(
-        "add", {"x", "y"}, {"z"}, "z = x + y;", dace.Language.CPP
+        "add", {"x": None, "y": None}, {"z"}, "z = x + y;", dace.Language.CPP
     )
     state.add_memlet_path(a, me, tasklet, dst_conn="x", memlet=dace.Memlet("A[i]"))
     state.add_memlet_path(b, me, tasklet, dst_conn="y", memlet=dace.Memlet("B[i]"))

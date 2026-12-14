@@ -116,7 +116,9 @@ def _accumulate(acc: dict[str, float], ref: np.ndarray, cand: np.ndarray) -> Non
             n = acc["var_n"]
             for key, x in (("ref", r), ("err", err)):
                 mean_b = float(x.mean())
-                m2_b = float(np.square(x - mean_b).sum())
+                # Saturation is intentional: _finalize maps non-finite variance to the SNR edge cases.
+                with np.errstate(over="ignore"):
+                    m2_b = float(np.square(x - mean_b).sum())
                 acc[f"{key}_mean"], acc[f"{key}_m2"] = _merge_moments(
                     n, acc[f"{key}_mean"], acc[f"{key}_m2"], r.size, mean_b, m2_b
                 )
@@ -128,8 +130,9 @@ def _accumulate(acc: dict[str, float], ref: np.ndarray, cand: np.ndarray) -> Non
         acc["abs_sum"] += float(diff.sum())
         acc["abs_cnt"] += int(diff.size)
         acc["abs_max"] = max(acc["abs_max"], float(diff.max()))
-        acc["sq_err_sum"] += float(np.square(diff).sum())
-        acc["sq_ref_sum"] += float(np.square(r).sum())
+        with np.errstate(over="ignore"):
+            acc["sq_err_sum"] += float(np.square(diff).sum())
+            acc["sq_ref_sum"] += float(np.square(r).sum())
         acc["ref_abs_sum"] += float(denom.sum())
         acc["ref_abs_max"] = max(acc["ref_abs_max"], float(denom.max()))
     mask = denom > 0
