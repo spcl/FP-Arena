@@ -22,6 +22,7 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.transformation.transformation import ExpandTransformation
+from networkx.utils import UnionFind
 from tqdm.auto import tqdm
 
 from fp_arena.dtypes import (
@@ -141,29 +142,6 @@ def _states_in_order(cfg: AbstractControlFlowRegion) -> Iterator[SDFGState]:
             yield from _states_in_order(block)
 
 
-# Union-find over qualified array keys. Merging the two sides of every
-# NestedSDFG boundary edge makes "outer array" and "inner connector array"
-# a single node in the dataflow graph, so both sides always infer the same
-# type.
-class _UnionFind:
-    def __init__(self) -> None:
-        self._parent: dict[QKey, QKey] = {}
-
-    def find(self, x: QKey) -> QKey:
-        parent = self._parent
-        root = x
-        while parent.get(root, root) != root:
-            root = parent[root]
-        while parent.get(x, x) != x:
-            parent[x], x = root, parent[x]
-        return root
-
-    def union(self, a: QKey, b: QKey) -> None:
-        ra, rb = self.find(a), self.find(b)
-        if ra != rb:
-            self._parent[rb] = ra
-
-
 # All SDFGs in the hierarchy, root first. Rejects the two structures the
 # pass cannot handle safely: a nested SDFG object shared by several
 # NestedSDFG nodes (one descriptor mutation would silently retype every
@@ -187,9 +165,12 @@ def _collect_sdfgs(sdfg: dace.SDFG) -> list[dace.SDFG]:
     return sdfgs
 
 
-# Merges the two sides of every NestedSDFG boundary edge into one class.
-def _unify_nested_boundaries(sdfgs: list[dace.SDFG]) -> _UnionFind:
-    uf = _UnionFind()
+# Union-find over qualified array keys. Merging the two sides of every
+# NestedSDFG boundary edge makes "outer array" and "inner connector array"
+# a single node in the dataflow graph, so both sides always infer the same
+# type.
+def _unify_nested_boundaries(sdfgs: list[dace.SDFG]) -> UnionFind[QKey]:
+    uf: UnionFind[QKey] = UnionFind()
     for sd in sdfgs:
         sid = id(sd)
         for state in sd.states():
@@ -207,7 +188,7 @@ def _unify_nested_boundaries(sdfgs: list[dace.SDFG]) -> _UnionFind:
 
 
 # Merges every View with the container it views.
-def _unify_views(sdfgs: list[dace.SDFG], uf: _UnionFind) -> None:
+def _unify_views(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
     for sd in sdfgs:
         sid = id(sd)
         for state in sd.states():
@@ -232,12 +213,12 @@ def _unify_views(sdfgs: list[dace.SDFG], uf: _UnionFind) -> None:
 # input SDFG would already be reinterpreting memory across that boundary or view.
 def _class_types(
     sdfgs: list[dace.SDFG],
-    uf: _UnionFind,
+    uf: UnionFind[QKey],
 ) -> tuple[dict[QKey, list[tuple[dace.SDFG, str]]], dict[QKey, dace.dtypes.typeclass]]:
     members: dict[QKey, list[tuple[dace.SDFG, str]]] = defaultdict(list)
     for sd in sdfgs:
         for name in sd.arrays:
-            members[uf.find((id(sd), name))].append((sd, name))
+            members[uf[id(sd), name]].append((sd, name))
 
     original: dict[QKey, dace.dtypes.typeclass] = {}
     for rep, mem in members.items():
@@ -260,7 +241,7 @@ def _class_types(
 #   consumers: the reverse map (array -> arrays it feeds into)
 def _build_dataflow(
     sdfgs: list[dace.SDFG],
-    uf: _UnionFind,
+    uf: UnionFind[QKey],
 ) -> tuple[dict[QKey, set[QKey]], dict[QKey, set[QKey]]]:
     producers: dict[QKey, set[QKey]] = defaultdict(set)
     consumers: dict[QKey, set[QKey]] = defaultdict(set)
@@ -271,12 +252,12 @@ def _build_dataflow(
             for node in state.nodes():
                 if isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
                     ins = {
-                        uf.find((sid, e.data.data))
+                        uf[sid, e.data.data]
                         for e in state.in_edges(node)
                         if e.data is not None and e.data.data is not None
                     }
                     outs = {
-                        uf.find((sid, e.data.data))
+                        uf[sid, e.data.data]
                         for e in state.out_edges(node)
                         if e.data is not None and e.data.data is not None
                     }
@@ -292,8 +273,8 @@ def _build_dataflow(
                 if isinstance(e.src, nodes.AccessNode) and isinstance(
                     e.dst, nodes.AccessNode
                 ):
-                    src = uf.find((sid, e.src.data))
-                    dst = uf.find((sid, e.dst.data))
+                    src = uf[sid, e.src.data]
+                    dst = uf[sid, e.dst.data]
                     if src == dst:  # view edge: one container, no copy
                         continue
                     producers[dst].add(src)
@@ -1392,7 +1373,7 @@ def _sym(sd: dace.SDFG, name: str) -> QKey:
 # type (a literal alone), or the join with the data it is combined with.
 def _add_constant_sources(
     sdfgs: list[dace.SDFG],
-    uf: _UnionFind,
+    uf: UnionFind[QKey],
     literal_tasklets: set[int],
     original_types: dict[QKey, dace.dtypes.typeclass],
     producers: dict[QKey, set[QKey]],
@@ -1408,7 +1389,7 @@ def _add_constant_sources(
                     continue
                 for e in state.out_edges(node):
                     if e.data is not None and e.data.data is not None:
-                        out = uf.find((sid, e.data.data))
+                        out = uf[sid, e.data.data]
                         if _is_fp(original_types.get(out)):
                             producers[out].add(_LITERAL)
                             consumers[_LITERAL].add(out)
@@ -1418,7 +1399,7 @@ def _add_constant_sources(
 # defined from, and passes it on to the tasklets that read it.
 def _add_symbol_classes(
     sdfgs: list[dace.SDFG],
-    uf: _UnionFind,
+    uf: UnionFind[QKey],
     members: dict[QKey, list[tuple[dace.SDFG, str]]],
     original_types: dict[QKey, dace.dtypes.typeclass],
     producers: dict[QKey, set[QKey]],
@@ -1434,7 +1415,7 @@ def _add_symbol_classes(
             if _is_fp(sd.symbols.get(ref)):
                 link(_sym(sd, ref), dst)
             elif ref in sd.arrays and _is_fp(sd.arrays[ref].dtype):
-                link(uf.find((id(sd), ref)), dst)
+                link(uf[id(sd), ref], dst)
         if literal and _defines_literal(expr):
             link(_LITERAL, dst)
 
@@ -1461,7 +1442,7 @@ def _add_symbol_classes(
                     for e in state.out_edges(node):
                         if e.data is None or e.data.data is None:
                             continue
-                        out = uf.find((sid, e.data.data))
+                        out = uf[sid, e.data.data]
                         if _is_fp(original_types.get(out)):
                             link(_sym(sd, name), out)
 
@@ -1681,7 +1662,7 @@ def change_and_propagate_fp_types(
                 f"Pinned type {dtype} for array {name!r} is a storage-only type; "
                 "pass storage_only=True"
             )
-        rep = uf.find((id(sdfg), name))
+        rep = uf[id(sdfg), name]
         if rep in pins and not _types_equal(pins[rep], dtype):
             raise ValueError(
                 f"Conflicting pins for arrays sharing a NestedSDFG boundary "
@@ -1750,7 +1731,7 @@ def change_and_propagate_fp_types(
     # Containers of storage-only classes, per SDFG level: they never join into a
     # use's compute type.
     storage_only_names: dict[int, set[str]] = {
-        id(sd): {name for name in sd.arrays if uf.find((id(sd), name)) in storage_only_classes}
+        id(sd): {name for name in sd.arrays if uf[id(sd), name] in storage_only_classes}
         for sd in sdfgs
     }
 
@@ -1762,7 +1743,7 @@ def change_and_propagate_fp_types(
             prefix = "" if i == 0 else f"{sd.name}@{i}/"
             for name, desc in sd.arrays.items():
                 report_orig[prefix + name] = desc.dtype
-                report_final[prefix + name] = inferred[uf.find((id(sd), name))]
+                report_final[prefix + name] = inferred[uf[id(sd), name]]
             for name, stype in sd.symbols.items():
                 if _is_fp(stype):
                     report_orig[f"{prefix}sym:{name}"] = stype
@@ -1777,7 +1758,7 @@ def change_and_propagate_fp_types(
     _cast_symbol_definitions(sdfgs)
 
     for sd in sdfgs:
-        level_inferred = {name: inferred[uf.find((id(sd), name))] for name in sd.arrays}
+        level_inferred = {name: inferred[uf[id(sd), name]] for name in sd.arrays}
         level_original = {name: desc.dtype for name, desc in sd.arrays.items()}
         for name, dtype in level_inferred.items():
             if sd.arrays[name].dtype != dtype:

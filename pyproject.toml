@@ -28,8 +28,8 @@ keywords = ["dace", "floating-point", "stochastic-rounding", "reduced-precision"
 # whole of FP-Arena) or `dace` (spcl's dace; everything except GPU vectorization, which is a no-op without extended's
 # vectorization passes). With your own DaCe checkout, install FP-Arena without an extra.
 dependencies = [
+    "networkx",
     "numpy",
-    "ordered-set",
     "scipy",
     "tqdm",
 ]
@@ -39,7 +39,6 @@ extended = ["dace-extended>=1.1.4"]
 dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
-    "pytest-xdist",
     "ml_dtypes",
 ]
 corpus = [
@@ -49,6 +48,7 @@ typing = [
     "mypy",
     "pyright[nodejs]",
     "scipy-stubs",
+    "types-networkx",
     "types-tqdm",
 ]
 dev = [
