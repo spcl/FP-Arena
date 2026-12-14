@@ -10,6 +10,7 @@
 | `experiment_perturbation.py` | Input sensitivity (noise floor) of heat3d. |
 | `experiment_search_{heat3d,hdiff,vadv,cloudsc}.py` | Search for the fastest per-array precision within an error budget. Each defines `build_experiment(name)`: the optimized program, sizes, inputs and GPU settings of its problem. |
 | `experiment_storage_formats.py` | Overhead and accuracy of storage floats against native types (below). |
+| `blocked_heat3d.py` | heat3d with its state stored blocked (int8 payload, one scale per tile): whole-array decode/encode, fused per-access codecs, and rescale between steps, against fp64 (error and time). See [docs/blocked.md](../docs/blocked.md). |
 
 ## Storage formats: overhead and accuracy
 
