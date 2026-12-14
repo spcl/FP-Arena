@@ -540,26 +540,26 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
     scale_type = dtype.scale_typeclass
     codec = state.add_tasklet(
         f"blocked_decode_{binding.values}_{index}",
-        {"_data": dace.int8, "_scale": scale_type},
-        {"_out": compute_type},
+        {"codec_data": dace.int8, "codec_scale": scale_type},
+        {"codec_out": compute_type},
         decode_code(dtype),
         language=dace.Language.CPP,
     )
-    codec.in_connectors.update({"_data": dace.int8, "_scale": scale_type})
-    codec.out_connectors["_out"] = compute_type
+    codec.in_connectors.update({"codec_data": dace.int8, "codec_scale": scale_type})
+    codec.out_connectors["codec_out"] = compute_type
     source, source_connector = edge.src, edge.src_conn
     destination_connector = edge.dst_conn
     original_memlet = dace.Memlet.from_memlet(edge.data)
     state.remove_edge(edge)
-    state.add_edge(source, source_connector, codec, "_data", original_memlet)
+    state.add_edge(source, source_connector, codec, "codec_data", original_memlet)
     rank = len(binding.logical_shape)
     scale_expression = f"{binding.scales}[{', '.join(plan.coordinates[:rank])}]"
-    add_map_read(sdfg, state, plan.entry, binding.scales, scale_expression, codec, "_scale")
+    add_map_read(sdfg, state, plan.entry, binding.scales, scale_expression, codec, "codec_scale")
     temporary_name, _ = sdfg.add_scalar(
         f"blocked_decoded_{binding.values}_{index}", compute_type, transient=True, find_new_name=True
     )
     temporary = state.add_access(temporary_name)
-    state.add_edge(codec, "_out", temporary, None, dace.Memlet(data=temporary_name))
+    state.add_edge(codec, "codec_out", temporary, None, dace.Memlet(data=temporary_name))
     state.add_edge(temporary, None, plan.tasklet, destination_connector, dace.Memlet(data=temporary_name))
     plan.tasklet.in_connectors[destination_connector] = compute_type
 

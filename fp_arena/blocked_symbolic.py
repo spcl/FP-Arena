@@ -29,7 +29,8 @@ class BlockedCall(sympy.Function):
 
     def _sympystr(self, printer: Any) -> str:
         arguments = ", ".join(printer._print(argument) for argument in self.args)
-        name = self.cpp_name if isinstance(printer, symbolic.CppPrinter) else type(self).__name__
+        cpp = isinstance(printer, symbolic.DaceSympyPrinter) and printer.cpp_mode  # str() uses a plain StrPrinter
+        name = self.cpp_name if cpp else type(self).__name__
         return f"{name}({arguments})"
 
 

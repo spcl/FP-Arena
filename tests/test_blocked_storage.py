@@ -441,16 +441,16 @@ def test_lowered_fp64_stencil_structure_and_numerics(policy: str) -> None:
         if isinstance(node, dace.nodes.Tasklet) and node.label.startswith("blocked_encode_W")
     ]
     assert len(decodes) == 3 and len(encodes) == 1
-    assert all(node.in_connectors["_data"] == dace.int8 for node in decodes)
-    assert all(node.in_connectors["_scale"] == dace.float64 for node in decodes)
-    assert all(node.out_connectors["_out"] == dace.float64 for node in decodes)
+    assert all(node.in_connectors["codec_data"] == dace.int8 for node in decodes)
+    assert all(node.in_connectors["codec_scale"] == dace.float64 for node in decodes)
+    assert all(node.out_connectors["codec_out"] == dace.float64 for node in decodes)
     assert all(dtype == dace.float64 for dtype in arithmetic.in_connectors.values())
     assert arithmetic.out_connectors["_out"] == dace.float64
     assert encodes[0].in_connectors["_value"] == dace.float64
     assert encodes[0].in_connectors["_scale"] == dace.float64
     arithmetic_entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry) and "stencil" in node.label)
     for codec in decodes:
-        scale_edge = next(iter(state.in_edges_by_connector(codec, "_scale")))
+        scale_edge = next(iter(state.in_edges_by_connector(codec, "codec_scale")))
         assert scale_edge.data.data == "S"
         assert len(scale_edge.data.subset) == 1
         assert state.scope_dict()[codec] is arithmetic_entry
@@ -792,12 +792,12 @@ def test_fp64_heat3d_structure_numerics_and_pointwise_rescale_refusal(
         encodes = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)
                    and node.label.startswith(f"blocked_encode_{destination}")]
         assert len(decodes) == 7 and len(encodes) == 1
-        assert all(node.in_connectors["_data"] == dace.int8 and node.in_connectors["_scale"] == dace.float64
-                   and node.out_connectors["_out"] == dace.float64 for node in decodes)
+        assert all(node.in_connectors["codec_data"] == dace.int8 and node.in_connectors["codec_scale"] == dace.float64
+                   and node.out_connectors["codec_out"] == dace.float64 for node in decodes)
         entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
         assert all(state.scope_dict()[node] is entry for node in [*decodes, *encodes])
         for codec in decodes:
-            scale_edge = next(iter(state.in_edges_by_connector(codec, "_scale")))
+            scale_edge = next(iter(state.in_edges_by_connector(codec, "codec_scale")))
             assert scale_edge.data.data == ("SA" if values == "VA" else "SB")
             assert len(scale_edge.data.subset) == 3
 
@@ -864,7 +864,7 @@ def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_repla
     ))
     codec = next(node for node in rescale_state.nodes()
                  if isinstance(node, dace.nodes.Tasklet) and node.label == "blocked_rescale_W")
-    proposed_edge = next(iter(rescale_state.in_edges_by_connector(codec, "_proposed_scale")))
+    proposed_edge = next(iter(rescale_state.in_edges_by_connector(codec, "codec_proposed_scale")))
     assert proposed_edge.data.data == "proposed"
     assert proposed_edge.data.subset[0][0] == dace.symbol("fp_rescale_block_0")
 
