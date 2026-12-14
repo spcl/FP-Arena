@@ -40,10 +40,10 @@ class Screening(Record):
     """
     :param limits: the resolved whole-output budget thresholds, ``{metric: {array: limit}}``.
     :param site_limits: an equal error-amplitude share of ``limits`` for each source site.
-    :param safe_format: ``{input: lowest format whose probe stays within budget}``;
-        inputs with no safe precision are absent.
-    :param sensitivity: ``{input: worst fraction of any limit its fp16 probe
-        consumes}``; ``> 1`` is over budget, 1.0 if there is no fp16 probe.
+    :param safe_format: ``{input: lowest format whose probe stays within its
+        per-site budget share}``; inputs with no safe precision are absent.
+    :param sensitivity: ``{input: worst fraction of its per-site limits its fp16
+        probe consumes}``; ``> 1`` is over share, 1.0 if there is no fp16 probe.
     :param probes: what each probe measured, ``{format: {input: {output: stats}}}``.
     """
 
@@ -159,7 +159,7 @@ def _report(
             print(
                 f"  per-site budget: {metric} {array} {relation} {limit:.4g}{derived}"
             )
-    print("  probe severity = worst fraction of a limit consumed; 1 is at the limit")
+    print("  probe severity = worst fraction of a per-site share consumed; 1 is at the share")
     for knob in sorted(source_knobs, key=lambda k: sensitivity.get(k.name, 0.0)):
         cells = []
         for fmt in ("fp16", "fp32"):

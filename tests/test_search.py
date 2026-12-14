@@ -15,6 +15,7 @@ from typing import Any, NoReturn
 import dace
 import pytest
 from dace.codegen.exceptions import CompilationError
+from scipy import stats
 
 import fp_arena  # noqa: F401
 from fp_arena.search import (
@@ -64,7 +65,12 @@ _PINGPONG = _pingpong.to_sdfg(simplify=True)
 def _experiment(
     sdfg: dace.SDFG, name: str = "prog", n: int = 64, **inputs: DistributionLike
 ) -> ExperimentConfig:
-    return ExperimentConfig(name=name, program=sdfg, symbols={"N": n}, inputs=inputs)
+    defaults: dict[str, DistributionLike] = {
+        name: stats.uniform(0.0, 1.0)
+        for name, desc in sdfg.arrays.items()
+        if not desc.transient
+    }
+    return ExperimentConfig(name=name, program=sdfg, symbols={"N": n}, inputs=defaults | inputs)
 
 
 @pytest.fixture(autouse=True)
@@ -224,6 +230,7 @@ def test_search_tight_budget_keeps_root() -> None:
     # Nothing lowered: every knob at its highest rung.
     highest = {k.name: k.highest for k in result.knobs}
     assert result.best == highest
+    assert result.site_limits == {"rel_max": {"c": pytest.approx(1e-10 / 3.0)}}
 
 
 def test_search_reports_unsatisfiable_when_root_fails() -> None:
@@ -340,16 +347,17 @@ def test_search_skips_configs_that_fail_to_build(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(search, "_compile_task", _compile)
     monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
 
-    result = run_search(
-        SelectionSearchConfig(
-            experiment=_experiment(_AXPY),
-            budget=ErrorBudget(limits={"rel_max": 1e-10}),  # only the root passes
-            reference="fp64",
-            n_samples=1,
-            n_warmup=1,
-            n_reps=2,
+    with pytest.warns(UserWarning, match="Skipping config"):
+        result = run_search(
+            SelectionSearchConfig(
+                experiment=_experiment(_AXPY),
+                budget=ErrorBudget(limits={"rel_max": 1e-10}),  # only the root passes
+                reference="fp64",
+                n_samples=1,
+                n_warmup=1,
+                n_reps=2,
+            )
         )
-    )
 
     # The search survived and still returned the root as the best config.
     highest = {k.name: k.highest for k in result.knobs}

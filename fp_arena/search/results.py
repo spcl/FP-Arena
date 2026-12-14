@@ -279,9 +279,11 @@ class SearchResult(Record):
     root_ms: float | None = None
     #: The screening's probes, ``{format: {input: {output: stats}}}``.
     probes: dict[str, dict[str, dict[str, ErrorStats]]] = {}
-    #: ``{input: lowest format whose probe stays within budget}``.
+    #: Equal per-source shares of the output budget used by screening.
+    site_limits: dict[str, dict[str, float]] = {}
+    #: ``{input: lowest format whose probe stays within its per-site budget share}``.
     safe_format: dict[str, str] = {}
-    #: ``{input: worst fraction of any limit its fp16 probe consumes}``.
+    #: ``{input: worst fraction of its per-site limits its fp16 probe consumes}``.
     sensitivity: dict[str, float] = {}
     #: Wall-clock seconds of the screening and of the whole search.
     screening_s: float = 0.0
