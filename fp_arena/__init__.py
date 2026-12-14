@@ -6,6 +6,8 @@ Importing the package registers the types into DaCe and makes every SDFG that
 uses them compile with the FP-Arena runtime; DaCe itself is not changed.
 """
 
+from fp_arena import flavour as flavour  # raises one ImportError naming the extras when no DaCe is installed
+
 import dace
 
 from fp_arena.blocked import (

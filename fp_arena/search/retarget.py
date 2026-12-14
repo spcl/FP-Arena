@@ -9,24 +9,15 @@ import copy
 import sys
 import warnings
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 import dace
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
-# Vectorization is optional: DaCe extended has the passes, spcl's dace main
-# not yet. Without them ``gpu_vectorize`` is a no-op.
-try:
+if TYPE_CHECKING:
     from dace.transformation.passes.vectorization.config import VectorizeConfig
-    from dace.transformation.passes.vectorization.enums import RemainderStrategy
-    from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
 
-    HAS_VECTORIZATION = True
-except ModuleNotFoundError:
-    # Only an absent package means "no vectorizer": a module renamed inside a present one is a broken import.
-    if sys.modules.get("dace.transformation.passes.vectorization") is not None:
-        raise
-    HAS_VECTORIZATION = False
-
+from fp_arena.flavour import extended_only
 from fp_arena.search import registry
 from fp_arena.search.config import (
     CONSTANTS_KEY,
@@ -208,11 +199,12 @@ def _transfer_direction(sdfg: dace.SDFG, state: dace.SDFGState) -> str | None:
 
 def default_gpu_vectorize_config() -> VectorizeConfig:
     """:returns: the config used when ``gpu_vectorize`` is on but no config is given."""
-    # Both names are bound whenever HAS_VECTORIZATION.
-    return VectorizeConfig(  # pyright: ignore[reportPossiblyUnboundVariable]
-        widths=(2,),
-        remainder_strategy=RemainderStrategy.BRANCHED_TAIL,  # pyright: ignore[reportPossiblyUnboundVariable]
-    )
+    extended_only("gpu_vectorize")
+    # In-function: the vectorization passes exist in dace-extended only
+    from dace.transformation.passes.vectorization.config import VectorizeConfig
+    from dace.transformation.passes.vectorization.enums import RemainderStrategy
+
+    return VectorizeConfig(widths=(2,), remainder_strategy=RemainderStrategy.BRANCHED_TAIL)
 
 
 def resolve_vectorize_config(
@@ -223,11 +215,7 @@ def resolve_vectorize_config(
     """:returns: the ``VectorizeConfig`` :func:`apply_target` applies, or ``None`` if nothing is vectorized."""
     if target != "gpu" or not gpu_vectorize:
         return None
-    if not HAS_VECTORIZATION:
-        warnings.warn(
-            "gpu_vectorize ignored: this DaCe has no vectorization passes", stacklevel=2
-        )
-        return None
+    extended_only("gpu_vectorize")
     return gpu_vectorize_config or default_gpu_vectorize_config()
 
 
@@ -275,7 +263,10 @@ def apply_target(
             sdfg.simplify()
         config = resolve_vectorize_config(target, gpu_vectorize, gpu_vectorize_config)
         if config is not None:
-            VectorizeGPUMultiDim(config).apply_pass(sdfg, {})  # pyright: ignore[reportPossiblyUnboundVariable]  # config exists only with vectorization
+            # In-function: resolve_vectorize_config returns a config only on dace-extended, which has the pass
+            from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim
+
+            VectorizeGPUMultiDim(config).apply_pass(sdfg, {})
         if gpu_block_size is not None:
             _set_gpu_block_size(sdfg, gpu_block_size)
         return

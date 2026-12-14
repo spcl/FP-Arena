@@ -18,6 +18,7 @@ from dace.codegen.exceptions import CompilationError
 from scipy import stats
 
 import fp_arena  # noqa: F401
+from fp_arena import flavour
 from fp_arena.search import (
     CONSTANTS_KEY,
     ErrorBudget,
@@ -29,6 +30,7 @@ from fp_arena.search import (
     SelectionSearchConfig,
     find_knobs,
     run_search,
+    retarget,
     search,
 )
 from fp_arena.search.inputs import DistributionLike
@@ -531,20 +533,8 @@ def test_search_pins_every_knob(monkeypatch: pytest.MonkeyPatch) -> None:
     assert alone.errors["a"] != both.errors["a"]
 
 
-def test_search_imports_without_vectorization_passes() -> None:
-    """spcl's dace main has no vectorization passes: fp_arena.search still imports
-    and gpu_vectorize is a no-op with a warning."""
-    code = """
-import sys, warnings
-import fp_arena
-# After DaCe's own imports, before fp_arena.search's: as on a DaCe without the passes.
-sys.modules["dace.transformation.passes.vectorization"] = None
-from fp_arena.search import retarget
-assert not retarget.HAS_VECTORIZATION
-with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
-    assert retarget.resolve_vectorize_config("gpu", True) is None
-assert caught
-"""
-    env = {**os.environ, "MPI4PY_RC_INITIALIZE": "0"}
-    subprocess.run([sys.executable, "-c", code], check=True, env=env)
+# Reproducer (never remove): on spcl's dace, gpu_vectorize was ignored with a warning and the run went on unvectorized.
+def test_gpu_vectorize_on_spcl_dace_names_the_extended_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(flavour, "EXTENDED", False)
+    with pytest.raises(flavour.ExtendedOnlyError, match=r"fp-arena\[extended\]"):
+        retarget.resolve_vectorize_config("gpu", True)
