@@ -1715,6 +1715,7 @@ def test_mixed_operands_are_cast_to_the_join() -> None:
     assert body.out_connectors["z"] == dace.float32, body.out_connectors
 
 
+@pytest.mark.extended
 def test_narrowing_write_survives_gpu_vectorization() -> None:
     """Regression (heat3d 'overrides' search): DaCe's GPU vectorizer turns a
     tasklet into a typed tile op, whose operands may only widen to the output

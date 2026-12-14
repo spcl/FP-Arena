@@ -24,9 +24,20 @@
   `blocked_fit_scale_power_of_two` for Python tasklets and symbolic expressions, printed as `fp_arena::blocked::` calls.
 - `docs/blocked.md` and `examples/blocked_heat3d.py` (heat3d stored blocked against fp64, error and time).
 
+### Changed
+
+- **Pick one DaCe**: the extras are `main` (spcl's dace) and `extended` (dace-extended), mutually exclusive; the `dace`
+  extra is gone. Without a DaCe, `import fp_arena` raises one error naming both. `gpu_vectorize` on spcl's dace
+  raises `fp_arena.flavour.ExtendedOnlyError` instead of being ignored with a warning.
+- Precision retargeting no longer skips a half-precision cast when type inference fails: the inference error
+  propagates.
+
 ### Fixed
 
 - Include the CloudSC `.h5` data files in source distributions and wheels.
+- Blocked encode always assigns the tile's scale output: a refused tile keeps its old scale, read back in, so spcl's
+  dace no longer drops a scale written on one branch only.
+- The blocked calls print their Python names under a plain `str()` (a `StrPrinter` has no `cpp_mode`).
 
 ## 0.2.0 (2026-12-11)
 

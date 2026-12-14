@@ -14,7 +14,6 @@ import dace
 from fp_arena.search.inputs import DistributionLike, Noise
 
 if TYPE_CHECKING:
-    # Optional: spcl's dace main has no vectorization passes yet.
     from dace.transformation.passes.vectorization.config import VectorizeConfig
 
     from fp_arena.search.results import ErrorStats
@@ -46,7 +45,7 @@ class ExperimentConfig:
     :param seed: base RNG seed for inputs and noise, shared across analyses.
     :param gpu_block_size: GPU thread-block size ``[x, y, z]`` (x = contiguous dim) set on every GPU_Device map; ``None`` uses DaCe's default.
     :param gpu_vectorize: if True, runs VectorizeGPUMultiDim()
-    :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`. A no-op on a DaCe without vectorization passes.
+    :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`. Needs dace-extended (``ExtendedOnlyError`` on spcl's dace).
     :param gpu_offload: program-specific GPU offload ``(sdfg) -> None`` run in place of ``apply_gpu_transformations`` when ``target="gpu"``; ``None`` uses the generic offload. Must be a module-level function: the config is pickled to the search's workers.
     :param derived_outputs: extra outputs computed from a run's arguments after the call, ``{name: fn(args) -> ndarray}``.
     :param storage_only: if True, a precision point changes only the storage type of the pinned arrays; every

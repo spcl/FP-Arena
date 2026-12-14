@@ -36,8 +36,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Pick one DaCe: spcl's (main) or dace-extended (extended); the package installs none by itself.
+main = ["dace>=2.0.0b2"]
 extended = ["dace-extended>=1.1.6"]
-dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
     "ml_dtypes",
@@ -62,6 +63,10 @@ Repository = "https://github.com/spcl/FP-Arena"
 Issues = "https://github.com/spcl/FP-Arena/issues"
 Changelog = "https://github.com/spcl/FP-Arena/blob/main/CHANGELOG.md"
 
+[tool.uv]
+# `main` and `extended` both install the `dace` package: never both.
+conflicts = [[{ extra = "main" }, { extra = "extended" }]]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["fp_arena*"]
@@ -73,7 +78,7 @@ fp_arena = ["runtime/include/**/*.h", "corpus/cloudsc/*.h5"]
 testpaths = ["tests"]
 addopts = "--color=yes"
 # Needs a CUDA toolchain and device; deselect with -m "not gpu".
-markers = ["gpu"]
+markers = ["gpu", "extended: needs dace-extended, skipped on spcl's dace"]
 
 [tool.mypy]
 python_version = "3.12"

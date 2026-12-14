@@ -43,11 +43,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # dace: `fp-arena[dace]` (PyPI dace >= 2.0.0b2); main: spcl's dace main; extended: `fp-arena[extended]`.
-        dace: [dace, main, extended]
+        # main: `fp-arena[main]` (PyPI dace); main-git: spcl's dace main branch; extended: `fp-arena[extended]`.
+        dace: [main, main-git, extended]
     name: test (dace ${{ matrix.dace }})
-    # spcl's dace is the target; DaCe extended is informational and never blocks.
-    continue-on-error: ${{ matrix.dace == 'extended' }}
     steps:
     - name: Checkout FP-Arena
       uses: actions/checkout@v4
@@ -70,7 +68,7 @@ jobs:
         rm -f ~/.dace.conf
         python -m pip install --upgrade pip
         case "${{ matrix.dace }}" in
-          main) pip install ./fp-arena "dace @ git+https://github.com/spcl/dace.git@main" ;;
+          main-git) pip install ./fp-arena "dace @ git+https://github.com/spcl/dace.git@main" ;;
           *) pip install "./fp-arena[${{ matrix.dace }}]" ;;
         esac
         pip install pytest ml_dtypes

@@ -9,11 +9,14 @@ runtime of each precision choice. DaCe itself is not changed.
 ## Install
 
 ```bash
-pip install "fp-arena[dace]"       # spcl's dace >= 2.0.0b2
+pip install "fp-arena[main]"       # spcl's dace >= 2.0.0b2
 pip install "fp-arena[extended]"   # DaCe extended (dace-extended), adds GPU vectorization
 ```
 
-Both extras install the `dace` package; take one. With your own DaCe checkout, `pip install fp-arena` pulls no DaCe.
+Pick one: both extras install the `dace` package, and FP-Arena installs no DaCe by itself, so a bare
+`pip install fp-arena` without a DaCe of your own (a checkout installed as `dace` or `dace-extended`) fails
+at import with an error naming both extras. On spcl's dace, a feature that needs
+dace-extended (`gpu_vectorize`) raises `fp_arena.flavour.ExtendedOnlyError`.
 
 ## Ideas
 
