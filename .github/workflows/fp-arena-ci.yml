@@ -1,11 +1,17 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 name: FP-Arena Tests
 
+# Docs-only changes skip CI.
 on:
   push:
     branches: [ main ]
+    paths-ignore: &docs-only
+      - "docs/**"
+      - "*.md"
+      - "LICENSE"
   pull_request:
     branches: [ main ]
+    paths-ignore: *docs-only
   merge_group:
     branches: [ main ]
 

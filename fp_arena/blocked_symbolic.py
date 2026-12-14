@@ -29,7 +29,8 @@ class BlockedCall(sympy.Function):
 
     def _sympystr(self, printer: Any) -> str:
         arguments = ", ".join(printer._print(argument) for argument in self.args)
-        name = self.cpp_name if isinstance(printer, symbolic.CppPrinter) else type(self).__name__
+        cpp = isinstance(printer, symbolic.DaceSympyPrinter) and printer.cpp_mode
+        name = self.cpp_name if cpp else type(self).__name__
         return f"{name}({arguments})"
 
 
@@ -78,4 +79,4 @@ def register() -> None:
     """Make DaCe parse the calls in symbolic strings and lower them in tasklets; idempotent."""
     symbolic._PYSTR2SYM_locals.update(BLOCKED_CALLS)
     symbolic._pystr_to_symbolic_cached.cache_clear()
-    cppunparse.CPPUnparser._renamed_funcs.update({name: call.cpp_name for name, call in BLOCKED_CALLS.items()})
+    cppunparse.CPPUnparser.renamed_calls.update({name: call.cpp_name for name, call in BLOCKED_CALLS.items()})
