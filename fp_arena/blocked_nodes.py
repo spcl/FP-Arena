@@ -211,7 +211,10 @@ def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[
         "_payload[fp_offset] = 0;",
         "}",
         "}",
-        "_new_scale[0] = fp_fitted.value;",
+        "_new_scale = fp_fitted.value;",
+        "} else {",
+        # A refused tile keeps its scale: the scalar output is written back on every path
+        "_new_scale = _prior_scale;",
         "}",
     ]
     return "\n".join(lines)
@@ -283,12 +286,12 @@ def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list
             "_payload[fp_offset] = 0;",
             "}",
             "}",
-            "_new_scale[0] = fp_new_scale;",
+            "_new_scale = fp_new_scale;",
             "} else {",
             # A refused block keeps its old payload and scale: every output is written on both paths
             f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ "
             "_payload[fp_offset] = _old_values[fp_offset]; }",
-            "_new_scale[0] = fp_old_scale;",
+            "_new_scale = fp_old_scale;",
             "}",
         ]
     )
@@ -340,10 +343,10 @@ def build_encode_map(
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
         label,
-        {"_input": dace.pointer(dtype.compute_typeclass)},
+        {"_input": dace.pointer(dtype.compute_typeclass), "_prior_scale": dtype.scale_typeclass},
         {
             "_payload": dace.pointer(dace.int8),
-            "_new_scale": dace.pointer(dtype.scale_typeclass),
+            "_new_scale": dtype.scale_typeclass,
             "_lane_status": dace.pointer(dace.int32),
         },
         encode_code(dtype, logical_shape, parameters),
@@ -355,6 +358,7 @@ def build_encode_map(
     state.add_edge(entry, "OUT_fp_input", codec, "_input", array_memlet(sdfg, source))
     blocks = ", ".join(parameters)
     add_map_write(sdfg, state, exit_node, values, f"{values}[{blocks}, {tile_suffix}]", codec, "_payload")
+    add_map_read(sdfg, state, entry, scales, f"{scales}[{blocks}]", codec, "_prior_scale")
     add_map_write(sdfg, state, exit_node, scales, f"{scales}[{blocks}]", codec, "_new_scale")
     add_map_write(sdfg, state, exit_node, status, f"{status}[{blocks}, {tile_suffix}]", codec, "_lane_status")
 
@@ -386,7 +390,7 @@ def build_rescale_map(
         inputs,
         {
             "_payload": dace.pointer(dace.int8),
-            "_new_scale": dace.pointer(dtype.scale_typeclass),
+            "_new_scale": dtype.scale_typeclass,
             "_lane_status": dace.pointer(dace.int32),
         },
         rescale_code(dtype, logical_shape, blocks, proposed is not None),
