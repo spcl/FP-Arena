@@ -32,6 +32,7 @@ dependencies = [
     "numpy",
     "pydantic>=2.14",
     "scipy",
+    "sympy",
     "tqdm",
 ]
 
