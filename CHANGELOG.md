@@ -16,6 +16,13 @@
 
 - Blocked floating-point storage: a checked int8/scale codec with a NumPy reference, C++ runtime, and DaCe SoA
   lowering for explicit decode/encode and whole-block rescaling.
+- Blocked storage type and library nodes: `fp_arena.blocked_float(...)` (the `BlockedFloat` typeclass, cached, JSON
+  and pickle round-trip, no arithmetic) and the whole-array DaCe library nodes `BlockedDecode`, `BlockedEncode` and
+  `BlockedRescale` (library `fp_arena_blocked`, `pure` expansion calling the `fp_arena::blocked::` codec). The
+  lowering's input encode, output decode and whole-array rescale now insert these nodes and expand them in place.
+- Blocked codec calls `blocked_decode`, `blocked_encode`, `blocked_encode_status`, `blocked_fit_scale` and
+  `blocked_fit_scale_power_of_two` for Python tasklets and symbolic expressions, printed as `fp_arena::blocked::` calls.
+- `docs/blocked.md` and `examples/blocked_heat3d.py` (heat3d stored blocked against fp64, error and time).
 
 ### Fixed
 

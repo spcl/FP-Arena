@@ -25,6 +25,11 @@ Both extras install the `dace` package; take one. With your own DaCe checkout, `
   nearest-even on store and decodes exactly on load; it has no subnormals, infinities or NaNs (out-of-range values
   saturate). It never computes, so it can only be pinned with `storage_only=True` (search keys `"e5m2"`, `"e4m3u"`
   without a sign bit). `fp_arena.storage.encode` / `decode` convert numpy arrays to and from its bits.
+- **Blocked storage.** `fp_arena.blocked_float(tile=(4, 4, 4))` stores an int8 payload per element and one scale per
+  tile (values and scales arrays). It supports only decode, encode and rescale, checked with a status per element:
+  whole-array library nodes (`BlockedDecode`, `BlockedEncode`, `BlockedRescale`), per-access rewriting of fused
+  kernels (`lower_blocked_storage`), and codec calls for tasklets (`blocked_decode(p, s)`). See
+  [docs/blocked.md](docs/blocked.md) and `examples/blocked_heat3d.py`.
 - **Retyping.** `change_and_propagate_fp_types(sdfg, {"A": dace.float16})` pins arrays to a type and propagates it
   through the dataflow with promotion rules, inserting explicit casts. With `storage_only=True` only the pinned
   arrays change: computation and every other array keep the program's precision, values are rounded on store and
