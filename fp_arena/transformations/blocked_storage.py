@@ -785,7 +785,7 @@ def add_status_initializer(sdfg: dace.SDFG, state: dace.SDFGState, status_name: 
     ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, sdfg.arrays[status_name].shape)}
     entry, exit_node = state.add_map(f"blocked_status_init_map_{status_name}", ranges)
     codec = state.add_tasklet(
-        f"blocked_status_init_{status_name}", {}, {"_status": dace.int32}, "_status = 0;", language=dace.Language.CPP
+        f"blocked_status_init_{status_name}", {}, {"_status": dace.int32}, "_status = 0", language=dace.Language.Python
     )
     state.add_edge(entry, None, codec, None, dace.Memlet())
     add_map_write(sdfg, state, exit_node, status_name, f"{status_name}[{', '.join(parameters)}]", codec, "_status")

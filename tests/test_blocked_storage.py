@@ -292,9 +292,10 @@ def run_lowered(
     a: np.ndarray,
     b: np.ndarray,
     tile_extent: int = 2,
+    stale_status: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
     statuses = {
-        source: np.zeros(((len(a) + tile_extent - 1) // tile_extent, tile_extent), np.int32)
+        source: np.full(((len(a) + tile_extent - 1) // tile_extent, tile_extent), stale_status, np.int32)
         for source in result.arrays
     }
     actual_a = np.array(a, copy=True)
@@ -682,7 +683,8 @@ def test_map_output_rescale_refuses_inequivalent_symbolic_grid_immutably() -> No
 def test_map_output_rescale_ignores_write_only_input_buffers(garbage: float) -> None:
     sdfg, records, entry = whole_tile_sdfg()
     result = fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
-    actual_a, actual_b, statuses = run_lowered(result, np.full(5, garbage), np.full(5, garbage))
+    # A stale status must be reset by the entry state's Python status initializers
+    actual_a, actual_b, statuses = run_lowered(result, np.full(5, garbage), np.full(5, garbage), stale_status=7)
     fp_arena.check_blocked_status(statuses)
     fmt = BlockedFormat(tile=(2, 1, 1))
     np.testing.assert_array_equal(actual_a, reference_decode(reference_encode(np.arange(5, dtype=np.float64), fmt)))
@@ -690,6 +692,16 @@ def test_map_output_rescale_ignores_write_only_input_buffers(garbage: float) -> 
     entry_state = result.sdfg.start_block
     assert entry_state.label == "blocked_encode_inputs"
     assert all(node.data not in {"A", "B"} for node in entry_state.data_nodes())
+    expanded = copy.deepcopy(result.sdfg)
+    expanded.expand_library_nodes()
+    added = [
+        node for node, _ in expanded.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and node.label.startswith(("blocked_status_init_", "fusion_barrier"))
+    ]
+    assert sorted(node.label for node in added) == [
+        "blocked_status_init_U_blocked_status", "blocked_status_init_W_blocked_status", "fusion_barrier", "fusion_barrier"
+    ]
+    assert all(node.language is dace.Language.Python for node in added)
 
 
 def test_map_output_rescale_nonfinite_tile_is_not_committed() -> None:
