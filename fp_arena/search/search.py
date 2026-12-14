@@ -1214,8 +1214,9 @@ def run_search(
                 flush=True,
             )
     finally:
-        compile_pool.shutdown(wait=True)
-        grade_pool.shutdown(wait=True)
+        # cancel_futures: on an interrupt or error, compiles still queued never start
+        compile_pool.shutdown(wait=True, cancel_futures=True)
+        grade_pool.shutdown(wait=True, cancel_futures=True)
         shutil.rmtree(samples_dir, ignore_errors=True)
         for job in jobs.values():
             if job.build_folder is not None:

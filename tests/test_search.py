@@ -320,8 +320,11 @@ class _InlinePool:
             fut.set_exception(exc)
         return fut
 
-    def shutdown(self, wait: bool = True) -> None:
-        pass
+    #: The ``cancel_futures`` of every shutdown, in order.
+    shutdown_calls: list[bool] = []
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        _InlinePool.shutdown_calls.append(cancel_futures)
 
 
 def test_search_skips_configs_that_fail_to_build(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -361,6 +364,26 @@ def test_search_skips_configs_that_fail_to_build(monkeypatch: pytest.MonkeyPatch
     printed = format_search(result)  # indented, but every line is there
     assert all(line in printed for line in log.splitlines())
     assert "failed=2" in printed
+
+
+def test_search_cancels_queued_work_when_it_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reproducer (never remove): the pools shut down with wait=True only, so an interrupted search still ran every
+    # compile and grade already queued before it returned.
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
+    monkeypatch.setattr(_InlinePool, "shutdown_calls", [])
+
+    run_search(
+        SelectionSearchConfig(
+            experiment=_experiment(_AXPY),
+            budget=ErrorBudget(limits={"rel_max": 1e-10}),
+            reference="fp64",
+            n_samples=1,
+            n_warmup=1,
+            n_reps=2,
+        )
+    )
+
+    assert _InlinePool.shutdown_calls == [True, True]
 
 
 @pytest.mark.parametrize("keep", [False, True])
