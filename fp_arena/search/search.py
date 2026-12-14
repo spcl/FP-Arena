@@ -983,10 +983,11 @@ def run_search(
     )
     # Delete the build folders of configs that were compiled and graded
     cleaner = cf.ThreadPoolExecutor(1, thread_name_prefix="rm-build")
+    removals: list[cf.Future[None]] = []
 
     def discard(folder: str | None) -> None:
         if folder is not None and not cfg.keep_builds:
-            cleaner.submit(shutil.rmtree, folder, ignore_errors=True)
+            removals.append(cleaner.submit(shutil.rmtree, folder))
 
     root_ms = None
 
@@ -1222,6 +1223,8 @@ def run_search(
             if job.build_folder is not None:
                 discard(job.build_folder)
         cleaner.shutdown(wait=True)
+        for removal in removals:
+            removal.result()  # a build folder that cannot be removed is an error, not a leftover
 
     result = SearchResult(
         best=best[0],
