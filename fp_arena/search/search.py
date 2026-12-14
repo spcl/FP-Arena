@@ -878,7 +878,15 @@ def run_search(
         pins = lowered(config)
         speedup = (root_ms / ms) if root_ms and ms else 0.0
         inferred = inferred_of.get(vec(config), {})
-        candidates.append(SearchCandidate(pins, ms, speedup, inferred, mix(config)))
+        candidates.append(
+            SearchCandidate(
+                precision=pins,
+                objective_ms=ms,
+                speedup=speedup,
+                inferred=inferred,
+                instruction_mix=mix(config),
+            )
+        )
         improved = best_ms[0] is None or ms < best_ms[0]
         if improved:
             best_ms[0], best[0] = ms, config
@@ -1174,7 +1182,7 @@ def run_search(
                         text = _failure_text(exc)
                         failed_keys.add(job.key)
                         built = lowered(job.configs[0])
-                        failures.append(SearchFailure(built, text))
+                        failures.append(SearchFailure(precision=built, error=text))
                         warnings.warn(
                             f"Skipping config {built}: it failed to build.\n{text}",
                             stacklevel=2,

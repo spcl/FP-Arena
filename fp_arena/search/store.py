@@ -5,17 +5,19 @@ Append-only results database.
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from pydantic import BaseModel, ConfigDict, TypeAdapter
+
 if TYPE_CHECKING:
     from dace.transformation.passes.vectorization.config import VectorizeConfig
 
+from fp_arena.search.config import PrecisionMap
 from fp_arena.search.results import (
     ErrorResult,
     PerfResult,
@@ -26,14 +28,26 @@ from fp_arena.search.results import (
 
 DEFAULT_DB_PATH = ".fp_arena_results.db"
 
-#: The ``kind`` column value for each result type.
-_KIND_OF = {
-    PerfResult: "performance",
-    ErrorResult: "error",
-    PerturbationResult: "perturbation",
-    SearchResult: "search",
-    SearchEvaluation: "search_evaluation",
+StoredPayload = (
+    PerfResult | ErrorResult | PerturbationResult | SearchResult | SearchEvaluation
+)
+
+#: The result type stored under each ``kind`` column value.
+RESULT_OF: dict[str, type[StoredPayload]] = {
+    "performance": PerfResult,
+    "error": ErrorResult,
+    "perturbation": PerturbationResult,
+    "search": SearchResult,
+    "search_evaluation": SearchEvaluation,
 }
+_KIND_OF = {result: kind for kind, result in RESULT_OF.items()}
+
+#: Non-finite floats are written as the JSON constants ``-Infinity`` / ``NaN``.
+JSON_CONFIG = ConfigDict(ser_json_inf_nan="constants")
+PRECISION_JSON = TypeAdapter(PrecisionMap, config=JSON_CONFIG)
+SYMBOLS_JSON = TypeAdapter(dict[str, int | float], config=JSON_CONFIG)
+SCALARS_JSON = TypeAdapter(dict[str, int | float | bool | str], config=JSON_CONFIG)
+VECTORIZATION_JSON = TypeAdapter(dict[str, Any] | None, config=JSON_CONFIG)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS results (
@@ -58,25 +72,26 @@ def _jsonable(value: Any) -> Any:
     return value
 
 
-def _vectorization_json(config: VectorizeConfig | None) -> str:
-    """Serialise the applied vectorization config; ``None`` (no vectorization) is JSON ``null``."""
+def vectorization_fields(config: VectorizeConfig | None) -> dict[str, Any] | None:
+    """The applied vectorization config as JSON fields; ``None`` (no vectorization) stays ``None``."""
     if config is None:
-        return "null"
-    return json.dumps({k: _jsonable(v) for k, v in asdict(config).items()})
+        return None
+    return {k: _jsonable(v) for k, v in asdict(config).items()}
 
 
-@dataclass
-class StoredResult:
+class StoredResult(BaseModel):
     """One row from the database."""
+
+    model_config = ConfigDict(extra="forbid")
 
     id: int
     kind: str
     experiment: str
     created_at: str
-    precision: dict[str, Any]
-    symbols: Mapping[str, Any]
-    scalars: dict[str, Any]
-    payload: dict[str, Any]
+    precision: PrecisionMap
+    symbols: dict[str, int | float]
+    scalars: dict[str, int | float | bool | str]
+    payload: StoredPayload
     vectorization: dict[str, Any] | None = None
 
 
@@ -102,8 +117,8 @@ class ResultStore:
         | PerturbationResult
         | SearchResult
         | SearchEvaluation,
-        symbols: Mapping[str, Any] | None = None,
-        scalars: dict[str, Any] | None = None,
+        symbols: Mapping[str, int | float] | None = None,
+        scalars: Mapping[str, int | float | bool | str] | None = None,
         vectorization: VectorizeConfig | None = None,
     ) -> int:
         """Append one result record. :returns: the new row id."""
@@ -118,11 +133,11 @@ class ResultStore:
                     kind,
                     experiment,
                     datetime.now(timezone.utc).isoformat(),
-                    json.dumps(result.precision),
-                    json.dumps(symbols or {}, default=str),
-                    json.dumps(scalars or {}, default=str),
-                    _vectorization_json(vectorization),
-                    json.dumps(result.to_dict()),
+                    PRECISION_JSON.dump_json(result.precision).decode(),
+                    SYMBOLS_JSON.dump_json(dict(symbols or {})).decode(),
+                    SCALARS_JSON.dump_json(dict(scalars or {})).decode(),
+                    VECTORIZATION_JSON.dump_json(vectorization_fields(vectorization)).decode(),
+                    result.model_dump_json(),
                 ),
             )
             if cur.lastrowid is None:
@@ -150,11 +165,11 @@ class ResultStore:
                 kind=r["kind"],
                 experiment=r["experiment"],
                 created_at=r["created_at"],
-                precision=json.loads(r["precision"]),
-                symbols=json.loads(r["symbols"]),
-                scalars=json.loads(r["scalars"]),
-                payload=json.loads(r["payload"]),
-                vectorization=json.loads(r["vectorization"]),
+                precision=PRECISION_JSON.validate_json(r["precision"]),
+                symbols=SYMBOLS_JSON.validate_json(r["symbols"]),
+                scalars=SCALARS_JSON.validate_json(r["scalars"]),
+                payload=RESULT_OF[r["kind"]].model_validate_json(r["payload"]),
+                vectorization=VECTORIZATION_JSON.validate_json(r["vectorization"]),
             )
             for r in rows
         ]

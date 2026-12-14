@@ -24,6 +24,7 @@ from fp_arena.search import (
     KnobSelection,
     PrecisionMap,
     ResultStore,
+    SearchResult,
     SelectionSearchConfig,
     find_knobs,
     run_search,
@@ -288,8 +289,10 @@ def test_search_records_candidates_and_persists(tmp_path: Path) -> None:
         assert result.candidates[0].speedup == 1.0
         rows = store.query(kind="search")
         assert len(rows) == 1
-        assert rows[0].payload["objective"] == "total"
-        assert len(rows[0].payload["candidates"]) == len(result.candidates)
+        payload = rows[0].payload
+        assert isinstance(payload, SearchResult)
+        assert payload.objective == "total"
+        assert len(payload.candidates) == len(result.candidates)
     finally:
         store.close()
 

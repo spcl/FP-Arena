@@ -2,7 +2,6 @@
 # DaCe annotations name symbols (dace.float64[N]): valid DaCe, not type expressions.
 # pyright: reportInvalidTypeForm=false
 
-import dataclasses
 from typing import Any
 
 import dace
@@ -15,6 +14,7 @@ from fp_arena.search import (
     METRICS,
     ErrorAnalysisConfig,
     ErrorBudget,
+    ErrorResult,
     ErrorStats,
     ExperimentConfig,
     Knob,
@@ -106,7 +106,9 @@ def test_store_roundtrip() -> None:
     rows = db.query(kind="error")
     assert len(rows) == 1
     assert rows[0].precision == {"a": "fp32"}
-    assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
+    payload = rows[0].payload
+    assert isinstance(payload, ErrorResult)
+    assert payload.errors["c"].rel_mean == res[0].errors["c"].rel_mean
 
 
 def test_error_decreases_with_precision() -> None:
@@ -354,8 +356,10 @@ def test_perturbation_store_roundtrip() -> None:
     rows = db.query(kind="perturbation")
     assert len(rows) == 1
     assert rows[0].precision == {"a": "fp32"}
-    assert rows[0].payload["perturbed"] == "a"
-    assert rows[0].payload["errors"]["c"]["rel_mean"] == res[0].errors["c"].rel_mean
+    payload = rows[0].payload
+    assert isinstance(payload, PerturbationResult)
+    assert payload.perturbed == "a"
+    assert payload.errors["c"].rel_mean == res[0].errors["c"].rel_mean
 
 
 def test_perturbation_unknown_input_raises() -> None:
@@ -597,13 +601,32 @@ def test_error_norms_non_finite_error_gives_minus_inf_snr() -> None:
 
 def test_error_metrics_persist_to_store() -> None:
     db = ResultStore(":memory:")
-    run_error(
+    res = run_error(
         ErrorAnalysisConfig(_exp(), precisions=[{"a": "fp16"}], reference="fp64"),
         store=db,
     )
-    payload = db.query(kind="error")[0].payload["errors"]["c"]
-    for f in ("l1", "l2", "linf", "l1_norm", "l2_norm", "linf_norm", "snr", "snr_var"):
-        assert f in payload
+    payload = db.query(kind="error")[0].payload
+    assert isinstance(payload, ErrorResult)
+    for f in ErrorStats.model_fields:
+        assert payload.errors["c"].metric(f) == pytest.approx(
+            res[0].errors["c"].metric(f), nan_ok=True
+        )
+
+
+def test_store_keeps_non_finite_stats_and_rejects_unserialisable_values() -> None:
+    db = ResultStore(":memory:")
+    stats_ = _stats(l2=np.inf, snr=-np.inf, rel_max=np.nan)
+    result = ErrorResult(precision={}, errors={"c": stats_}, n_samples=1)
+    db.add("x", result, symbols={"N": 4}, scalars={"alpha": 0.5})
+    (row,) = db.query(experiment="x")
+    assert isinstance(row.payload, ErrorResult)
+    assert row.payload.errors["c"].l2 == np.inf
+    assert row.payload.errors["c"].snr == -np.inf
+    assert np.isnan(row.payload.errors["c"].rel_max)
+    assert row.symbols == {"N": 4} and row.scalars == {"alpha": 0.5}
+    unserialisable: dict[str, Any] = {"alpha": np.float32(0.5)}
+    with pytest.raises(ValueError):
+        db.add("x", result, scalars=unserialisable)
 
 
 def test_unknown_target_raises() -> None:
@@ -614,7 +637,7 @@ def test_unknown_target_raises() -> None:
 def _stats(**kw: float) -> ErrorStats:
     """An ErrorStats with every metric zeroed except the ones named."""
     base = dict.fromkeys(
-        (f.name for f in dataclasses.fields(ErrorStats)),
+        ErrorStats.model_fields,
         0.0,
     )
     base.update(kw)
@@ -632,7 +655,7 @@ def test_error_budget_validation() -> None:
 
 def test_metrics_registry_covers_every_error_stat() -> None:
     # A new ErrorStats field has to declare its direction and scale before a budget can name it.
-    assert set(METRICS) == {f.name for f in dataclasses.fields(ErrorStats)}
+    assert set(METRICS) == set(ErrorStats.model_fields)
 
 
 def test_scale_treats_the_factor_as_an_error_multiple() -> None:
@@ -732,7 +755,10 @@ def test_screen_selects_formats_against_per_site_budget_shares(monkeypatch: pyte
 
     monkeypatch.setattr("fp_arena.search.screening.run_perturbation", fake_perturbation)
     knobs = [
-        Knob(name, "source", "fp64", ("fp16", "fp32", "fp64")) for name in ("a", "b")
+        Knob(
+            name=name, kind="source", original="fp64", domain=("fp16", "fp32", "fp64")
+        )
+        for name in ("a", "b")
     ]
     result = screen(
         _exp(), ErrorBudget(limits={"l2_norm": 0.1}), {}, knobs, n_samples=1
