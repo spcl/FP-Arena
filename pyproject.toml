@@ -40,7 +40,7 @@ extended = ["dace-extended>=1.1.7"]
 dace = ["dace>=2.0.0b2"]
 testing = [
     "pytest",
-    "ml_dtypes",
+    "ml_dtypes>=0.7.0",
 ]
 corpus = [
     "h5py",

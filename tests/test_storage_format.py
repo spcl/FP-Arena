@@ -218,8 +218,6 @@ def test_matches_ml_dtypes_in_the_normal_range(
     n = 100_000
     xs = np.exp2(rng.uniform(math.log2(lo), math.log2(hi), n)) * rng.choice([-1, 1], n)
     xs = np.concatenate([xs, np.arange(-2000, 2000) / 64])
-    # Input as float32: ml_dtypes may convert float64 via float32 (double rounding).
-    xs = xs.astype(np.float32)
     xs = xs[(np.abs(xs) >= lo) & (np.abs(xs) <= hi)]
     want = xs.astype(ml_type).astype(np.float64)
     np.testing.assert_array_equal(quantize(xs, fmt), want)
