@@ -241,7 +241,7 @@ def main() -> None:
         return result
 
     rows = []
-    rows.append(("fp64", 0.0, 0.0, median_time(lambda: native(A=initial_a.copy(), B=initial_b.copy(), N=n), arguments.reps)))
+    rows.append(("fp64", 0.0, 0.0, 0, median_time(lambda: native(A=initial_a.copy(), B=initial_b.copy(), N=n), arguments.reps)))
 
     whole = whole_sdfg(problem).compile()
     stored = {"A": encoded(initial_a), "B": encoded(initial_b)}
@@ -256,7 +256,9 @@ def main() -> None:
 
     result = run_whole()
     fp_arena.check_blocked_status({name: result[name] for name in ("StA", "StB")})
-    rows.append(("whole", *error(decoded(result["VA"], result["SA"]), reference_a), median_time(run_whole, arguments.reps)))
+    rows.append(
+        ("whole", *error(decoded(result["VA"], result["SA"]), reference_a), 0, median_time(run_whole, arguments.reps))
+    )
 
     for label, rescale in (("fused", False), ("fused+rescale", True)):
         lowered = fused_sdfg(problem, rescale)
@@ -270,13 +272,15 @@ def main() -> None:
             return actual_a, arrays
 
         actual_a, arrays = run_fused()
-        fp_arena.check_blocked_status(arrays)
-        rows.append((label, *error(actual_a, reference_a), median_time(run_fused, arguments.reps)))
+        # A refused store keeps its tile's old payload and scale: count them instead of stopping, since a
+        # refit to the current maximum leaves no headroom for the next half step (see docs/blocked.md)
+        failed = sum(int(np.count_nonzero(status)) for status in arrays.values())
+        rows.append((label, *error(actual_a, reference_a), failed, median_time(run_fused, arguments.reps)))
 
     print(f"heat3d N={n} steps={problem.steps} format={problem.dtype.typename} reps={arguments.reps}")
-    print(f"{'program':<15} {'max rel err':>12} {'rms rel err':>12} {'median ms':>10}")
-    for label, maximum, rms, seconds in rows:
-        print(f"{label:<15} {maximum:>12.3e} {rms:>12.3e} {seconds * 1e3:>10.2f}")
+    print(f"{'program':<15} {'max rel err':>12} {'rms rel err':>12} {'failed stores':>14} {'median ms':>10}")
+    for label, maximum, rms, failed, seconds in rows:
+        print(f"{label:<15} {maximum:>12.3e} {rms:>12.3e} {failed:>14} {seconds * 1e3:>10.2f}")
 
 
 if __name__ == "__main__":

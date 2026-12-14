@@ -129,6 +129,11 @@ fp64:
 python examples/blocked_heat3d.py --n 24 --steps 4 --reps 5
 ```
 
-It prints the maximum and RMS error of the final A relative to max|A|, and the median wall time of each program.
+It prints the maximum and RMS error of the final A relative to max|A|, the number of refused stores, and the
+median wall time of each program.
 Diffusion shrinks the fields, so the fixed scales of `fused` spend fewer payload levels on the values, and
 `fused+rescale` wins some of that precision back. The error is about 1/127 of a tile's largest value per encode.
+A rescale fits each tile to its current maximum, which leaves no headroom: in the next half step a larger value
+from a neighbouring tile is refused with `out_of_range` and the tile keeps its old payload. The example counts these
+stores (at `--n 64 --steps 10`, about 50 of 262144 per array) and does not stop on them. A program that must not lose
+stores checks every status with `check_blocked_status`, or rescales with a proposed scale that has headroom.
