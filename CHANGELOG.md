@@ -2,6 +2,26 @@
 
 # Changelog
 
+## 0.4.0 (2026-12-15)
+
+- Require dace-extended 1.1.7 (2cf2af6)
+- CI: skip docs-only changes (4cfe86c)
+- Write the encode scale on every path and name the storage decode output (313bc13)
+- Give blocked tasklets their own connector names and pointer scale outputs (7abda68)
+- Raise the pydantic floor to 2.14 (4375642)
+- Register blocked calls in renamed_calls, the one name both DaCe lines use (b5ef7c2)
+- Find the unparser's renamed-call table on both DaCe lines (b5a323c)
+- Count refused stores in the heat3d example instead of stopping (f6fc4f3)
+- Document blocked floating-point storage (da9562d)
+- Add a blocked-storage heat3d example (0ae2d8c)
+- Add the blocked_float type, blocked library nodes and codec calls (071949e)
+- Cancel queued compiles and grades when a search ends (021f7ba)
+- Use networkx UnionFind, drop unused ordered-set and pytest-xdist, declare networkx (e72d14f)
+- Name the store's JSON adapters without a leading underscore (53749db)
+- Port the results records and the results database to pydantic (51a5c03)
+- Follow dace-extended 1.1.4 API (c14ccd9)
+- Fix runtime and budget correctness: per-site shares and SNR saturation (f357c85)
+
 ## 0.3.0 (2026-12-12)
 
 - Blocked storage: an uncommitted map-output tile writes its old payload and scale back (aa7964b)
