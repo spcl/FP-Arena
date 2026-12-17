@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from collections.abc import Set as AbstractSet
@@ -600,6 +601,77 @@ def _has_bulk_fp_connector(
 
 # Storage-only retyping leaves a library node or a bulk (pointer) tasklet
 # reading a retyped container in place, so it would compute at the storage type.
+# A write-conflict resolution into a retyped container would add at the storage
+# type. Each one accumulates instead into a transient of the container's
+# original type: the state reads the container into it, the writers add into
+# it, and it is written back once, so the storage type rounds only the result.
+def _accumulate_at_compute_type(
+    sdfg: dace.SDFG,
+    retyped: set[str],
+    original: dict[str, dace.dtypes.typeclass],
+) -> None:
+    for state in _states_in_order(sdfg):
+        for e in list(state.edges()):
+            dst = e.dst
+            if e.data.wcr is None or not isinstance(dst, nodes.AccessNode):
+                continue
+            if dst.data not in retyped or e.data.data != dst.data:
+                continue
+            _accumulate_wcr(sdfg, state, e, original[dst.data])
+
+
+def _accumulate_wcr(
+    sdfg: dace.SDFG,
+    state: dace.SDFGState,
+    edge: MultiConnectorEdge,
+    dtype: dace.dtypes.typeclass,
+) -> None:
+    name, subset = edge.dst.data, edge.data.subset
+    others = [n for n in state.data_nodes() if n.data == name and n is not edge.dst]
+    if others or state.in_degree(edge.dst) != 1:
+        raise NotImplementedError(
+            f"storage_only: {name!r} takes a write-conflict resolution in a state "
+            "that also accesses it elsewhere"
+        )
+    desc = sdfg.arrays[name]
+    acc, _ = sdfg.add_array(
+        f"{name}_acc", desc.shape, dtype, transient=True, find_new_name=True
+    )
+    for tree_edge in state.memlet_tree(edge):
+        tree_edge.data.data = acc
+    for leaf in state.memlet_tree(edge).leaves():
+        if isinstance(leaf.src, nodes.Tasklet):
+            leaf.src.out_connectors[leaf.src_conn] = dtype
+
+    read, acc_in = state.add_read(name), state.add_access(acc)
+    state.add_edge(
+        read,
+        None,
+        acc_in,
+        None,
+        dace.Memlet(data=name, subset=copy.deepcopy(subset), other_subset=copy.deepcopy(subset)),
+    )
+    first = state.entry_node(edge.src) if isinstance(edge.src, nodes.MapExit) else edge.src
+    state.add_edge(acc_in, None, first, None, dace.Memlet())
+
+    acc_out = state.add_access(acc)
+    state.add_edge(
+        edge.src,
+        edge.src_conn,
+        acc_out,
+        None,
+        dace.Memlet(data=acc, subset=copy.deepcopy(subset), wcr=edge.data.wcr),
+    )
+    state.add_edge(
+        acc_out,
+        None,
+        edge.dst,
+        None,
+        dace.Memlet(data=acc, subset=copy.deepcopy(subset), other_subset=copy.deepcopy(subset)),
+    )
+    state.remove_edge(edge)
+
+
 def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
     for state in _states_in_order(sdfg):
         for node in state.nodes():
@@ -1808,6 +1880,7 @@ def change_and_propagate_fp_types(
             if not _types_equal(dtype, level_original[name])
         }
         if storage_only:
+            _accumulate_at_compute_type(sd, retyped, level_original)
             _check_storage_only(sd, retyped)
             _cast_control_flow_reads(sd, retyped, level_original)
 

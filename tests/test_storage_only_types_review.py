@@ -1,4 +1,5 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
+# pyright: reportInvalidTypeForm=false
 """Storage-only types: promotion join, pin locations, and lowering errors.
 
 A storage-only type is the identity of the promotion join, its descriptor allocates
@@ -388,6 +389,43 @@ def test_mpi_exchange_moves_storage_only_data() -> None:
     pins = {"A": storage_only(dace.float16), "B": storage_only(dace.float16)}
     change_and_propagate_fp_types(sdfg, pins, storage_only=True)
     assert sdfg.arrays["A"].dtype == sdfg.arrays["B"].dtype == dace.float16
+
+
+_GN = 16
+
+
+@dace.program
+def _product(A: dace.float64[_GN, _GN], B: dace.float64[_GN, _GN], C: dace.float64[_GN, _GN]) -> None:
+    C[:] = A @ B
+
+
+def test_write_conflict_resolution_accumulates_at_the_compute_type() -> None:
+    """A pure GEMM adds into a float64 accumulator and stores the float16 result once."""
+    n = _GN
+    sdfg = _product.to_sdfg()
+    while found := [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.sdfg.nodes.LibraryNode)
+    ]:
+        for node, state in found:
+            node.expand(state, "pure" if "pure" in node.implementations else None)
+    pins = {name: storage_only(dace.float16) for name in ("A", "B", "C")}
+    change_and_propagate_fp_types(sdfg, pins, storage_only=True)
+    accumulators = [
+        desc.dtype
+        for sd in sdfg.all_sdfgs_recursive()
+        for name, desc in sd.arrays.items()
+        if name.endswith("_acc")
+    ]
+    assert accumulators == [dace.float64]
+
+    rng = np.random.default_rng(0)
+    a, b = rng.random((n, n)), rng.random((n, n))
+    c = np.zeros((n, n))
+    sdfg(A=a, B=b, C=c)
+    a16, b16 = a.astype(np.float16).astype(np.float64), b.astype(np.float16).astype(np.float64)
+    np.testing.assert_allclose(c, (a16 @ b16).astype(np.float16), rtol=1e-3)
 
 
 def test_mpi_reduction_over_storage_only_data_raises() -> None:
