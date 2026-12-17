@@ -10,6 +10,7 @@ import dace
 import numpy as np
 import pytest
 from dace.dtypes import json_to_typeclass, typeclass
+from dace.libraries.comm.nodes import Allreduce, Alltoall
 
 import fp_arena  # noqa: F401  (importing registers the types into DaCe)
 from fp_arena.dtypes import StorageOnly, float16sr, float32sr, mpfr, storage_only
@@ -368,6 +369,34 @@ def test_lone_storage_only_descriptor_use_must_not_compute_storage_only() -> Non
 # ---------------------------------------------------------------------------
 # A library node must never silently compute narrow.
 # ---------------------------------------------------------------------------
+
+
+def _exchange_sdfg(node: dace.sdfg.nodes.LibraryNode) -> dace.SDFG:
+    sdfg = dace.SDFG(f"storage_only_{node.label}")
+    sdfg.add_array("A", [4], dace.float64, transient=True)
+    sdfg.add_array("B", [4], dace.float64, transient=True)
+    state = sdfg.add_state("s")
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_inbuffer", dace.Memlet("A[0:4]"))
+    state.add_edge(node, "_outbuffer", state.add_write("B"), None, dace.Memlet("B[0:4]"))
+    return sdfg
+
+
+def test_mpi_exchange_moves_storage_only_data() -> None:
+    """An Alltoall between two arrays of one storage type moves the narrow bytes as they are."""
+    sdfg = _exchange_sdfg(Alltoall("exchange"))
+    pins = {"A": storage_only(dace.float16), "B": storage_only(dace.float16)}
+    change_and_propagate_fp_types(sdfg, pins, storage_only=True)
+    assert sdfg.arrays["A"].dtype == sdfg.arrays["B"].dtype == dace.float16
+
+
+def test_mpi_reduction_over_storage_only_data_raises() -> None:
+    """An Allreduce sums, so it would compute at the storage type."""
+    sdfg = _exchange_sdfg(Allreduce("sum"))
+    pins = {"A": storage_only(dace.float16), "B": storage_only(dace.float16)}
+    with pytest.raises(NotImplementedError, match="storage_only"):
+        change_and_propagate_fp_types(sdfg, pins, storage_only=True)
+
 
 def test_library_node_reading_storage_only_data_raises() -> None:
     """A Reduce over storage-only data would sum in place at the narrow type."""

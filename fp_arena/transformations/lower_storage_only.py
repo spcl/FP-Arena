@@ -27,6 +27,7 @@ from fp_arena.dtypes import StorageOnly, mpfr
 from fp_arena.environments import FPArenaSR
 from fp_arena.transformations.change_and_propagate_fp_types import (
     DEFAULT_PROMOTION_RULES,
+    moves_one_fp_type,
 )
 
 #: Array name -> typeclass.
@@ -351,7 +352,9 @@ def lower_copy(
 
 
 # Rejects every storage-only access this pass cannot lower safely.
-def reject_unsupported(edge: Edge, storage: TypeMap) -> None:
+def reject_unsupported(
+    state: SDFGState, sdfg: dace.SDFG, edge: Edge, storage: TypeMap
+) -> None:
     names = {
         node.data
         for node in (edge.src, edge.dst)
@@ -363,6 +366,8 @@ def reject_unsupported(edge: Edge, storage: TypeMap) -> None:
         return
     label = ", ".join(sorted(names))
     for node in (edge.src, edge.dst):
+        if moves_one_fp_type(state, node, sdfg):
+            continue
         if isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)):
             kind = "library node" if isinstance(node, nodes.LibraryNode) else "nested SDFG"
             raise NotImplementedError(
@@ -404,7 +409,7 @@ def lower_state(
     for edge in list(state.edges()):
         if edge.data.data is None:
             continue
-        reject_unsupported(edge, storage)
+        reject_unsupported(state, sdfg, edge, storage)
         src, dst = edge.src, edge.dst
         if isinstance(src, nodes.AccessNode) and isinstance(dst, nodes.AccessNode):
             lower_copy(state, sdfg, edge, storage, compute, counter)

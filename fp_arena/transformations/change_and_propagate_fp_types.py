@@ -10,6 +10,7 @@ from typing import Any, ClassVar
 import dace
 import dace.library
 from dace import subsets
+from dace.libraries.comm import nodes as comm
 from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes, type_inference
@@ -544,6 +545,40 @@ def _input_join(
     return fallback
 
 
+# MPI nodes that move elements between ranks without computing on them.
+MOVING_COMM_NODES = (
+    comm.Alltoall,
+    comm.Alltoallv,
+    comm.Allgather,
+    comm.Gather,
+    comm.Gatherv,
+    comm.BlockGather,
+    comm.Scatter,
+    comm.BlockScatter,
+    comm.Bcast,
+    comm.Send,
+    comm.Isend,
+    comm.Recv,
+    comm.Irecv,
+    comm.Redistribute,
+)
+
+
+# Whether *node* is an MPI node that only moves elements, all of one
+# floating-point type: it then moves the storage type as it is.
+def moves_one_fp_type(
+    state: dace.SDFGState, node: nodes.Node, sdfg: dace.SDFG
+) -> bool:
+    if not isinstance(node, MOVING_COMM_NODES):
+        return False
+    fp = [
+        sdfg.arrays[e.data.data].dtype
+        for e in state.all_edges(node)
+        if e.data.data is not None and _is_fp(sdfg.arrays[e.data.data].dtype)
+    ]
+    return all(_types_equal(dtype, fp[0]) for dtype in fp)
+
+
 # Whether a float value crosses one of *node*'s connectors as a pointer: the
 # tasklet then reads or writes a whole subset, which a scalar cast cannot mirror.
 def _has_bulk_fp_connector(
@@ -573,6 +608,8 @@ def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
             if isinstance(node, nodes.Tasklet) and not _has_bulk_fp_connector(
                 state, node, sdfg
             ):
+                continue
+            if moves_one_fp_type(state, node, sdfg):
                 continue
             touched = {
                 e.data.data for e in state.all_edges(node) if e.data.data is not None
