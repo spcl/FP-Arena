@@ -206,6 +206,40 @@ def _unify_views(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
                 uf.union((sid, viewed.data), (sid, node.data))
 
 
+# Merges the floating-point buffers that MPI messages connect. A message
+# carries one type from sender to receiver, so:
+# - the buffers of one node that only moves elements (an Alltoall's send and
+#   receive buffer) share a class;
+# - every point-to-point send and receive buffer of one original type shares a
+#   class across the whole program: on any rank, a receive takes the message a
+#   peer's send of the same code sent, and which send matches which receive is
+#   decided by tags and ranks at run time. A receive buffer has no producer in
+#   the dataflow graph, so without this it keeps its original type while the
+#   matching send buffer is lowered.
+def _unify_message_buffers(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
+    point_to_point: dict[dace.dtypes.typeclass, QKey] = {}
+    for sd in sdfgs:
+        sid = id(sd)
+        for state in sd.states():
+            for node in state.nodes():
+                if not isinstance(node, MOVING_COMM_NODES):
+                    continue
+                buffers = list(
+                    dict.fromkeys(
+                        e.data.data
+                        for e in state.all_edges(node)
+                        if e.data.data is not None
+                        and _is_fp(sd.arrays[e.data.data].dtype)
+                    )
+                )
+                for name in buffers:
+                    dtype = sd.arrays[name].dtype
+                    uf.union((sid, buffers[0]), (sid, name))
+                    if isinstance(node, POINT_TO_POINT_NODES):
+                        anchor = point_to_point.setdefault(dtype, (sid, name))
+                        uf.union(anchor, (sid, name))
+
+
 # Class membership and per-class original dtype.
 #
 # Returns:
@@ -228,7 +262,7 @@ def _class_types(
         if len(dtypes) > 1:
             names = ", ".join(f"{sd.name}.{name}" for sd, name in mem)
             raise ValueError(
-                f"Arrays sharing a NestedSDFG boundary or a view disagree on dtype: "
+                f"Arrays sharing a NestedSDFG boundary, a view or an MPI message disagree on dtype: "
                 f"{names} "
                 f"({sorted(t.to_string() for t in dtypes)})"
             )
@@ -563,6 +597,9 @@ MOVING_COMM_NODES = (
     comm.Irecv,
     comm.Redistribute,
 )
+
+# MPI nodes whose message is matched with a peer's node at run time.
+POINT_TO_POINT_NODES = (comm.Send, comm.Isend, comm.Recv, comm.Irecv)
 
 
 # Whether *node* is an MPI node that only moves elements, all of one
@@ -1747,9 +1784,11 @@ def change_and_propagate_fp_types(
                 if _is_fp(getattr(desc, "dtype", None)):
                     desc.dtype = strong_constant
 
-    # Unify the two sides of every NestedSDFG boundary, then resolve classes.
+    # Unify the two sides of every NestedSDFG boundary, views and MPI message
+    # buffers, then resolve classes.
     uf = _unify_nested_boundaries(sdfgs)
     _unify_views(sdfgs, uf)
+    _unify_message_buffers(sdfgs, uf)
     members, original_types = _class_types(sdfgs, uf)
 
     # Resolve pins (top-level array names) to classes.

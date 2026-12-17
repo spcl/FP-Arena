@@ -6,6 +6,7 @@ import re
 import dace
 import numpy as np
 import pytest
+from dace.libraries.comm.nodes import Irecv, Isend
 from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -2157,3 +2158,59 @@ if __name__ == "__main__":
     test_float16sr_end_to_end()
     test_mixed_storage_inputs_compute_in_fp64()
     print("All tests passed.")
+
+
+def _halo_exchange_sdfg() -> dace.SDFG:
+    """Pack A into a send buffer, Isend it, Irecv into a receive buffer, unpack into B (ICON's halo pattern)."""
+    sdfg = dace.SDFG("halo_exchange")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_array("send_buf", [4], dace.float64, transient=True)
+    sdfg.add_array("recv_buf", [4], dace.float64, transient=True)
+    for name in ("peer", "tag"):
+        sdfg.add_scalar(name, dace.int32)
+    sdfg.add_array("requests", [2], dace.dtypes.opaque("MPI_Request"), transient=True)
+    state = sdfg.add_state("exchange")
+    state.add_mapped_tasklet(
+        "pack",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]")},
+        "s = 2 * a",
+        {"s": dace.Memlet("send_buf[i]")},
+        external_edges=True,
+    )
+    send_buf = next(n for n in state.data_nodes() if n.data == "send_buf")
+    send = Isend("send")
+    recv = Irecv("recv")
+    state.add_edge(send_buf, None, send, "_buffer", dace.Memlet("send_buf[0:4]"))
+    for node, (dest, tag) in ((send, ("_dest", "_tag")), (recv, ("_src", "_tag"))):
+        state.add_edge(state.add_read("peer"), None, node, dest, dace.Memlet("peer[0]"))
+        state.add_edge(state.add_read("tag"), None, node, tag, dace.Memlet("tag[0]"))
+    state.add_edge(send, "_request", state.add_write("requests"), None, dace.Memlet("requests[0]"))
+    state.add_edge(recv, "_request", state.add_write("requests"), None, dace.Memlet("requests[1]"))
+    recv_buf = state.add_write("recv_buf")
+    state.add_edge(recv, "_buffer", recv_buf, None, dace.Memlet("recv_buf[0:4]"))
+    unpack = sdfg.add_state_after(state, "unpack")
+    unpack.add_mapped_tasklet(
+        "unpack",
+        {"i": "0:4"},
+        {"r": dace.Memlet("recv_buf[i]")},
+        "b = r",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_receive_buffer_takes_the_type_of_the_matching_send() -> None:
+    """A peer sends what its send buffer holds, so the receive buffer must hold the same type.
+
+    The receive buffer has no producer in the dataflow graph (the Irecv writes it), so without merging it with
+    the send buffer it kept float64 while the send buffer became float32: the generated code sent MPI_FLOAT and
+    received MPI_DOUBLE (ICON solve_nh klon_fp32, ault job 940181).
+    """
+    sdfg = _halo_exchange_sdfg()
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    assert sdfg.arrays["send_buf"].dtype == dace.float32
+    assert sdfg.arrays["recv_buf"].dtype == dace.float32
+
