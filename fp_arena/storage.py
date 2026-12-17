@@ -202,7 +202,8 @@ def decode(
     if fmt.signed:
         out = out | np.where((s & u(fmt.sign_mask)) != 0, _F64_SIGN, u(0))
     values = out.view(np.float64)
-    return values.astype(fmt.compute_dtype if dtype is None else dtype)
+    decoded: np.ndarray = values.astype(fmt.compute_dtype if dtype is None else dtype)
+    return decoded
 
 
 def quantize(x: npt.ArrayLike, fmt: StorageFormat) -> np.ndarray:

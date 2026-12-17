@@ -162,7 +162,7 @@ def main() -> None:
     if bad:
         raise SystemExit("formats do not hold the data:\n" + "\n".join(bad))
     (HERE / "formats.json").write_text(json.dumps(out, indent=2) + "\n")
-    bits = sum(v["bits"] for v in out.values())
+    bits = sum(int(v["bits"]) for v in out.values())
     print(f"{'array':18} {'format':8} {'bits':>4}  {'below min_normal (input / ref)':>30}")
     for name, v in out.items():
         below = " / ".join(f"{100 * v[k]:.2f}%" for k in ("input_below_min_normal", "reference_below_min_normal")
