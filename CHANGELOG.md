@@ -2,6 +2,10 @@
 
 # Changelog
 
+## Unreleased
+
+- Match a packed grid's extents in DaCe's py_floor spelling too (dace-extended 1.2.0)
+
 ## 0.4.0 (2026-12-15)
 
 - Require dace-extended 1.1.7 (2cf2af6)

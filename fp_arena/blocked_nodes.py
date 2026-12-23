@@ -37,6 +37,8 @@ from fp_arena.environments import FPArenaBlocked
 def normalize_symbolic_expression(expression: Any) -> Any:
     """Normalize canonical DaCe floor spellings used by packed storage contracts."""
     expression = pystr_to_symbolic(str(expression)).replace(symbolic.__int_floor, symbolic.int_floor)
+    # dace-extended 1.2.0 reads `//` as Python's floor; on the nonnegative extents here both agree.
+    expression = expression.replace(symbolic.py_floor, symbolic.int_floor)
 
     def biased_floor_to_ceil(numerator: Any, factor: Any) -> Any:
         if factor.is_Integer and factor.is_positive:

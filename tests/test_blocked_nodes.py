@@ -17,6 +17,7 @@ from fp_arena.blocked import BlockedArrays
 from fp_arena.blocked import decode as reference_decode
 from fp_arena.blocked import encode as reference_encode
 from fp_arena.blocked import rescale as reference_rescale
+from fp_arena.blocked_nodes import symbolic_expressions_match
 from fp_arena.extensions import required_environments
 
 FORMAT_3D = fp_arena.blocked_float(tile=(2, 2, 2))
@@ -313,3 +314,12 @@ def test_rescale_node_on_gpu_matches_cpu_and_reference(proposed: bool) -> None:
     expected = reference_rescale(shrunk, scales=new_scales if proposed else None)
     np.testing.assert_array_equal(gpu["V"], expected.values)
     np.testing.assert_array_equal(gpu["S"], expected.scales)
+
+
+# Reproducer (never remove): dace-extended 1.2.0 prints `//` as py_floor, and the packed grid no longer matched its ceil.
+@pytest.mark.parametrize("floor", ["int_floor", "py_floor"])
+def test_a_biased_floor_matches_the_ceiling_in_either_floor_spelling(
+    floor: str,
+) -> None:
+    assert symbolic_expressions_match(f"{floor}(N + 3, 4)", "int_ceil(N, 4)")
+    assert not symbolic_expressions_match(f"{floor}(N + 2, 4)", "int_ceil(N, 4)")
