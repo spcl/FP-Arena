@@ -996,7 +996,7 @@ def run_search(
 
     def discard(folder: str | None) -> None:
         if folder is not None and not cfg.keep_builds:
-            removals.append(cleaner.submit(shutil.rmtree, folder))
+            removals.append(cleaner.submit(lambda: shutil.rmtree(folder)))
 
     # A graded candidate's library stays mapped in its grade worker (a C++ library is rarely unloadable), and NFS
     # refuses to remove a folder holding a mapped file. Graded folders wait here until their pool's workers exit:
@@ -1229,6 +1229,7 @@ def run_search(
                 job = grade_futs.pop(fut)
                 errors, perf = fut.result()
                 stats["graded"] += 1
+                assert job.build_folder is not None, "a graded job was compiled"
                 mapped.append(job.build_folder)
                 errors_cache[job.key] = errors
                 finish(job)
