@@ -17,17 +17,27 @@ from fp_arena.blocked import BlockedArrays
 from fp_arena.blocked import decode as reference_decode
 from fp_arena.blocked import encode as reference_encode
 from fp_arena.blocked import rescale as reference_rescale
+from fp_arena.blocked_nodes import symbolic_expressions_match
 from fp_arena.extensions import required_environments
 
 FORMAT_3D = fp_arena.blocked_float(tile=(2, 2, 2))
 
 
 def test_blocked_float_is_cached_and_round_trips_json_and_pickle() -> None:
-    dtype = fp_arena.blocked_float("int8", np.float32, [4, 2, 1], "power_of_two", "float32")
-    assert dtype is fp_arena.blocked_float(np.int8, "float32", (4, 2, 1), "power_of_two", np.float32)
-    assert dace.dtypes.json_to_typeclass(json.loads(json.dumps(dtype.to_json()))) is dtype
+    dtype = fp_arena.blocked_float(
+        "int8", np.float32, [4, 2, 1], "power_of_two", "float32"
+    )
+    assert dtype is fp_arena.blocked_float(
+        np.int8, "float32", (4, 2, 1), "power_of_two", np.float32
+    )
+    assert (
+        dace.dtypes.json_to_typeclass(json.loads(json.dumps(dtype.to_json()))) is dtype
+    )
     assert pickle.loads(pickle.dumps(dtype)) is dtype
-    assert dtype.scale_typeclass == dace.float32 and dtype.compute_typeclass == dace.float32
+    assert (
+        dtype.scale_typeclass == dace.float32
+        and dtype.compute_typeclass == dace.float32
+    )
     assert dtype.as_numpy_dtype() == np.int8 and dtype.bytes == 1
     assert dtype != fp_arena.blocked_float() and dtype != dace.int8
 
@@ -43,7 +53,9 @@ def test_blocked_float_refuses_bad_formats_and_arithmetic() -> None:
         dace.dtypes.result_type_of(FORMAT_3D, dace.float64)
 
 
-def blocked_sdfg(dtype: Any, name: str, shape: tuple[int, ...]) -> tuple[dace.SDFG, dace.SDFGState]:
+def blocked_sdfg(
+    dtype: Any, name: str, shape: tuple[int, ...]
+) -> tuple[dace.SDFG, dace.SDFGState]:
     """An SDFG with native ``A``, payload ``V``, scales ``S`` and status ``St`` of ``shape`` under ``dtype``."""
     rank = len(shape)
     tile = tuple(reversed(dtype.format.tile))[3 - rank :]
@@ -99,11 +111,15 @@ def test_rescale_node_matches_the_numpy_reference(proposed: bool) -> None:
     sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_rescale_{proposed}", (10,))
     if proposed:
         sdfg.add_array("P", [3], dace.float64)
-    fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (10,), "P" if proposed else None)
+    fp_arena.add_blocked_rescale(
+        state, dtype, ("V", "S", "St"), (10,), "P" if proposed else None
+    )
     native = np.linspace(-3.0, 3.0, 10)
     stored = reference_encode(native, dtype.format)
     # Shrink the stored values: a refit gives each tile a smaller scale and more precision
-    shrunk = BlockedArrays((stored.values // 8).astype(np.int8), stored.scales, (10,), dtype.format)
+    shrunk = BlockedArrays(
+        (stored.values // 8).astype(np.int8), stored.scales, (10,), dtype.format
+    )
     new_scales = stored.scales / 4
     values, scales = shrunk.values.copy(), shrunk.scales.copy()
     status = np.ones((3, 4), np.int32)
@@ -119,7 +135,11 @@ def test_nodes_serialize_and_refuse_mismatched_arrays() -> None:
     sdfg, state = blocked_sdfg(FORMAT_3D, "blocked_nodes_json", (4, 4, 4))
     fp_arena.add_blocked_rescale(state, FORMAT_3D, ("V", "S", "St"), (4, 4, 4))
     loaded = dace.SDFG.from_json(json.loads(json.dumps(sdfg.to_json())))
-    node = next(node for node in loaded.start_state.nodes() if isinstance(node, fp_arena.BlockedRescale))
+    node = next(
+        node
+        for node in loaded.start_state.nodes()
+        if isinstance(node, fp_arena.BlockedRescale)
+    )
     assert node.dtype is FORMAT_3D and tuple(node.logical_shape) == (4, 4, 4)
     assert "fp_arena.environments.FPArenaBlocked" in required_environments(sdfg)
 
@@ -131,13 +151,18 @@ def test_nodes_serialize_and_refuse_mismatched_arrays() -> None:
 
 
 def test_codec_calls_parse_and_print_as_cpp_calls() -> None:
-    expression = symbolic.pystr_to_symbolic("blocked_decode(v, s) + blocked_fit_scale_power_of_two(m)")
+    expression = symbolic.pystr_to_symbolic(
+        "blocked_decode(v, s) + blocked_fit_scale_power_of_two(m)"
+    )
     assert any(isinstance(term, fp_arena.blocked_decode) for term in expression.args)
     printed = symbolic.symstr(expression, cpp_mode=True)
     assert "fp_arena::blocked::decode(v, s)" in printed
     assert "fp_arena::blocked::fit_scale_power_of_two(m)" in printed
     assert str(expression) == "blocked_decode(v, s) + blocked_fit_scale_power_of_two(m)"
-    assert cppunparse.pyexpr2cpp("_p = blocked_encode(_x, _s)") == "auto _p = fp_arena::blocked::encode_value(_x, _s);"
+    assert (
+        cppunparse.pyexpr2cpp("_p = blocked_encode(_x, _s)")
+        == "auto _p = fp_arena::blocked::encode_value(_x, _s);"
+    )
 
 
 def test_python_tasklet_with_codec_calls_generates_and_runs() -> None:
@@ -155,7 +180,11 @@ def test_python_tasklet_with_codec_calls_generates_and_runs() -> None:
         "_p = blocked_encode(_x, _s)\n"
         "_st = blocked_encode_status(_x, _s)\n"
         "_d = blocked_decode(_p, _s)",
-        {"_p": dace.Memlet("P[i]"), "_st": dace.Memlet("St[i]"), "_d": dace.Memlet("D[i]")},
+        {
+            "_p": dace.Memlet("P[i]"),
+            "_st": dace.Memlet("St[i]"),
+            "_d": dace.Memlet("D[i]"),
+        },
         external_edges=True,
     )
     code = "\n".join(unit.clean_code for unit in sdfg.generate_code())
@@ -166,7 +195,9 @@ def test_python_tasklet_with_codec_calls_generates_and_runs() -> None:
     native = np.array([0.5, -1.25, 3.0, np.inf])
     payload, status, decoded = np.zeros(4, np.int8), np.zeros(4, np.int32), np.zeros(4)
     sdfg(X=native, M=np.array([3.0]), P=payload, St=status, D=decoded)
-    expected = reference_encode(native[:3], fp_arena.BlockedFormat(tile=(4, 1, 1)), scales=np.array([3.0 / 127]))
+    expected = reference_encode(
+        native[:3], fp_arena.BlockedFormat(tile=(4, 1, 1)), scales=np.array([3.0 / 127])
+    )
     np.testing.assert_array_equal(payload[:3], expected.values[0, :3])
     np.testing.assert_array_equal(decoded[:3], reference_decode(expected))
     np.testing.assert_array_equal(status, [0, 0, 0, 2])
@@ -209,16 +240,26 @@ def assert_same_arrays(cpu: dict[str, np.ndarray], gpu: dict[str, np.ndarray]) -
 def test_gpu_program_calls_the_codec_in_a_kernel() -> None:
     dtype = fp_arena.blocked_float(tile=(2, 1, 1))
     adders: dict[str, Callable[[dace.SDFGState], Any]] = {
-        "encode": lambda state: fp_arena.add_blocked_encode(state, dtype, "A", "V", "S", "St"),
-        "rescale": lambda state: fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (6,)),
-        "decode": lambda state: fp_arena.add_blocked_decode(state, dtype, "V", "S", "A"),
+        "encode": lambda state: fp_arena.add_blocked_encode(
+            state, dtype, "A", "V", "S", "St"
+        ),
+        "rescale": lambda state: fp_arena.add_blocked_rescale(
+            state, dtype, ("V", "S", "St"), (6,)
+        ),
+        "decode": lambda state: fp_arena.add_blocked_decode(
+            state, dtype, "V", "S", "A"
+        ),
     }
     for name, add in adders.items():
         sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_codegen_{name}", (6,))
         add(state)
         sdfg.apply_gpu_transformations()
         code = "\n".join(file.clean_code for file in sdfg.generate_code())
-        assert "__global__" in code and "fp_arena::blocked::" in code and "fp_arena/blocked_float.h" in code
+        assert (
+            "__global__" in code
+            and "fp_arena::blocked::" in code
+            and "fp_arena/blocked_float.h" in code
+        )
 
 
 @pytest.mark.gpu
@@ -227,9 +268,15 @@ def test_decode_node_on_gpu_matches_cpu_and_reference() -> None:
     stored = reference_encode(native, FORMAT_3D.format)
 
     def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
-        sdfg, state = blocked_sdfg(FORMAT_3D, f"blocked_nodes_decode_{suffix}", (5, 3, 4))
+        sdfg, state = blocked_sdfg(
+            FORMAT_3D, f"blocked_nodes_decode_{suffix}", (5, 3, 4)
+        )
         fp_arena.add_blocked_decode(state, FORMAT_3D, "V", "S", "A")
-        return sdfg, {"V": stored.values.copy(), "S": stored.scales.copy(), "A": np.zeros((5, 3, 4))}
+        return sdfg, {
+            "V": stored.values.copy(),
+            "S": stored.scales.copy(),
+            "A": np.zeros((5, 3, 4)),
+        }
 
     cpu, gpu = gpu_copy(build)
     assert_same_arrays(cpu, gpu)
@@ -241,7 +288,9 @@ def test_encode_node_on_gpu_matches_cpu_and_reference() -> None:
     native = np.random.default_rng(0).normal(size=(5, 3, 4)) * np.logspace(-3, 3, 4)
 
     def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
-        sdfg, state = blocked_sdfg(FORMAT_3D, f"blocked_nodes_encode_{suffix}", (5, 3, 4))
+        sdfg, state = blocked_sdfg(
+            FORMAT_3D, f"blocked_nodes_encode_{suffix}", (5, 3, 4)
+        )
         fp_arena.add_blocked_encode(state, FORMAT_3D, "A", "V", "S", "St")
         return sdfg, {
             "A": native.copy(),
@@ -290,11 +339,15 @@ def test_failed_encode_tile_on_gpu_publishes_nothing_and_status_raises() -> None
 def test_rescale_node_on_gpu_matches_cpu_and_reference(proposed: bool) -> None:
     dtype = fp_arena.blocked_float(tile=(4, 1, 1), policy="power_of_two")
     stored = reference_encode(np.linspace(-3.0, 3.0, 10), dtype.format)
-    shrunk = BlockedArrays((stored.values // 8).astype(np.int8), stored.scales, (10,), dtype.format)
+    shrunk = BlockedArrays(
+        (stored.values // 8).astype(np.int8), stored.scales, (10,), dtype.format
+    )
     new_scales = stored.scales / 4
 
     def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
-        sdfg, state = blocked_sdfg(dtype, f"blocked_nodes_rescale_{proposed}_{suffix}", (10,))
+        sdfg, state = blocked_sdfg(
+            dtype, f"blocked_nodes_rescale_{proposed}_{suffix}", (10,)
+        )
         arguments = {
             "A": np.zeros(10),
             "V": shrunk.values.copy(),
@@ -304,7 +357,9 @@ def test_rescale_node_on_gpu_matches_cpu_and_reference(proposed: bool) -> None:
         if proposed:
             sdfg.add_array("P", [3], dace.float64)
             arguments["P"] = new_scales.copy()
-        fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (10,), "P" if proposed else None)
+        fp_arena.add_blocked_rescale(
+            state, dtype, ("V", "S", "St"), (10,), "P" if proposed else None
+        )
         return sdfg, arguments
 
     cpu, gpu = gpu_copy(build)
@@ -313,3 +368,12 @@ def test_rescale_node_on_gpu_matches_cpu_and_reference(proposed: bool) -> None:
     expected = reference_rescale(shrunk, scales=new_scales if proposed else None)
     np.testing.assert_array_equal(gpu["V"], expected.values)
     np.testing.assert_array_equal(gpu["S"], expected.scales)
+
+
+# Reproducer (never remove): dace-extended 1.2.0 prints `//` as py_floor, and the packed grid no longer matched its ceil.
+@pytest.mark.parametrize("floor", ["int_floor", "py_floor"])
+def test_a_biased_floor_matches_the_ceiling_in_either_floor_spelling(
+    floor: str,
+) -> None:
+    assert symbolic_expressions_match(f"{floor}(N + 3, 4)", "int_ceil(N, 4)")
+    assert not symbolic_expressions_match(f"{floor}(N + 2, 4)", "int_ceil(N, 4)")

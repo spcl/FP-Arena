@@ -36,7 +36,11 @@ from fp_arena.environments import FPArenaBlocked
 
 def normalize_symbolic_expression(expression: Any) -> Any:
     """Normalize canonical DaCe floor spellings used by packed storage contracts."""
-    expression = pystr_to_symbolic(str(expression)).replace(symbolic.__int_floor, symbolic.int_floor)
+    expression = pystr_to_symbolic(str(expression)).replace(
+        symbolic.__int_floor, symbolic.int_floor
+    )
+    # DaCe 2.0.0b4 and dace-extended 1.2.0 read `//` as Python's floor; on the nonnegative extents here both agree.
+    expression = expression.replace(symbolic.py_floor, symbolic.int_floor)
 
     def biased_floor_to_ceil(numerator: Any, factor: Any) -> Any:
         if factor.is_Integer and factor.is_positive:
@@ -49,14 +53,20 @@ def normalize_symbolic_expression(expression: Any) -> Any:
 
 
 def symbolic_expressions_match(left: Any, right: Any) -> bool:
-    return symbolic.equal(normalize_symbolic_expression(left), normalize_symbolic_expression(right)) is True
+    return (
+        symbolic.equal(
+            normalize_symbolic_expression(left), normalize_symbolic_expression(right)
+        )
+        is True
+    )
 
 
 def symbolic_dimensions_match(actual: Iterable[Any], expected: Iterable[Any]) -> bool:
     actual_dimensions = tuple(actual)
     expected_dimensions = tuple(expected)
     return len(actual_dimensions) == len(expected_dimensions) and all(
-        symbolic_expressions_match(left, right) for left, right in zip(actual_dimensions, expected_dimensions)
+        symbolic_expressions_match(left, right)
+        for left, right in zip(actual_dimensions, expected_dimensions)
     )
 
 
@@ -64,8 +74,13 @@ def logical_tile(tile: Iterable[int], rank: int) -> tuple[int, ...]:
     return tuple(reversed(tuple(tile)))[3 - rank :]
 
 
-def symbolic_ceil_grid(shape: Iterable[str], tile: Iterable[int], rank: int) -> tuple[str, ...]:
-    return tuple(f"int_ceil({extent}, {extent_tile})" for extent, extent_tile in zip(shape, logical_tile(tile, rank)))
+def symbolic_ceil_grid(
+    shape: Iterable[str], tile: Iterable[int], rank: int
+) -> tuple[str, ...]:
+    return tuple(
+        f"int_ceil({extent}, {extent_tile})"
+        for extent, extent_tile in zip(shape, logical_tile(tile, rank))
+    )
 
 
 def array_memlet(sdfg: dace.SDFG, name: str) -> dace.Memlet:
@@ -89,7 +104,9 @@ def add_map_read(
     entry.add_in_connector(f"IN_{tag}")
     entry.add_out_connector(f"OUT_{tag}")
     state.add_edge(access, None, entry, f"IN_{tag}", array_memlet(sdfg, name))
-    state.add_edge(entry, f"OUT_{tag}", destination, connector, dace.Memlet(expr=scalar))
+    state.add_edge(
+        entry, f"OUT_{tag}", destination, connector, dace.Memlet(expr=scalar)
+    )
 
 
 def add_map_write(
@@ -104,12 +121,24 @@ def add_map_write(
 ) -> None:
     access = state.add_write(name)
     if exit_node is None:
-        state.add_edge(source, connector, access, None, dace.Memlet(expr=expression, dynamic=dynamic))
+        state.add_edge(
+            source,
+            connector,
+            access,
+            None,
+            dace.Memlet(expr=expression, dynamic=dynamic),
+        )
         return
     tag = f"fp_{connector}_{len(exit_node.in_connectors)}"
     exit_node.add_in_connector(f"IN_{tag}")
     exit_node.add_out_connector(f"OUT_{tag}")
-    state.add_edge(source, connector, exit_node, f"IN_{tag}", dace.Memlet(expr=expression, dynamic=dynamic))
+    state.add_edge(
+        source,
+        connector,
+        exit_node,
+        f"IN_{tag}",
+        dace.Memlet(expr=expression, dynamic=dynamic),
+    )
     state.add_edge(exit_node, f"OUT_{tag}", access, None, array_memlet(sdfg, name))
 
 
@@ -117,14 +146,23 @@ def native_flat_index(logical_shape: Sequence[str], parameters: list[str]) -> st
     terms = []
     for dimension, parameter in enumerate(parameters):
         factors = [f"({extent})" for extent in logical_shape[dimension + 1 :]]
-        terms.append("*".join([f"({parameter})", *factors]) if factors else f"({parameter})")
+        terms.append(
+            "*".join([f"({parameter})", *factors]) if factors else f"({parameter})"
+        )
     return " + ".join(terms)
 
 
-def physical_indices(tile: tuple[int, int, int], parameters: list[str]) -> tuple[list[str], list[str]]:
+def physical_indices(
+    tile: tuple[int, int, int], parameters: list[str]
+) -> tuple[list[str], list[str]]:
     extents = logical_tile(tile, len(parameters))
-    blocks = [f"int_floor({parameter}, {extent})" for parameter, extent in zip(parameters, extents)]
-    within = [f"({parameter}) % {extent}" for parameter, extent in zip(parameters, extents)]
+    blocks = [
+        f"int_floor({parameter}, {extent})"
+        for parameter, extent in zip(parameters, extents)
+    ]
+    within = [
+        f"({parameter}) % {extent}" for parameter, extent in zip(parameters, extents)
+    ]
     return blocks, within
 
 
@@ -132,7 +170,9 @@ def lane_declarations(rank: int, tile: tuple[int, int, int]) -> list[str]:
     x, y, _ = tile
     lines = [f"const std::int64_t fp_lane_{rank - 1} = fp_offset % {x};"]
     if rank >= 2:
-        lines.append(f"const std::int64_t fp_lane_{rank - 2} = (fp_offset / {x}) % {y};")
+        lines.append(
+            f"const std::int64_t fp_lane_{rank - 2} = (fp_offset / {x}) % {y};"
+        )
     if rank == 3:
         lines.append(f"const std::int64_t fp_lane_0 = fp_offset / {x * y};")
     return lines
@@ -144,8 +184,14 @@ def lane_geometry(
     rank = len(blocks)
     extents = logical_tile(tile, rank)
     lanes = [f"fp_lane_{dimension}" for dimension in range(rank)]
-    logical = [f"({blocks[dimension]} * {extents[dimension]} + {lanes[dimension]})" for dimension in range(rank)]
-    valid = " && ".join(f"{logical[dimension]} < {logical_shape[dimension]}" for dimension in range(rank))
+    logical = [
+        f"({blocks[dimension]} * {extents[dimension]} + {lanes[dimension]})"
+        for dimension in range(rank)
+    ]
+    valid = " && ".join(
+        f"{logical[dimension]} < {logical_shape[dimension]}"
+        for dimension in range(rank)
+    )
     return lanes, logical, valid
 
 
@@ -158,10 +204,14 @@ def fit_scale_call(dtype: BlockedFloat, maximum: str) -> str:
 
 
 def decode_code(dtype: BlockedFloat) -> str:
-    return f"_decoded = fp_arena::blocked::decode<{dtype.compute_ctype}>(_data, _scale);"
+    return (
+        f"_decoded = fp_arena::blocked::decode<{dtype.compute_ctype}>(_data, _scale);"
+    )
 
 
-def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str]) -> str:
+def encode_code(
+    dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str]
+) -> str:
     """One tile of a checked encode: fit the scale, check every lane, commit only if all are ok."""
     compute = dtype.compute_ctype
     tile = dtype.format.tile
@@ -220,7 +270,9 @@ def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[
     return "\n".join(lines)
 
 
-def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str], proposed: bool) -> str:
+def rescale_code(
+    dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str], proposed: bool
+) -> str:
     """One tile of a checked rescale: decode, refit (or take the proposed scale), commit only if all lanes fit."""
     compute = dtype.compute_ctype
     scale = dtype.scale_ctype
@@ -310,7 +362,9 @@ def build_decode_map(
     values, scales, output = names
     rank = len(logical_shape)
     parameters = [f"fp_out_{dimension}" for dimension in range(rank)]
-    ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, logical_shape)}
+    ranges = {
+        parameter: f"0:{extent}" for parameter, extent in zip(parameters, logical_shape)
+    }
     blocks, within = physical_indices(dtype.format.tile, parameters)
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
@@ -320,9 +374,27 @@ def build_decode_map(
         decode_code(dtype),
         language=dace.Language.CPP,
     )
-    add_map_read(sdfg, state, entry, values, f"{values}[{', '.join(blocks + within)}]", codec, "_data")
-    add_map_read(sdfg, state, entry, scales, f"{scales}[{', '.join(blocks)}]", codec, "_scale")
-    add_map_write(sdfg, state, exit_node, output, f"{output}[{', '.join(parameters)}]", codec, "_decoded")
+    add_map_read(
+        sdfg,
+        state,
+        entry,
+        values,
+        f"{values}[{', '.join(blocks + within)}]",
+        codec,
+        "_data",
+    )
+    add_map_read(
+        sdfg, state, entry, scales, f"{scales}[{', '.join(blocks)}]", codec, "_scale"
+    )
+    add_map_write(
+        sdfg,
+        state,
+        exit_node,
+        output,
+        f"{output}[{', '.join(parameters)}]",
+        codec,
+        "_decoded",
+    )
 
 
 def build_encode_map(
@@ -338,12 +410,19 @@ def build_encode_map(
     source, values, scales, status = names
     rank = len(logical_shape)
     parameters = [f"fp_block_{dimension}" for dimension in range(rank)]
-    ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, block_grid)}
-    tile_suffix = ", ".join(f"0:{extent}" for extent in logical_tile(dtype.format.tile, rank))
+    ranges = {
+        parameter: f"0:{extent}" for parameter, extent in zip(parameters, block_grid)
+    }
+    tile_suffix = ", ".join(
+        f"0:{extent}" for extent in logical_tile(dtype.format.tile, rank)
+    )
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
         label,
-        {"_input": dace.pointer(dtype.compute_typeclass), "_prior_scale": dtype.scale_typeclass},
+        {
+            "_input": dace.pointer(dtype.compute_typeclass),
+            "_prior_scale": dtype.scale_typeclass,
+        },
         {
             "_payload": dace.pointer(dace.int8),
             "_new_scale": dtype.scale_typeclass,
@@ -354,13 +433,35 @@ def build_encode_map(
     )
     entry.add_in_connector("IN_fp_input")
     entry.add_out_connector("OUT_fp_input")
-    state.add_edge(state.add_read(source), None, entry, "IN_fp_input", array_memlet(sdfg, source))
+    state.add_edge(
+        state.add_read(source), None, entry, "IN_fp_input", array_memlet(sdfg, source)
+    )
     state.add_edge(entry, "OUT_fp_input", codec, "_input", array_memlet(sdfg, source))
     blocks = ", ".join(parameters)
-    add_map_write(sdfg, state, exit_node, values, f"{values}[{blocks}, {tile_suffix}]", codec, "_payload")
-    add_map_read(sdfg, state, entry, scales, f"{scales}[{blocks}]", codec, "_prior_scale")
-    add_map_write(sdfg, state, exit_node, scales, f"{scales}[{blocks}]", codec, "_new_scale")
-    add_map_write(sdfg, state, exit_node, status, f"{status}[{blocks}, {tile_suffix}]", codec, "_lane_status")
+    add_map_write(
+        sdfg,
+        state,
+        exit_node,
+        values,
+        f"{values}[{blocks}, {tile_suffix}]",
+        codec,
+        "_payload",
+    )
+    add_map_read(
+        sdfg, state, entry, scales, f"{scales}[{blocks}]", codec, "_prior_scale"
+    )
+    add_map_write(
+        sdfg, state, exit_node, scales, f"{scales}[{blocks}]", codec, "_new_scale"
+    )
+    add_map_write(
+        sdfg,
+        state,
+        exit_node,
+        status,
+        f"{status}[{blocks}, {tile_suffix}]",
+        codec,
+        "_lane_status",
+    )
 
 
 def build_rescale_map(
@@ -377,12 +478,17 @@ def build_rescale_map(
     rank = len(logical_shape)
     blocks = [f"fp_rescale_block_{dimension}" for dimension in range(rank)]
     ranges = {parameter: f"0:{extent}" for parameter, extent in zip(blocks, block_grid)}
-    suffix = ", ".join(f"0:{extent}" for extent in logical_tile(dtype.format.tile, rank))
+    suffix = ", ".join(
+        f"0:{extent}" for extent in logical_tile(dtype.format.tile, rank)
+    )
     values_expression = f"{values}[{', '.join(blocks)}, {suffix}]"
     scale_expression = f"{scales}[{', '.join(blocks)}]"
     status_expression = f"{status}[{', '.join(blocks)}, {suffix}]"
     entry, exit_node = state.add_map(f"{label}_map", ranges)
-    inputs: dict[str, Any] = {"_old_values": dace.pointer(dace.int8), "_old_scale": dtype.scale_typeclass}
+    inputs: dict[str, Any] = {
+        "_old_values": dace.pointer(dace.int8),
+        "_old_scale": dtype.scale_typeclass,
+    }
     if proposed is not None:
         inputs["_proposed_scale"] = dtype.scale_typeclass
     codec = state.add_tasklet(
@@ -399,47 +505,81 @@ def build_rescale_map(
     add_map_read(sdfg, state, entry, values, values_expression, codec, "_old_values")
     add_map_read(sdfg, state, entry, scales, scale_expression, codec, "_old_scale")
     if proposed is not None:
-        add_map_read(sdfg, state, entry, proposed, f"{proposed}[{', '.join(blocks)}]", codec, "_proposed_scale")
+        add_map_read(
+            sdfg,
+            state,
+            entry,
+            proposed,
+            f"{proposed}[{', '.join(blocks)}]",
+            codec,
+            "_proposed_scale",
+        )
     add_map_write(sdfg, state, exit_node, values, values_expression, codec, "_payload")
     add_map_write(sdfg, state, exit_node, scales, scale_expression, codec, "_new_scale")
-    add_map_write(sdfg, state, exit_node, status, status_expression, codec, "_lane_status")
+    add_map_write(
+        sdfg, state, exit_node, status, status_expression, codec, "_lane_status"
+    )
 
 
-def connector_descriptor(node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG, connector: str) -> Any:
+def connector_descriptor(
+    node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG, connector: str
+) -> Any:
     """The whole outer array on ``connector``; a partial memlet is refused."""
     inputs = [edge for edge in state.in_edges(node) if edge.dst_conn == connector]
     outputs = [edge for edge in state.out_edges(node) if edge.src_conn == connector]
     edges = inputs or outputs
     if len(edges) != 1 or edges[0].data.data is None:
-        raise ValueError(f"{type(node).__name__} {node.label!r}: connector {connector!r} needs exactly one memlet")
+        raise ValueError(
+            f"{type(node).__name__} {node.label!r}: connector {connector!r} needs exactly one memlet"
+        )
     edge = edges[0]
     descriptor = sdfg.arrays[edge.data.data]
-    if edge.data.subset is None or not symbolic_dimensions_match(
-        edge.data.subset.size(), descriptor.shape
-    ) or any(begin != 0 for begin, _, _ in edge.data.subset):
-        raise ValueError(f"{type(node).__name__} {node.label!r}: connector {connector!r} must cover the whole array")
+    if (
+        edge.data.subset is None
+        or not symbolic_dimensions_match(edge.data.subset.size(), descriptor.shape)
+        or any(begin != 0 for begin, _, _ in edge.data.subset)
+    ):
+        raise ValueError(
+            f"{type(node).__name__} {node.label!r}: connector {connector!r} must cover the whole array"
+        )
     return descriptor
 
 
-def check_pair(node: nodes.LibraryNode, dtype: BlockedFloat, values: Any, scales: Any, logical_shape: Sequence[Any]) -> None:
+def check_pair(
+    node: nodes.LibraryNode,
+    dtype: BlockedFloat,
+    values: Any,
+    scales: Any,
+    logical_shape: Sequence[Any],
+) -> None:
     """Refuse a values/scales pair whose dtypes or shapes disagree with ``dtype`` and ``logical_shape``."""
     name = f"{type(node).__name__} {node.label!r}"
     rank = len(logical_shape)
     if not 1 <= rank <= 3:
         raise ValueError(f"{name}: logical rank must be 1, 2 or 3, got {rank}")
     if values.dtype not in (dace.int8, dtype):
-        raise ValueError(f"{name}: values dtype must be int8 or {dtype.typename}, got {values.dtype}")
+        raise ValueError(
+            f"{name}: values dtype must be int8 or {dtype.typename}, got {values.dtype}"
+        )
     if scales.dtype != dtype.scale_typeclass:
-        raise ValueError(f"{name}: scales dtype must be {dtype.scale_typeclass}, got {scales.dtype}")
-    grid = symbolic_ceil_grid([str(extent) for extent in logical_shape], dtype.format.tile, rank)
+        raise ValueError(
+            f"{name}: scales dtype must be {dtype.scale_typeclass}, got {scales.dtype}"
+        )
+    grid = symbolic_ceil_grid(
+        [str(extent) for extent in logical_shape], dtype.format.tile, rank
+    )
     expected_values = [*grid, *logical_tile(dtype.format.tile, rank)]
     if not symbolic_dimensions_match(values.shape, expected_values):
-        raise ValueError(f"{name}: values shape {tuple(values.shape)} is not {tuple(expected_values)}")
+        raise ValueError(
+            f"{name}: values shape {tuple(values.shape)} is not {tuple(expected_values)}"
+        )
     if not symbolic_dimensions_match(scales.shape, grid):
         raise ValueError(f"{name}: scales shape {tuple(scales.shape)} is not {grid}")
 
 
-def nested_sdfg(node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
+def nested_sdfg(
+    node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG
+) -> dace.SDFG:
     """A new SDFG holding one non-transient copy of every connected outer array, named by its connector.
 
     It declares every symbol of those shapes and of ``node.free_symbols`` with the parent's type.
@@ -448,11 +588,22 @@ def nested_sdfg(node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG)
     descriptors = {}
     for connector in [*node.in_connectors, *node.out_connectors]:
         if connector not in descriptors:
-            descriptors[connector] = copy.deepcopy(connector_descriptor(node, state, sdfg, connector))
-    symbols = [*node.free_symbols, *(symbol for descriptor in descriptors.values() for symbol in descriptor.free_symbols)]
+            descriptors[connector] = copy.deepcopy(
+                connector_descriptor(node, state, sdfg, connector)
+            )
+    symbols = [
+        *node.free_symbols,
+        *(
+            symbol
+            for descriptor in descriptors.values()
+            for symbol in descriptor.free_symbols
+        ),
+    ]
     for name in sorted({str(symbol) for symbol in symbols}):
         if name not in sdfg.symbols:
-            raise ValueError(f"{type(node).__name__} {node.label!r}: symbol {name!r} is not declared in the SDFG")
+            raise ValueError(
+                f"{type(node).__name__} {node.label!r}: symbol {name!r} is not declared in the SDFG"
+            )
         nested.add_symbol(name, sdfg.symbols[name])
     for connector, descriptor in descriptors.items():
         descriptor.transient = False
@@ -471,12 +622,24 @@ class ExpandBlockedDecodePure(ExpandTransformation):
     environments: list[type] = [FPArenaBlocked]
 
     @staticmethod
-    def expansion(node: BlockedDecode, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG, **kwargs: Any) -> dace.SDFG:
+    def expansion(
+        node: BlockedDecode,
+        parent_state: dace.SDFGState,
+        parent_sdfg: dace.SDFG,
+        **kwargs: Any,
+    ) -> dace.SDFG:
         node.validate(parent_sdfg, parent_state)
         sdfg = nested_sdfg(node, parent_state, parent_sdfg)
         state = sdfg.add_state(f"{node.label}_state")
         logical_shape = shape_strings(sdfg.arrays["_out"].shape)
-        build_decode_map(sdfg, state, node.dtype, ("_values", "_scales", "_out"), logical_shape, node.label)
+        build_decode_map(
+            sdfg,
+            state,
+            node.dtype,
+            ("_values", "_scales", "_out"),
+            logical_shape,
+            node.label,
+        )
         return sdfg
 
 
@@ -487,14 +650,21 @@ class ExpandBlockedEncodePure(ExpandTransformation):
     environments: list[type] = [FPArenaBlocked]
 
     @staticmethod
-    def expansion(node: BlockedEncode, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG, **kwargs: Any) -> dace.SDFG:
+    def expansion(
+        node: BlockedEncode,
+        parent_state: dace.SDFGState,
+        parent_sdfg: dace.SDFG,
+        **kwargs: Any,
+    ) -> dace.SDFG:
         node.validate(parent_sdfg, parent_state)
         sdfg = nested_sdfg(node, parent_state, parent_sdfg)
         state = sdfg.add_state(f"{node.label}_state")
         logical_shape = shape_strings(sdfg.arrays["_in"].shape)
         block_grid = shape_strings(sdfg.arrays["_scales"].shape)
         names = ("_in", "_values", "_scales", "_status")
-        build_encode_map(sdfg, state, node.dtype, names, logical_shape, block_grid, node.label)
+        build_encode_map(
+            sdfg, state, node.dtype, names, logical_shape, block_grid, node.label
+        )
         return sdfg
 
 
@@ -506,7 +676,10 @@ class ExpandBlockedRescalePure(ExpandTransformation):
 
     @staticmethod
     def expansion(
-        node: BlockedRescale, parent_state: dace.SDFGState, parent_sdfg: dace.SDFG, **kwargs: Any
+        node: BlockedRescale,
+        parent_state: dace.SDFGState,
+        parent_sdfg: dace.SDFG,
+        **kwargs: Any,
     ) -> dace.SDFG:
         node.validate(parent_sdfg, parent_state)
         sdfg = nested_sdfg(node, parent_state, parent_sdfg)
@@ -514,13 +687,23 @@ class ExpandBlockedRescalePure(ExpandTransformation):
         proposed = "_proposed" if "_proposed" in node.in_connectors else None
         names = ("_values", "_scales", "_status", proposed)
         block_grid = shape_strings(sdfg.arrays["_scales"].shape)
-        build_rescale_map(sdfg, state, node.dtype, names, shape_strings(node.logical_shape), block_grid, node.label)
+        build_rescale_map(
+            sdfg,
+            state,
+            node.dtype,
+            names,
+            shape_strings(node.logical_shape),
+            block_grid,
+            node.label,
+        )
         return sdfg
 
 
 def checked_dtype(node: nodes.LibraryNode) -> BlockedFloat:
     if not isinstance(node.dtype, BlockedFloat):
-        raise ValueError(f"{type(node).__name__} {node.label!r}: dtype must be a blocked_float(...), got {node.dtype!r}")
+        raise ValueError(
+            f"{type(node).__name__} {node.label!r}: dtype must be a blocked_float(...), got {node.dtype!r}"
+        )
     return node.dtype
 
 
@@ -531,17 +714,25 @@ class BlockedDecode(nodes.LibraryNode):
     implementations = {"pure": ExpandBlockedDecodePure}
     default_implementation = "pure"
 
-    dtype = properties.TypeClassProperty(default=None, allow_none=True, desc="The blocked_float format")
+    dtype = properties.TypeClassProperty(
+        default=None, allow_none=True, desc="The blocked_float format"
+    )
 
-    def __init__(self, name: str, dtype: BlockedFloat | None = None, **kwargs: Any) -> None:
-        super().__init__(name, inputs={"_values", "_scales"}, outputs={"_out"}, **kwargs)
+    def __init__(
+        self, name: str, dtype: BlockedFloat | None = None, **kwargs: Any
+    ) -> None:
+        super().__init__(
+            name, inputs={"_values", "_scales"}, outputs={"_out"}, **kwargs
+        )
         self.dtype = dtype
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
         dtype = checked_dtype(self)
         output = connector_descriptor(self, state, sdfg, "_out")
         if output.dtype != dtype.compute_typeclass:
-            raise ValueError(f"BlockedDecode {self.label!r}: _out dtype must be {dtype.compute_typeclass}")
+            raise ValueError(
+                f"BlockedDecode {self.label!r}: _out dtype must be {dtype.compute_typeclass}"
+            )
         values = connector_descriptor(self, state, sdfg, "_values")
         scales = connector_descriptor(self, state, sdfg, "_scales")
         check_pair(self, dtype, values, scales, output.shape)
@@ -554,19 +745,33 @@ class BlockedEncode(nodes.LibraryNode):
     implementations = {"pure": ExpandBlockedEncodePure}
     default_implementation = "pure"
 
-    dtype = properties.TypeClassProperty(default=None, allow_none=True, desc="The blocked_float format")
+    dtype = properties.TypeClassProperty(
+        default=None, allow_none=True, desc="The blocked_float format"
+    )
 
-    def __init__(self, name: str, dtype: BlockedFloat | None = None, **kwargs: Any) -> None:
-        super().__init__(name, inputs={"_in"}, outputs={"_values", "_scales", "_status"}, **kwargs)
+    def __init__(
+        self, name: str, dtype: BlockedFloat | None = None, **kwargs: Any
+    ) -> None:
+        super().__init__(
+            name, inputs={"_in"}, outputs={"_values", "_scales", "_status"}, **kwargs
+        )
         self.dtype = dtype
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
         dtype = checked_dtype(self)
         source = connector_descriptor(self, state, sdfg, "_in")
         if source.dtype != dtype.compute_typeclass:
-            raise ValueError(f"BlockedEncode {self.label!r}: _in dtype must be {dtype.compute_typeclass}")
+            raise ValueError(
+                f"BlockedEncode {self.label!r}: _in dtype must be {dtype.compute_typeclass}"
+            )
         values = connector_descriptor(self, state, sdfg, "_values")
-        check_pair(self, dtype, values, connector_descriptor(self, state, sdfg, "_scales"), source.shape)
+        check_pair(
+            self,
+            dtype,
+            values,
+            connector_descriptor(self, state, sdfg, "_scales"),
+            source.shape,
+        )
         check_status(self, connector_descriptor(self, state, sdfg, "_status"), values)
 
 
@@ -580,8 +785,12 @@ class BlockedRescale(nodes.LibraryNode):
     implementations = {"pure": ExpandBlockedRescalePure}
     default_implementation = "pure"
 
-    dtype = properties.TypeClassProperty(default=None, allow_none=True, desc="The blocked_float format")
-    logical_shape = properties.ShapeProperty(default=(), desc="Logical (native) shape of the array")
+    dtype = properties.TypeClassProperty(
+        default=None, allow_none=True, desc="The blocked_float format"
+    )
+    logical_shape = properties.ShapeProperty(
+        default=(), desc="Logical (native) shape of the array"
+    )
 
     def __init__(
         self,
@@ -591,10 +800,16 @@ class BlockedRescale(nodes.LibraryNode):
         proposed: bool = False,
         **kwargs: Any,
     ) -> None:
-        inputs = {"_values", "_scales", "_proposed"} if proposed else {"_values", "_scales"}
-        super().__init__(name, inputs=inputs, outputs={"_values", "_scales", "_status"}, **kwargs)
+        inputs = (
+            {"_values", "_scales", "_proposed"} if proposed else {"_values", "_scales"}
+        )
+        super().__init__(
+            name, inputs=inputs, outputs={"_values", "_scales", "_status"}, **kwargs
+        )
         self.dtype = dtype
-        self.logical_shape = tuple(pystr_to_symbolic(str(extent)) for extent in logical_shape)
+        self.logical_shape = tuple(
+            pystr_to_symbolic(str(extent)) for extent in logical_shape
+        )
 
     @property
     def free_symbols(self) -> set[str]:
@@ -611,25 +826,44 @@ class BlockedRescale(nodes.LibraryNode):
         check_status(self, connector_descriptor(self, state, sdfg, "_status"), values)
         if "_proposed" in self.in_connectors:
             proposed = connector_descriptor(self, state, sdfg, "_proposed")
-            if proposed.dtype != scales.dtype or not symbolic_dimensions_match(proposed.shape, scales.shape):
-                raise ValueError(f"BlockedRescale {self.label!r}: _proposed must match the scales dtype and shape")
+            if proposed.dtype != scales.dtype or not symbolic_dimensions_match(
+                proposed.shape, scales.shape
+            ):
+                raise ValueError(
+                    f"BlockedRescale {self.label!r}: _proposed must match the scales dtype and shape"
+                )
 
 
 def check_status(node: nodes.LibraryNode, status: Any, values: Any) -> None:
-    if status.dtype != dace.int32 or not symbolic_dimensions_match(status.shape, values.shape):
-        raise ValueError(f"{type(node).__name__} {node.label!r}: _status must be int32 with the values shape")
+    if status.dtype != dace.int32 or not symbolic_dimensions_match(
+        status.shape, values.shape
+    ):
+        raise ValueError(
+            f"{type(node).__name__} {node.label!r}: _status must be int32 with the values shape"
+        )
 
 
 def add_blocked_decode(
-    state: dace.SDFGState, dtype: BlockedFloat, values: str, scales: str, output: str, label: str = "blocked_decode"
+    state: dace.SDFGState,
+    dtype: BlockedFloat,
+    values: str,
+    scales: str,
+    output: str,
+    label: str = "blocked_decode",
 ) -> BlockedDecode:
     """Add ``output = decode(values, scales)`` as a :class:`BlockedDecode` over whole arrays."""
     sdfg = state.sdfg
     node = BlockedDecode(label, dtype)
     state.add_node(node)
-    state.add_edge(state.add_read(values), None, node, "_values", array_memlet(sdfg, values))
-    state.add_edge(state.add_read(scales), None, node, "_scales", array_memlet(sdfg, scales))
-    state.add_edge(node, "_out", state.add_write(output), None, array_memlet(sdfg, output))
+    state.add_edge(
+        state.add_read(values), None, node, "_values", array_memlet(sdfg, values)
+    )
+    state.add_edge(
+        state.add_read(scales), None, node, "_scales", array_memlet(sdfg, scales)
+    )
+    state.add_edge(
+        node, "_out", state.add_write(output), None, array_memlet(sdfg, output)
+    )
     return node
 
 
@@ -646,9 +880,17 @@ def add_blocked_encode(
     sdfg = state.sdfg
     node = BlockedEncode(label, dtype)
     state.add_node(node)
-    state.add_edge(state.add_read(source), None, node, "_in", array_memlet(sdfg, source))
-    for connector, name in (("_values", values), ("_scales", scales), ("_status", status)):
-        state.add_edge(node, connector, state.add_write(name), None, array_memlet(sdfg, name))
+    state.add_edge(
+        state.add_read(source), None, node, "_in", array_memlet(sdfg, source)
+    )
+    for connector, name in (
+        ("_values", values),
+        ("_scales", scales),
+        ("_status", status),
+    ):
+        state.add_edge(
+            node, connector, state.add_write(name), None, array_memlet(sdfg, name)
+        )
     return node
 
 
@@ -665,22 +907,38 @@ def add_blocked_rescale(
     sdfg = state.sdfg
     node = BlockedRescale(label, dtype, logical_shape, proposed=proposed is not None)
     state.add_node(node)
-    inputs = [("_values", values), ("_scales", scales)] + ([("_proposed", proposed)] if proposed is not None else [])
+    inputs = [("_values", values), ("_scales", scales)] + (
+        [("_proposed", proposed)] if proposed is not None else []
+    )
     for connector, name in inputs:
-        state.add_edge(state.add_read(name), None, node, connector, array_memlet(sdfg, name))
-    for connector, name in (("_values", values), ("_scales", scales), ("_status", status)):
-        state.add_edge(node, connector, state.add_write(name), None, array_memlet(sdfg, name))
+        state.add_edge(
+            state.add_read(name), None, node, connector, array_memlet(sdfg, name)
+        )
+    for connector, name in (
+        ("_values", values),
+        ("_scales", scales),
+        ("_status", status),
+    ):
+        state.add_edge(
+            node, connector, state.add_write(name), None, array_memlet(sdfg, name)
+        )
     return node
 
 
-def expand_inline(sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.LibraryNode) -> None:
+def expand_inline(
+    sdfg: dace.SDFG, state: dace.SDFGState, node: nodes.LibraryNode
+) -> None:
     """Expand ``node`` with its default implementation and inline the resulting nested SDFG into ``state``."""
     before = set(state.nodes())
     node.expand(state)
     added = [candidate for candidate in state.nodes() if candidate not in before]
-    nested = [candidate for candidate in added if isinstance(candidate, nodes.NestedSDFG)]
+    nested = [
+        candidate for candidate in added if isinstance(candidate, nodes.NestedSDFG)
+    ]
     if len(nested) != 1:
-        raise RuntimeError(f"expanding {node.label!r} gave {len(nested)} nested SDFGs, expected one")
+        raise RuntimeError(
+            f"expanding {node.label!r} gave {len(nested)} nested SDFGs, expected one"
+        )
     InlineSDFG.apply_to(sdfg, nested_sdfg=nested[0])
 
 
