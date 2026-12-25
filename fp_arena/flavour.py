@@ -1,6 +1,6 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""Which DaCe is installed. FP-Arena runs on spcl's ``dace`` (extra ``main``) or on ``dace-extended`` (extra
-``extended``), never both and never neither. A feature built on a module only DaCe extended has calls
+"""Which DaCe is installed. FP-Arena runs on spcl's ``dace`` (extra ``dace``) or on ``dace-extended`` (extra
+``dace-extended``), never both and never neither. A feature built on a module only DaCe extended has calls
 :func:`extended_only` first, so spcl's ``dace`` gets one error that names the extra.
 """
 
@@ -21,8 +21,8 @@ def installed(distribution: str) -> bool:
 EXTENDED = installed("dace-extended")
 if not EXTENDED and not installed("dace"):
     raise ImportError(
-        "FP-Arena needs DaCe and installs none by itself: install `fp-arena[main]` (spcl's dace) or "
-        "`fp-arena[extended]` (dace-extended)"
+        "FP-Arena needs DaCe and installs none by itself: install `fp-arena[dace]` (spcl's dace) or "
+        "`fp-arena[dace-extended]` (dace-extended)"
     )
 
 
@@ -34,6 +34,6 @@ def extended_only(feature: str) -> None:
     """Raise :class:`ExtendedOnlyError` naming ``feature`` unless dace-extended is installed."""
     if not EXTENDED:
         raise ExtendedOnlyError(
-            f"{feature} needs dace-extended, but spcl's dace is installed: install `fp-arena[extended]` instead of "
-            "`fp-arena[main]`"
+            f"{feature} needs dace-extended, but spcl's dace is installed: install `fp-arena[dace-extended]` instead of "
+            "`fp-arena[dace]`"
         )

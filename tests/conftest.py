@@ -15,7 +15,7 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """Skip the tests marked ``extended`` on spcl's dace: a feature gate, the tests run on dace-extended."""
     if EXTENDED:
         return
-    skip = pytest.mark.skip(reason="needs dace-extended (extra 'extended')")
+    skip = pytest.mark.skip(reason="needs dace-extended (extra 'dace-extended')")
     for item in items:
         if "extended" in item.keywords:
             item.add_marker(skip)

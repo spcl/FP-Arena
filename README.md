@@ -9,8 +9,8 @@ runtime of each precision choice. DaCe itself is not changed.
 ## Install
 
 ```bash
-pip install "fp-arena[main]"       # spcl's dace >= 2.0.0b2
-pip install "fp-arena[extended]"   # DaCe extended (dace-extended), adds GPU vectorization
+pip install "fp-arena[dace]"            # spcl's dace >= 2.0.0b2
+pip install "fp-arena[dace-extended]"   # DaCe extended (dace-extended), adds GPU vectorization
 ```
 
 Pick one: both extras install the `dace` package, and FP-Arena installs no DaCe by itself, so a bare

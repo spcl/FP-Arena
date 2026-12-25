@@ -536,5 +536,5 @@ def test_search_pins_every_knob(monkeypatch: pytest.MonkeyPatch) -> None:
 # Reproducer (never remove): on spcl's dace, gpu_vectorize was ignored with a warning and the run went on unvectorized.
 def test_gpu_vectorize_on_spcl_dace_names_the_extended_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(flavour, "EXTENDED", False)
-    with pytest.raises(flavour.ExtendedOnlyError, match=r"fp-arena\[extended\]"):
+    with pytest.raises(flavour.ExtendedOnlyError, match=r"fp-arena\[dace-extended\]"):
         retarget.resolve_vectorize_config("gpu", True)
