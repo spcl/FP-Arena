@@ -7,6 +7,10 @@ resolution-markers = [
     "python_full_version == '3.13.*'",
     "python_full_version < '3.13'",
 ]
+conflicts = [[
+    { package = "fp-arena", extra = "dace" },
+    { package = "fp-arena", extra = "dace-extended" },
+]]
 
 [[package]]
 name = "annotated-types"
@@ -165,32 +169,31 @@ sdist = { url = "https://files.pythonhosted.org/packages/6d/39/c0f134464d714b06d
 
 [[package]]
 name = "dace-extended"
-version = "1.1.5"
+version = "1.1.13"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "astunparse" },
-    { name = "click" },
     { name = "cmake" },
     { name = "dill" },
-    { name = "fparser" },
     { name = "islpy" },
     { name = "ml-dtypes" },
     { name = "networkx" },
     { name = "ninja" },
     { name = "numpy" },
+    { name = "opt-einsum" },
     { name = "ordered-set" },
     { name = "packaging" },
     { name = "ply" },
-    { name = "pyreadline", marker = "sys_platform == 'win32'" },
+    { name = "pyreadline", marker = "sys_platform == 'win32' or (extra == 'extra-8-fp-arena-dace' and extra == 'extra-8-fp-arena-dace-extended')" },
     { name = "pyyaml" },
-    { name = "scikit-build" },
+    { name = "scipy" },
     { name = "sympy" },
     { name = "typing-extensions" },
     { name = "z3-solver" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ac/f1/5423f91332f1f9d4392c487653ca0d5409d25483daea52f839dba1e3733e/dace_extended-1.1.5.tar.gz", hash = "sha256:9a05e01f13feab7a94043c76f41918d72f1c109f4fb7b71f6696d6253d20a8a7", size = 5480898, upload-time = "2026-12-14T14:22:38.876Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/a7/b0d19c7a13d351090751d69606ec8f33b11b8e4d58debfe0808488816a25/dace_extended-1.1.13.tar.gz", hash = "sha256:7374d1e9fe536741564c8895d1c06623f25794c233b4feda103bc305da3ba0d3", size = 9738157, upload-time = "2026-12-15T18:55:38.104Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/06/6c/594e13d00cec92e99f361ff263aab8bab45ed6e575cfc57c2d620fd32695/dace_extended-1.1.5-py3-none-any.whl", hash = "sha256:7a4ed620d1f6812282ce1935c5bb2e94824203dfb67fb22cd7668e4ab668b0c7", size = 6332743, upload-time = "2026-12-14T14:22:36.909Z" },
+    { url = "https://files.pythonhosted.org/packages/05/1f/b4a813cbf905388ad999f4404418ac2f14acec25e5bc87bc0554777a1c89/dace_extended-1.1.13-py3-none-any.whl", hash = "sha256:8bd0af1dcab6b22742eafdf532ae43f094ed1bb36e1a8780e0ef3671ecdc3e07", size = 10663963, upload-time = "2026-12-15T18:55:35.176Z" },
 ]
 
 [[package]]
@@ -204,7 +207,7 @@ wheels = [
 
 [[package]]
 name = "fp-arena"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "networkx" },
@@ -222,6 +225,9 @@ corpus = [
 dace = [
     { name = "dace" },
 ]
+dace-extended = [
+    { name = "dace-extended" },
+]
 dev = [
     { name = "dace-extended" },
     { name = "ml-dtypes" },
@@ -231,9 +237,6 @@ dev = [
     { name = "scipy-stubs" },
     { name = "types-networkx" },
     { name = "types-tqdm" },
-]
-extended = [
-    { name = "dace-extended" },
 ]
 testing = [
     { name = "ml-dtypes" },
@@ -250,14 +253,14 @@ typing = [
 [package.metadata]
 requires-dist = [
     { name = "dace", marker = "extra == 'dace'", specifier = ">=2.0.0b2" },
-    { name = "dace-extended", marker = "extra == 'extended'", specifier = ">=1.1.4" },
-    { name = "fp-arena", extras = ["testing", "extended", "typing"], marker = "extra == 'dev'" },
+    { name = "dace-extended", marker = "extra == 'dace-extended'", specifier = ">=1.1.7" },
+    { name = "fp-arena", extras = ["testing", "dace-extended", "typing"], marker = "extra == 'dev'" },
     { name = "h5py", marker = "extra == 'corpus'" },
-    { name = "ml-dtypes", marker = "extra == 'testing'" },
+    { name = "ml-dtypes", marker = "extra == 'testing'", specifier = ">=0.7.0" },
     { name = "mypy", marker = "extra == 'typing'" },
     { name = "networkx" },
     { name = "numpy" },
-    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "pydantic", specifier = ">=2.14" },
     { name = "pyright", extras = ["nodejs"], marker = "extra == 'typing'" },
     { name = "pytest", marker = "extra == 'testing'" },
     { name = "scipy" },
@@ -267,7 +270,7 @@ requires-dist = [
     { name = "types-networkx", marker = "extra == 'typing'" },
     { name = "types-tqdm", marker = "extra == 'typing'" },
 ]
-provides-extras = ["extended", "dace", "testing", "corpus", "typing", "dev"]
+provides-extras = ["dace", "dace-extended", "testing", "corpus", "typing", "dev"]
 
 [[package]]
 name = "fparser"
@@ -521,7 +524,7 @@ version = "2.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ast-serialize" },
-    { name = "librt", marker = "platform_python_implementation != 'PyPy'" },
+    { name = "librt", marker = "platform_python_implementation != 'PyPy' or (extra == 'extra-8-fp-arena-dace' and extra == 'extra-8-fp-arena-dace-extended')" },
     { name = "mypy-extensions" },
     { name = "pathspec" },
     { name = "typing-extensions" },
@@ -724,11 +727,20 @@ wheels = [
 ]
 
 [[package]]
+name = "opt-einsum"
+version = "3.4.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/8c/b9/2ac072041e899a52f20cf9510850ff58295003aa75525e58343591b0cbfb/opt_einsum-3.4.0.tar.gz", hash = "sha256:96ca72f1b886d148241348783498194c577fa30a8faac108586b14f1ba4473ac", size = 63004, upload-time = "2024-09-26T14:33:24.483Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/23/cd/066e86230ae37ed0be70aae89aabf03ca8d9f39c8aea0dec8029455b5540/opt_einsum-3.4.0-py3-none-any.whl", hash = "sha256:69bb92469f86a1565195ece4ac0323943e83477171b91d24c35afe028a90d7cd", size = 71932, upload-time = "2024-09-26T14:33:23.039Z" },
+]
+
+[[package]]
 name = "optype"
 version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' or (extra == 'extra-8-fp-arena-dace' and extra == 'extra-8-fp-arena-dace-extended')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/51/cc/ab0d908a4fd70493628cde3ce0f809c2b0d69b645af52202da4f1b0aeea3/optype-0.19.0.tar.gz", hash = "sha256:50ce4c0ca419026eeae4130dc90c6a0b9a0b54ffe1d940fc26e8d0058903de4c", size = 116633, upload-time = "2026-10-02T23:14:27.141Z" }
 wheels = [
@@ -948,7 +960,7 @@ name = "pytest"
 version = "9.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-8-fp-arena-dace' and extra == 'extra-8-fp-arena-dace-extended')" },
     { name = "iniconfig" },
     { name = "packaging" },
     { name = "pluggy" },
@@ -1028,7 +1040,7 @@ name = "scikit-build"
 version = "1.0.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "scikit-build-core", extra = ["setuptools"] },
+    { name = "scikit-build-core", extra = ["setuptools"], marker = "extra == 'extra-8-fp-arena-dace'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/95/36/63d7238c20958fea29914d6b53f3b78cee56051ec5a4afbdba1924e9af41/scikit_build-1.0.0.tar.gz", hash = "sha256:4fdcd2be79c341394ac8a947b21bccf580a714dc4112abecd438baba90290342", size = 227441, upload-time = "2026-12-02T22:12:37.966Z" }
 wheels = [
@@ -1171,7 +1183,7 @@ name = "tqdm"
 version = "4.70.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "colorama", marker = "sys_platform == 'win32'" },
+    { name = "colorama", marker = "sys_platform == 'win32' or (extra == 'extra-8-fp-arena-dace' and extra == 'extra-8-fp-arena-dace-extended')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/0d/ea/b2a5bd54b28a324dae8211928b2d730b6547500342c7e6c6dea08bd0a485/tqdm-4.70.1.tar.gz", hash = "sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4", size = 171846, upload-time = "2026-09-11T07:25:16.601Z" }
 wheels = [

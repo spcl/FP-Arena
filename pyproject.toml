@@ -38,8 +38,8 @@ dependencies = [
 
 [project.optional-dependencies]
 # Pick one DaCe: spcl's (main) or dace-extended (extended); the package installs none by itself.
-main = ["dace>=2.0.0b2"]
-extended = ["dace-extended>=1.1.7"]
+dace = ["dace>=2.0.0b2"]
+dace-extended = ["dace-extended>=1.1.7"]
 testing = [
     "pytest",
     "ml_dtypes>=0.7.0",
@@ -55,7 +55,7 @@ typing = [
     "types-tqdm",
 ]
 dev = [
-    "fp-arena[testing,extended,typing]",
+    "fp-arena[testing,dace-extended,typing]",
 ]
 
 [project.urls]
@@ -65,8 +65,8 @@ Issues = "https://github.com/spcl/FP-Arena/issues"
 Changelog = "https://github.com/spcl/FP-Arena/blob/main/CHANGELOG.md"
 
 [tool.uv]
-# `main` and `extended` both install the `dace` package: never both.
-conflicts = [[{ extra = "main" }, { extra = "extended" }]]
+# `dace` and `dace-extended` both install the `dace` package: never both.
+conflicts = [[{ extra = "dace" }, { extra = "dace-extended" }]]
 
 [tool.setuptools.packages.find]
 where = ["."]
