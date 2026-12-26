@@ -43,6 +43,7 @@ dace-extended = ["dace-extended>=1.2.0"]
 testing = [
     "pytest",
     "ml_dtypes>=0.7.0",
+    "mpi4py",
 ]
 corpus = [
     "h5py",

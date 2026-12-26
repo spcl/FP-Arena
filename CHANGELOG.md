@@ -13,6 +13,9 @@
   of a program is lowered than before.
 - Values and literals are rounded to `float16` once. They went through `float32` before and could be one step off. A cast
   from `float64` to `bfloat16` or an 8-bit float is refused, since DaCe rounds it twice.
+- The precision search applies `include` and `exclude` before it merges scalars, records a configuration that the
+  precision pass refuses and goes on, and reports every pin that is needed to rebuild a candidate.
+- The CloudSC GPU offload mirrors a temporary that the host writes and a kernel reads. The kernel read host memory.
 - `lower_storage_only` stores a copied element at its own index, refuses an MPI exchange between buffers of two types, and
   takes whole-subset copies at map boundaries.
 
