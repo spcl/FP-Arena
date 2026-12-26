@@ -6,8 +6,6 @@ The bridge between an :class:`ExperimentConfig` and DaCe: build a fresh SDFG and
 from __future__ import annotations
 
 import copy
-import sys
-import warnings
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -35,6 +33,10 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
     _unify_views,
     change_and_propagate_fp_types,
 )
+
+
+class PrecisionRefusedError(ValueError):
+    """The precision pass does not support this precision point."""
 
 
 def _is_fp(tc: dace.dtypes.typeclass) -> bool:
@@ -72,16 +74,16 @@ def _single_element(desc: dace.data.Data) -> bool:
     return isinstance(desc, dace.data.Scalar) or all(s == 1 for s in desc.shape)
 
 
-def scalar_temporaries(sdfg: dace.SDFG) -> list[str]:
+def scalar_classes(sdfg: dace.SDFG) -> list[list[str]]:
     """
-    :returns: the top-level names of the float classes that hold one element in
-        every SDFG and are transient at the top level -- what :data:`SCALARS_KEY` pins.
+    :returns: the top-level names of each float class that holds one element in
+        every SDFG and is transient at the top level -- what :data:`SCALARS_KEY` pins.
     """
     sdfgs = _collect_sdfgs(sdfg)
     uf = _unify_nested_boundaries(sdfgs)
     _unify_views(sdfgs, uf)
     members, original = _class_types(sdfgs, uf)
-    names: list[str] = []
+    classes: list[list[str]] = []
     for rep, mem in members.items():
         if not _is_fp(original[rep]):
             continue
@@ -91,8 +93,8 @@ def scalar_temporaries(sdfg: dace.SDFG) -> list[str]:
             and all(sdfg.arrays[name].transient for name in top)
             and all(_single_element(sd.arrays[name]) for sd, name in mem)
         ):
-            names.extend(top)
-    return sorted(names)
+            classes.append(sorted(top))
+    return sorted(classes)
 
 
 _CAPPED = ("fp16", "fp32", "fp64")
@@ -100,9 +102,10 @@ _CAPPED = ("fp16", "fp32", "fp64")
 
 def _expand_scalars(sdfg: dace.SDFG, pins: PrecisionMap, key: str) -> None:
     """Pin every scalar temporary not pinned on its own to ``key``, capped at its original type"""
-    for name in scalar_temporaries(sdfg):
-        if name in pins:
+    for names in scalar_classes(sdfg):
+        if any(name in pins for name in names):
             continue
+        name = names[0]
         own = registry.key_of(sdfg.arrays[name].dtype)
         capped = (
             key in _CAPPED
@@ -138,15 +141,17 @@ def apply_precision(
         _expand_scalars(sdfg, pins, scalars_key)
     _validate_pins(sdfg, pins)
     typed = {name: registry.to_typeclass(key) for name, key in pins.items()}
-    change_and_propagate_fp_types(
-        sdfg,
-        typed,
-        promotion_rules,
-        constant_type=(
-            None if constants_key is None else registry.to_typeclass(constants_key)
-        ),
-        storage_only=storage_only,
-    )
+    constant_type = None if constants_key is None else registry.to_typeclass(constants_key)
+    try:
+        change_and_propagate_fp_types(
+            sdfg,
+            typed,
+            promotion_rules,
+            constant_type=constant_type,
+            storage_only=storage_only,
+        )
+    except (NotImplementedError, ValueError) as exc:
+        raise PrecisionRefusedError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def apply_reference(

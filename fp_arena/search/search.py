@@ -12,7 +12,7 @@ Flow:
 3. Prioritise by benefit (big, low-sensitivity arrays lowered first) defined by the scoring function.
 4. Evaluate: error-check each candidate and time it if it meets the numeric
    limits; infeasible prunes its down-set, feasible expands its one-step-lower
-   neighbours. A candidate that fails to build is recorded in
+   neighbours. A candidate the precision pass refuses or that fails to build is recorded in
    ``SearchResult.failures`` and skipped.
 5. Return the fastest measured feasible config, with a log of every config the
    search settled (``SearchResult.evaluations``).
@@ -85,7 +85,7 @@ from fp_arena.search.results import (
     SearchFailure,
     SearchResult,
 )
-from fp_arena.search.retarget import resolve_vectorize_config
+from fp_arena.search.retarget import PrecisionRefusedError, resolve_vectorize_config
 from fp_arena.search.runner import (
     _accumulate,
     _checked_outputs,
@@ -489,16 +489,11 @@ def _grade_task(
 GRADES_PER_WORKER = 16
 
 #: Exceptions that condemn one config, not the search. The config is recorded and skipped.
-_CONFIG_FAILURES = (CompilationError, CodegenError, InvalidSDFGError)
-
-
-def _failure_text(exc: BaseException) -> str:
-    """The exception's type and its message"""
-    return f"{type(exc).__name__}: {exc}"
+_CONFIG_FAILURES = (PrecisionRefusedError, CompilationError, CodegenError, InvalidSDFGError)
 
 
 def _format_pins(precision: PrecisionMap) -> str:
-    """One config's lowered knobs, sorted; ``(root)`` when nothing is lowered."""
+    """One config's pins, sorted; ``(root)`` for the unmodified program."""
     return " ".join(f"{k}={v}" for k, v in sorted(precision.items())) or "(root)"
 
 
@@ -512,7 +507,7 @@ def _describe(
     inferred: PrecisionMap | None,
     mix: dict[str, int] | None,
 ) -> str:
-    """The indented lines under a result line: a config's lowered pins, the
+    """The indented lines under a result line: a config's pins, the
     precisions inferred from them and its program's instruction mix."""
     lines = [f"    pinned:   {_format_pins(precision)}"]
     if inferred:
@@ -594,13 +589,21 @@ def run_search(
 
     root: Config = {name: highest[name] for name in names}
 
-    def pin_map(config: Config) -> PrecisionMap:
-        """What a config builds"""
-        return dict(config)
+    root_key = canonical_typing(exp, root)
+    root_pins = {} if root_key == canonical_typing(exp, {}) else root
+    # Without its pin, anything the program writes follows its inputs down and only an unwritten input keeps its type.
+    _, writes = exp.program.read_and_write_sets()
+    implied = {
+        k.name
+        for k in source_knobs
+        if k.name not in writes and k.highest == k.original
+    }
 
-    def lowered(config: Config) -> PrecisionMap:
-        """What a config reports: only the knobs below their highest rung."""
-        return {n: f for n, f in config.items() if f != highest[n]}
+    def reported(config: Config) -> PrecisionMap:
+        """The pins that rebuild a config's program, without the redundant ones."""
+        if config == root:
+            return root_pins
+        return {n: f for n, f in config.items() if f != highest[n] or n not in implied}
 
     def vec(config: Config) -> tuple[int, ...]:
         return tuple(rung[n][config[n]] for n in names)
@@ -670,8 +673,8 @@ def run_search(
         return mix_of.get(key) if key is not None else None
 
     def describe(config: Config) -> str:
-        """A config's lowered pins, the precisions inferred from them and its mix."""
-        return _describe(lowered(config), inferred_of.get(vec(config)), mix(config))
+        """A config's pins, the precisions inferred from them and its mix."""
+        return _describe(reported(config), inferred_of.get(vec(config)), mix(config))
 
     def record(
         config: Config,
@@ -684,7 +687,7 @@ def run_search(
         right away, so a search killed before the end keeps its log."""
         ms = _objective_ms(perf, cfg.objective) if perf is not None else None
         evaluation = SearchEvaluation(
-            precision=lowered(config),
+            precision=reported(config),
             inferred=inferred_of.get(vec(config), {}),
             instruction_mix=mix(config),
             outcome=result,
@@ -857,14 +860,11 @@ def run_search(
     best_ms: list[float | None] = [None]
     candidates: list[SearchCandidate] = []
 
-    def key_of(config: Config) -> CanonicalKey:
-        return canonical_typing(exp, pin_map(config))
-
     def note_inferred(config: Config, key: CanonicalKey) -> None:
         """Remember which arrays ``config``'s program retypes without a pin."""
         key_of_vec[vec(config)] = key
         inferred_of[vec(config)] = inferred_precisions(
-            exp.program, dict(key[0]), pin_map(config)
+            exp.program, dict(key[0]), config
         )
 
     def progress(outcome: str) -> str:
@@ -879,7 +879,7 @@ def run_search(
 
     def update_best(config: Config, perf: PerfResult, cached: bool) -> None:
         ms = _objective_ms(perf, cfg.objective)
-        pins = lowered(config)
+        pins = reported(config)
         speedup = (root_ms / ms) if root_ms and ms else 0.0
         inferred = inferred_of.get(vec(config), {})
         candidates.append(
@@ -1035,15 +1035,14 @@ def run_search(
         # Root first: the feasibility floor and the speedup denominator.
         visited.add(vec(root))
         origin[vec(root)] = "root"
-        root_key = key_of(root)
         note_inferred(root, root_key)
         stats["evaluated"] += 1
         root_folder, mix_of[root_key] = compile_pool.submit(
-            _compile_task, pin_map(root)
+            _compile_task, root
         ).result()
         stats["compiled"] += 1
         root_errors, root_perf = grade_pool.submit(
-            _grade_task, root_folder, lowered(root)
+            _grade_task, root_folder, reported(root)
         ).result()
         stats["graded"] += 1
         mapped.append(root_folder)
@@ -1124,11 +1123,22 @@ def run_search(
             if job is None:
                 job = jobs[key] = _Job(key)
                 stats["evaluated"] += 1
-                compile_futs[compile_pool.submit(_compile_task, pin_map(config))] = job
+                compile_futs[compile_pool.submit(_compile_task, config)] = job
             job.configs.append(config)
             job_of[vec(config)] = job
             if job.state == "ready":  # the new subscriber may rank it higher
                 ready.put(key, job_rank(job), job)
+
+        def fail(configs: list[Config], exc: Exception) -> None:
+            """Record configs whose program never came to be: neither feasible nor infeasible."""
+            text = f"{type(exc).__name__}: {exc}"
+            pins = reported(configs[0])
+            failures.append(SearchFailure(precision=pins, error=text))
+            warnings.warn(f"Skipping config {pins}: it failed to build.\n{text}", stacklevel=3)
+            for i, config in enumerate(configs):
+                stats["failed"] += 1
+                record(config, "failed", cached=i > 0)
+                resolve(config, False)
 
         def finish(job: _Job) -> None:
             """Retire ``job``: nothing waits on it any more."""
@@ -1165,7 +1175,7 @@ def run_search(
                     discard(job.build_folder)
                     continue
                 job.state = "grading"
-                graded = lowered(job.configs[0])
+                graded = reported(job.configs[0])
                 grade_futs[grade_pool.submit(_grade_task, job.build_folder, graded)] = (
                     job
                 )
@@ -1189,7 +1199,7 @@ def run_search(
                 config = queue.pop()
                 if skip(config):
                     continue
-                key_futs[compile_pool.submit(_key_task, pin_map(config))] = config
+                key_futs[compile_pool.submit(_key_task, config)] = config
 
             if not key_futs and not compile_futs and not grade_futs:
                 continue  # nothing in flight: back to the top, which may end the search
@@ -1200,27 +1210,22 @@ def run_search(
             )
             for fut in done:
                 if fut in key_futs:
-                    subscribe(key_futs.pop(fut), fut.result())
+                    config = key_futs.pop(fut)
+                    try:
+                        key = fut.result()
+                    except PrecisionRefusedError as exc:
+                        fail([config], exc)
+                    else:
+                        subscribe(config, key)
                     continue
                 if fut in compile_futs:
                     job = compile_futs.pop(fut)
                     try:
                         job.build_folder, mix_of[job.key] = fut.result()
                     except _CONFIG_FAILURES as exc:
-                        # Never became a program: neither feasible nor infeasible.
-                        text = _failure_text(exc)
                         failed_keys.add(job.key)
-                        built = lowered(job.configs[0])
-                        failures.append(SearchFailure(precision=built, error=text))
-                        warnings.warn(
-                            f"Skipping config {built}: it failed to build.\n{text}",
-                            stacklevel=2,
-                        )
                         finish(job)
-                        for i, config in enumerate(job.configs):
-                            stats["failed"] += 1
-                            record(config, "failed", cached=i > 0)
-                            resolve(config, False)
+                        fail(job.configs, exc)
                         continue
                     stats["compiled"] += 1
                     job.state = "ready"
