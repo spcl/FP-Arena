@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Require dace-extended 1.2.0
 - The extras carry the PyPI name of the DaCe they install: `fp-arena[dace]` (was `main`) and
   `fp-arena[dace-extended]` (was `extended`). The old names are gone.
 - Match a packed grid's extents in DaCe's py_floor spelling too (dace-extended 1.2.0)
