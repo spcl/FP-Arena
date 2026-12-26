@@ -2,12 +2,17 @@
 
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-26)
 
-- Require dace-extended 1.2.0
-- The extras carry the PyPI name of the DaCe they install: `fp-arena[dace]` (was `main`) and
-  `fp-arena[dace-extended]` (was `extended`). The old names are gone.
-- Match a packed grid's extents in DaCe's py_floor spelling too (dace-extended 1.2.0)
+- The extra `extended` is renamed: install `fp-arena[dace-extended]`. It requires dace-extended 1.2.0. The extra `dace`
+  keeps its name. Never install both, each brings a package `dace`.
+- `storage_only` retyping accepts MPI exchanges that only move elements of one type, and adds up write conflicts at the
+  compute type before it rounds the result to the storage type.
+- Lowering gives the send and receive buffers of one message one type. A receive buffer kept its original type.
+- A half-precision cast that fails, or a build folder that cannot be removed, raises. Both were ignored.
+- A search no longer leaves build folders behind on NFS.
+- Packed grids are matched in the `py_floor` spelling of dace-extended 1.2.0 too.
+- `sympy` is a declared dependency.
 
 ## 0.4.0 (2026-12-15)
 
@@ -37,10 +42,6 @@
 - Add checked blocked floating-point storage (a8a9466)
 - release_patch.sh: a capped pin is left alone; hpcagent-bench moves by hand (same script as dace-alloy) (c30c5c8)
 
-## Unreleased
-
-- The extras carry the PyPI name of the DaCe they install: `fp-arena[dace]` (was `main`) and
-  `fp-arena[dace-extended]` (was `extended`). The old names are gone.
 ### Added
 
 - Blocked floating-point storage: a checked int8/scale codec with a NumPy reference, C++ runtime, and DaCe SoA
