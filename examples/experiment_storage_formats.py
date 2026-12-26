@@ -32,21 +32,18 @@ import argparse
 import csv
 import os
 import statistics
-import sys
 import traceback
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+import dace
+import experiment_search_cloudsc
+import experiment_search_hdiff
+import experiment_search_heat3d
+import experiment_search_vadv
 
-import dace  # noqa: E402
-import experiment_search_cloudsc  # noqa: E402
-import experiment_search_hdiff  # noqa: E402
-import experiment_search_heat3d  # noqa: E402
-import experiment_search_vadv  # noqa: E402
-
-from fp_arena.corpus.cloudsc.cloudsc_noise_floor import timestep_snr_floor  # noqa: E402
-from fp_arena.search import (  # noqa: E402
+from fp_arena.corpus.cloudsc.cloudsc_noise_floor import timestep_snr_floor
+from fp_arena.search import (
     ErrorAnalysisConfig,
     ErrorResult,
     ExperimentConfig,
@@ -56,7 +53,7 @@ from fp_arena.search import (  # noqa: E402
     run_error,
     run_performance,
 )
-from fp_arena.storage import StorageFormat  # noqa: E402
+from fp_arena.storage import StorageFormat
 
 #: One CSV row: column name to value.
 Row = dict[str, Any]
@@ -178,11 +175,7 @@ def _noise_floor(problem: str, experiment: ExperimentConfig) -> dict[str, float]
     """CloudSC: ``{array: snr_var dB}`` between one time step and two half steps (fp64, CPU, klon=100)."""
     if problem != "cloudsc":
         return {}
-    try:
-        return timestep_snr_floor(experiment.program, nsub=2, outputs=True)
-    except Exception:
-        traceback.print_exc()
-        return {}
+    return timestep_snr_floor(experiment.program, nsub=2, outputs=True)
 
 
 def _accuracy_rows(
