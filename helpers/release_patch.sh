@@ -73,10 +73,19 @@ def newest(name: str) -> str:
         return ""
 
 
+def order(version: str) -> tuple[tuple[int, ...], str, int]:
+    """Sort key of X.Y.Z or a pre-release of it (2.0.0a8), which comes before its final version."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:(a|b|rc)([0-9]+))?", version)
+    if match is None:
+        sys.exit(f"cannot order version {version!r}")
+    numbers = tuple(int(part) for part in match.group(1).split("."))
+    return numbers + (0,) * (4 - len(numbers)), match.group(2) or "z", int(match.group(3) or 0)
+
+
 for name in OURS:
     if name == own:
         continue
-    bound = re.compile(rf'(["\']{re.escape(name)}(?:\[[^\]]*\])?>=)([0-9][0-9.]*)')
+    bound = re.compile(rf'(["\']{re.escape(name)}(?:\[[^\]]*\])?>=)([0-9][0-9a-z.]*)')
     source = re.compile(rf'^{re.escape(name)} = \{{ git = "([^"]+)", (?:rev|tag|branch) = "([^"]+)" \}}\n', re.MULTILINE)
     if not bound.search(text) and not source.search(text):
         continue
@@ -88,10 +97,11 @@ for name in OURS:
     version = newest(name)
     if not version:
         continue
+    # Only up: a floor on a pre-release (2.0.0a8) stays while PyPI's newest final version is older (1.7.0)
     for match in bound.finditer(text):
-        if match.group(2) != version:
+        if order(match.group(2)) < order(version):
             print(f"{name}>={match.group(2)} -> >={version}")
-    text = bound.sub(rf"\g<1>{version}", text)
+    text = bound.sub(lambda m: m.group(1) + max(m.group(2), version, key=order), text)
     match = source.search(text)
     if match is not None:
         print(f"{name} source git {match.group(2)[:12]} -> PyPI {version}")
