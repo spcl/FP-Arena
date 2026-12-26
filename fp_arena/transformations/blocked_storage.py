@@ -132,10 +132,6 @@ class BlockedLoweringResult:
     sdfg: dace.SDFG
     arrays: dict[str, LoweredBlockedArray]
 
-    @property
-    def status_arrays(self) -> dict[str, str]:
-        return {source: binding.status for source, binding in self.arrays.items()}
-
 
 @dataclass(frozen=True)
 class BlockedRescaleResult:
