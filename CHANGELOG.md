@@ -8,6 +8,13 @@
   refused by name. DaCe extended 1.2.1 brings both, and FP-Arena then drops its own version.
 - MPFR with an exponent width (`set_mpfr_exponent_bits`) follows IEEE: the largest exponent was one too small,
   subnormals were lost, math functions skipped them, and only the thread that set the width applied it.
+- The precision pass keeps a sum that a map writes through an access node (it became an overwrite), a conditional
+  write of a sum, and a row copied inside a map. A chosen precision now also passes through copies inside maps, so more
+  of a program is lowered than before.
+- Values and literals are rounded to `float16` once. They went through `float32` before and could be one step off. A cast
+  from `float64` to `bfloat16` or an 8-bit float is refused, since DaCe rounds it twice.
+- `lower_storage_only` stores a copied element at its own index, refuses an MPI exchange between buffers of two types, and
+  takes whole-subset copies at map boundaries.
 
 ## 0.6.0 (2026-12-26)
 

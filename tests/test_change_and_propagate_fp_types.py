@@ -2215,3 +2215,122 @@ def test_receive_buffer_takes_the_type_of_the_matching_send() -> None:
     assert sdfg.arrays["send_buf"].dtype == dace.float32
     assert sdfg.arrays["recv_buf"].dtype == dace.float32
 
+
+# 1 + 2^-11 + 2^-40: float rounding drops the last bit and leaves a tie, so going through float gives 1.0.
+_TWICE_ROUNDED = 1 + 2**-11 + 2**-40
+
+
+def _mapped_scalar_copies(name: str, body: str, sum_into_s: bool) -> dace.SDFG:
+    """A -> MapEntry -> t -> tasklet -> u -> MapExit -> B, or -> S[0] with a Sum."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4], dace.float64)
+    out = "S" if sum_into_s else "B"
+    sdfg.add_array(out, [1 if sum_into_s else 4], dace.float64)
+    for scalar in ("t", "u"):
+        sdfg.add_scalar(scalar, dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:4"})
+    t, u = state.add_access("t"), state.add_access("u")
+    tasklet = state.add_tasklet("t", {"a"}, {"b"}, body)
+    state.add_memlet_path(state.add_read("A"), entry, t, memlet=dace.Memlet("A[i]"))
+    state.add_edge(t, None, tasklet, "a", dace.Memlet("t[0]"))
+    state.add_edge(tasklet, "b", u, None, dace.Memlet("u[0]"))
+    write = dace.Memlet("S[0]", wcr="lambda x, y: x + y") if sum_into_s else dace.Memlet("B[i]")
+    state.add_memlet_path(u, exit_, state.add_write(out), memlet=write)
+    return sdfg
+
+
+def test_cast_at_a_map_exit_keeps_the_write_conflict_resolution() -> None:
+    """Reproducer (never remove): the cast between scalar u and S dropped the Sum, so S held one element."""
+    sdfg = _mapped_scalar_copies("map_exit_wcr", "b = a", sum_into_s=True)
+    change_and_propagate_fp_types(sdfg, {"u": dace.float32, "S": dace.float64})
+    sdfg.validate()
+    S = np.zeros(1)
+    sdfg(A=np.arange(1.0, 5.0), S=S)
+    assert S[0] == 10.0
+
+
+def test_pin_propagates_through_copies_at_map_boundaries() -> None:
+    """Reproducer (never remove): t (fed by a MapEntry) and B (fed by u -> MapExit) counted as sources
+    and stayed float64."""
+    sdfg = _mapped_scalar_copies("map_boundary_copies", "b = a * a", sum_into_s=False)
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    sdfg.validate()
+    for name in ("t", "u", "fp_casted_B_float32"):
+        assert sdfg.arrays[name].dtype == dace.float32, name
+    assert sdfg.arrays["B"].dtype == dace.float64, "the interface keeps its type"
+    A, B = np.array([1.1, 2.0, 3.0, 4.0]), np.zeros(4)
+    sdfg(A=A, B=B)
+    np.testing.assert_array_equal(B, (A.astype(np.float32) ** 2).astype(np.float64))
+
+
+def test_cast_of_a_row_copied_inside_a_map_is_elementwise() -> None:
+    """Reproducer (never remove): the copy A[i, 0:4] -> row got one scalar cast, so B held garbage."""
+    sdfg = dace.SDFG("row_copy_in_map")
+    sdfg.add_array("A", [3, 4], dace.float64)
+    sdfg.add_array("B", [3, 4], dace.float64)
+    sdfg.add_transient("row", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:3"})
+    row = state.add_access("row")
+    state.add_memlet_path(state.add_read("A"), entry, row, memlet=dace.Memlet("A[i, 0:4]"))
+    state.add_memlet_path(row, exit_, state.add_write("B"), memlet=dace.Memlet("B[i, 0:4]"))
+    change_and_propagate_fp_types(
+        sdfg, {"A": dace.float64, "row": dace.float32, "B": dace.float64}
+    )
+    sdfg.validate()
+    A, B = np.arange(12.0).reshape(3, 4) * 1.1, np.zeros((3, 4))
+    sdfg(A=A, B=B)
+    np.testing.assert_array_equal(B, A.astype(np.float32).astype(np.float64))
+
+
+def test_conditional_accumulation_adds_only_the_values_written() -> None:
+    """Reproducer (never remove): the cast after a dynamic Sum write also ran when the condition was
+    false and added an uninitialized or stale value."""
+    sdfg = dace.SDFG("conditional_sum")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("S", [1], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "t",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]")},
+        "if a > 2.0:\n    b = a",
+        {"b": dace.Memlet("S[0]", wcr="lambda x, y: x + y", dynamic=True)},
+        external_edges=True,
+    )
+    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "S": dace.float32})
+    S = np.zeros(1)
+    sdfg(A=np.array([5.0, 1.0, 1.0, 6.0]), S=S)
+    assert S[0] == 11.0
+
+
+def test_double_to_half_cast_rounds_once() -> None:
+    """Reproducer (never remove): ``dace.float16(_in)`` rounded double -> float -> half and stored 1.0."""
+    sdfg = _doubling_maps(["A", "B"])
+    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "B": dace.float16})
+    B = np.zeros(8)
+    sdfg(A=np.full(8, _TWICE_ROUNDED / 2), B=B)
+    np.testing.assert_array_equal(B, np.float64(np.float16(_TWICE_ROUNDED)))
+
+
+def test_half_literal_rounds_once() -> None:
+    """Reproducer (never remove): the literal in ``dace.float16(<literal>)`` was rounded to float first."""
+    sdfg = _literal_flow_sdfg(f"y = {_TWICE_ROUNDED!r}", with_input=False)
+    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float16)
+    literals = [
+        n.code.as_string
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.Tasklet) and "1.0009765625)" in n.code.as_string
+    ]
+    assert literals, "the literal has to sit on the half grid already"
+
+
+@pytest.mark.gpu
+def test_double_to_half_cast_rounds_once_on_gpu() -> None:
+    """Reproducer (never remove): ``dace::half`` does not exist in CUDA code, so the cast did not compile."""
+    sdfg = _doubling_maps(["A", "B", "C"], n=512)
+    change_and_propagate_fp_types(sdfg, {"B": dace.float16})
+    apply_target(sdfg, "gpu", gpu_block_size=(256, 1, 1))
+    C = np.zeros(512)
+    sdfg(A=np.full(512, _TWICE_ROUNDED / 2), C=C)
+    np.testing.assert_array_equal(C, 2 * np.float64(np.float16(_TWICE_ROUNDED)))
