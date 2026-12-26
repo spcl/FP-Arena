@@ -547,13 +547,13 @@ def test_eq_hash_and_cached_factory() -> None:
 
 
 def test_field_forwarding_matches_base() -> None:
-    """type/bytes/dtype/ctype/as_ctypes/as_numpy_dtype mirror the base."""
+    """type/bytes/ctype/as_ctypes/as_numpy_dtype mirror the base. ``dtype`` is the type itself, as for DaCe's types."""
     base = dace.float16
     wrapper = storage_only(base)
     assert wrapper.base is base
     assert wrapper.type is base.type
     assert wrapper.bytes == base.bytes
-    assert wrapper.dtype == base.dtype
+    assert base.dtype is base and wrapper.dtype is wrapper, "DaCe serializes dtype: the base would lose the wrapper"
     assert wrapper.ctype == base.ctype
     assert wrapper.ctype_unaligned == base.ctype_unaligned
     assert wrapper.as_ctypes() == base.as_ctypes()
