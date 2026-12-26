@@ -139,7 +139,7 @@ class Noise:
         if self.absolute and self.absolute_dist is not None:
             draw = as_distribution(self.absolute_dist).sample(out.shape, out.dtype, rng)
             out += self.absolute * draw
-        return out
+        return out if out.ndim else out[()]  # a scalar argument stays a scalar
 
 
 def materialize_shape(
@@ -190,10 +190,10 @@ def _in_layout(
 
 
 def check_noise(sdfg: dace.SDFG, noise: Mapping[str, Noise], reads: set[str]) -> None:
-    """Refuse noise on anything but an input array that ``sdfg`` reads."""
+    """Refuse noise on anything but an array or scalar argument that ``sdfg`` reads."""
     for name in noise:
         desc = sdfg.arrays.get(name)
-        if name not in reads or not isinstance(desc, dace.data.Array) or desc.transient:
+        if name not in reads or not isinstance(desc, (dace.data.Array, dace.data.Scalar)) or desc.transient:
             raise ValueError(f"Perturbed array {name!r} is not a read input of SDFG {sdfg.name!r}")
 
 
@@ -239,6 +239,9 @@ def make_call_args(
         )
     args.update(experiment.symbols)
     args.update(experiment.scalar_args)
+    for name in noise:
+        if name in experiment.scalar_args:
+            args[name] = noise[name].apply(args[name], rng)
     return args
 
 

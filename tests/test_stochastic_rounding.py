@@ -322,6 +322,7 @@ def test_sr_values_mix_with_literals_and_integers_in_python_tasklets(sr: dace.dt
     codes = {
         "clipped": "max(a, 0.0)", "bounded": "min(1.0, a, 4)", "chosen": "a + a if a > 0 else a",
         "scaled": "a * k", "converted": f"dace.{sr.typename}(k)",
+        "below": "math.floor(a)", "size": "math.fabs(a)",
     }  # fmt: skip
     sdfg = dace.SDFG(f"mixed_{sr.typename}")
     sdfg.add_array("A", [4], sr)
@@ -341,6 +342,7 @@ def test_sr_values_mix_with_literals_and_integers_in_python_tasklets(sr: dace.dt
     want = {
         "clipped": np.maximum(a, 0), "bounded": np.minimum(a, 1), "chosen": np.where(a > 0, 2 * a, a),
         "scaled": a * k, "converted": k,
+        "below": np.floor(a), "size": np.abs(a),
     }  # fmt: skip
     for name, values in want.items():
         np.testing.assert_array_equal(got[name], values, err_msg=name)

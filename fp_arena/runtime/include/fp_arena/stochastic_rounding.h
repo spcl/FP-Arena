@@ -427,9 +427,22 @@ FP_ARENA_SR_SELECT(min, Min, <)
 FP_ARENA_SR_SELECT(max, Max, >)
 #undef FP_ARENA_SR_SELECT
 
+// DaCe has no floor and no fabs that take a class. The results of both are values of the type.
+template <class S, std::enable_if_t<detail::is_sr<S>, int> = 0>
+FP_ARENA_HD S floor(const S& x) { return S(std::floor(static_cast<double>(x))); }
+template <class S, std::enable_if_t<detail::is_sr<S>, int> = 0>
+FP_ARENA_HD S fabs(const S& x) { return S(std::fabs(static_cast<double>(x))); }
+
 // The value of *x* rounded to binary16 once (round-to-nearest-even), as a float.
 FP_ARENA_HD inline float round_to_half(double x) {
     return detail::round_to_half(x);
 }
 
 }  // namespace fp_arena
+
+namespace dace {
+namespace math {
+using fp_arena::fabs;
+using fp_arena::floor;
+}  // namespace math
+}  // namespace dace

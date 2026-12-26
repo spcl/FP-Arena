@@ -20,10 +20,10 @@
   every exit, and the inputs are read once. This holds for the precision pass and for blocked storage.
 - Blocked storage follows the strides of its source and compiles for extents such as `N*N`. A copy between a blocked and
   another array is refused where the memlet names the other one, and tiles that are not contiguous are refused.
-- The stochastic types have all operators for all number types, `min` and `max` with literals, conditionals with a
-  literal, and OpenMP reductions. `float32sr` is stochastic below 2^-126 too.
-- MPFR compares NaN as C does, converts to integers by truncation, converts between precisions, and has the math
-  functions that DaCe emits. SDFGs with MPFR or `storage_only` arrays keep their types in JSON.
+- The stochastic types add, subtract, multiply, divide and compare with every number type. They have `min` and `max`
+  with literals, `floor` and `fabs`, conditionals with a literal, and OpenMP reductions. `float32sr` is stochastic below 2^-126 too.
+- MPFR compares NaN as C does, converts to integers by truncation, converts between precisions, and has more math
+  functions. SDFGs with MPFR or `storage_only` arrays keep their types in JSON.
 - Precise math also removes `-Ofast` and `-funsafe-math-optimizations`. A type that only a Python tasklet names gets its
   header.
 - The search refuses names in a budget, a noise list or a knob selection that match nothing, and complex outputs. Noise

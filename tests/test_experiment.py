@@ -930,3 +930,22 @@ def test_a_complex_output_is_refused() -> None:
     state.add_nedge(state.add_read("A"), state.add_write("B"), dace.Memlet("A[0:4]"))
     with pytest.raises(TypeError, match="'B' is complex"):
         run_error(ErrorAnalysisConfig(ExperimentConfig(name="z", program=sdfg), precisions=[{}], reference="fp64"))
+
+
+@dace.program
+def _scaled(a: dace.float64[N], c: dace.float64[N], s: dace.float64) -> None:
+    for i in dace.map[0:N]:
+        c[i] = a[i] * s
+
+
+def test_noise_on_a_scalar_argument_reaches_the_program() -> None:
+    """Reproducer (never remove): the search probes every input, and it stopped at a scalar one."""
+    noise = {"s": Noise(relative=1e-3, relative_dist=stats.uniform(1.0, 1e-9))}
+    experiment = ExperimentConfig(
+        name="scaled", program=_scaled.to_sdfg(), symbols={"N": 8}, scalar_args={"s": 2.0}, inputs={}
+    )
+    (result,) = run_perturbation(PerturbationAnalysisConfig(experiment, noise=noise, n_samples=1))
+    args = make_call_args(experiment.program, experiment, np.random.default_rng(0), noise)
+
+    assert result.errors["c"].rel_max == pytest.approx(1e-3)
+    assert args["s"] == pytest.approx(2.002) and np.isscalar(args["s"])

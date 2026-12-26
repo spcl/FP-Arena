@@ -1789,6 +1789,32 @@ def test_a_conditional_with_a_stochastic_arm_compiles(dtype: dace.typeclass) -> 
     _ternary_sdfg(dtype).compile()
 
 
+@pytest.mark.parametrize(
+    "code, dtype, inputs, expected",
+    [
+        ("t = n\no = t if _a > 0 else 0.0", dace.float32, [1.0, -1.0], [2, 0]),
+        ("o = int(_a) * 3 if _a > 1.0 else 0", dace.float16sr, [1001.0, 0.0], [3003, 0]),
+    ],
+)
+def test_a_conditional_keeps_arms_that_are_not_stochastic(
+    code: str, dtype: dace.typeclass, inputs: list[float], expected: list[int]
+) -> None:
+    """Reproducer (never remove): a local without a type crashed the pass, and an integer arm was rounded to the
+    stochastic type that it reads."""
+    sdfg = dace.SDFG("conditional_arms")
+    sdfg.add_array("A", [2], dace.float64)
+    sdfg.add_array("O", [2], dace.int64)
+    sdfg.add_symbol("n", dace.int32)
+    memlets = {"_a": dace.Memlet("A[i]")}, code, {"o": dace.Memlet("O[i]")}
+    sdfg.add_state().add_mapped_tasklet("t", {"i": "0:2"}, *memlets, external_edges=True)
+    change_and_propagate_fp_types(sdfg, {"A": dtype})
+    result = np.zeros(2, np.int64)
+
+    sdfg(A=np.array(inputs), O=result, n=2)
+
+    np.testing.assert_array_equal(result, expected)
+
+
 @pytest.mark.gpu
 def test_half_ternary_compiles_on_gpu() -> None:
     sdfg = _ternary_sdfg()

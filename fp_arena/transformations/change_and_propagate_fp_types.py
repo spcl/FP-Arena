@@ -1048,8 +1048,7 @@ class _HalfTernaryCaster(ast.NodeTransformer):
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
         self.generic_visit(node)
         arms = (node.body, node.orelse)
-        read = [self._symbols[n].base_type for a in arms for n in _expr_names(ast.unparse(a)) if n in self._symbols]
-        stochastic = [dtype for dtype in read if isinstance(dtype, SRFloat)]
+        stochastic = [dtype for a in arms if (dtype := self.stochastic_type(a)) is not None]
         if stochastic:
             common = max(stochastic, key=lambda dtype: dtype.bytes).to_string()
             node.body, node.orelse = (_dace_cast(a, common) for a in arms)
@@ -1060,6 +1059,27 @@ class _HalfTernaryCaster(ast.NodeTransformer):
         common = dace.dtypes.result_type_of(*types).to_string()
         node.body, node.orelse = (_dace_cast(a, common) for a in arms)
         return node
+
+    def stochastic_type(self, expr: ast.AST) -> SRFloat | None:
+        """The stochastic type that C++ gives *expr*, if any. DaCe's inference says double for ``x * 2.0``."""
+        if isinstance(expr, ast.Name):
+            dtype = self._symbols.get(expr.id)
+            return dtype.base_type if dtype is not None and isinstance(dtype.base_type, SRFloat) else None
+        if isinstance(expr, (ast.Compare, ast.BoolOp)) or (isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not)):
+            return None
+        parts: Iterable[ast.AST] = ast.iter_child_nodes(expr)
+        if isinstance(expr, ast.Call):
+            cast = ast.unparse(expr.func).removeprefix("dace.")
+            if cast in dace.dtypes.TYPECLASS_STRINGS:
+                dtype = type_inference.infer_expr_type(ast.unparse(expr), self._symbols)
+                return dtype if isinstance(dtype, SRFloat) else None
+            parts = expr.args
+        elif isinstance(expr, ast.IfExp):
+            parts = (expr.body, expr.orelse)
+        elif isinstance(expr, ast.Subscript):
+            parts = (expr.value,)
+        found = [dtype for part in parts if (dtype := self.stochastic_type(part)) is not None]
+        return max(found, key=lambda dtype: dtype.bytes, default=None)
 
 
 # ``pow(half, double)`` is ambiguous on the CPU
