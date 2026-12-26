@@ -2,20 +2,20 @@
 """
 heat3d with its state arrays stored in blocked floating-point storage (int8 payload, one scale per tile).
 
-Four programs advance the same heat3d stencil (``fp_arena.corpus.heat3d``) by ``--steps`` time steps:
+Three programs advance the same heat3d stencil (``fp_arena.corpus.heat3d``) by ``--steps`` time steps:
 
 - ``fp64``: the native program, the reference;
 - ``whole``: A and B are stored blocked; ``BlockedDecode`` -> the native steps -> ``BlockedEncode``
   (whole-array library nodes);
-- ``fused``: every stencil access decodes/encodes in the map (``lower_blocked_storage``); each tile keeps
-  the scale fitted when the input was encoded;
-- ``fused+rescale``: as ``fused``, with a ``BlockedRescale`` after every half step that refits every tile's
-  scale to the values it now holds.
+- ``fused``: every stencil read decodes in the map, and every half step stores whole tiles
+  (``lower_blocked_storage``): each output tile is decoded into a local buffer, the stencil writes the cells
+  it covers, and the tile is refitted to its new maximum and encoded once.
 
-The initial A and B are zero-mean normal fields (seed 0), which diffusion shrinks: fixed scales then spend
-fewer payload levels on the shrinking values, which a rescale wins back. It prints, per program, the error of the final A against fp64 (maximum and RMS, relative to max|A|) and the
-median wall time of ``--reps`` runs (compiled once, inputs copied outside the timed call). ``--gpu`` transforms
-every program to run on an NVIDIA GPU (the times then include the host-device copies).
+The initial A and B are zero-mean normal fields (seed 0). It prints, per program, the error of the final A
+against fp64 (maximum and RMS, relative to max|A|), the number of refused stores and the median wall time of
+``--reps`` runs (compiled once, inputs copied outside the timed call). ``--gpu`` transforms every program to
+run on an NVIDIA GPU, a thread block per tile in ``fused`` (the times then include the host-device copies).
+``--gpu`` needs dace-extended.
 
     python examples/blocked_heat3d.py --n 24 --steps 4
     python examples/blocked_heat3d.py --n 24 --steps 4 --gpu
@@ -123,10 +123,9 @@ def whole_sdfg(problem: Problem) -> dace.SDFG:
     return sdfg
 
 
-def fused_sdfg(problem: Problem, rescale: bool) -> fp_arena.BlockedLoweringResult:
-    """Every stencil access decodes/encodes in its map; with ``rescale``, refit the written array after each half step."""
-    name = "blocked_heat3d_fused_rescale" if rescale else "blocked_heat3d_fused"
-    sdfg = dace.SDFG(name)
+def fused_sdfg(problem: Problem, gpu: bool) -> fp_arena.BlockedLoweringResult:
+    """Every stencil read decodes in its map, every half step stores whole tiles."""
+    sdfg = dace.SDFG("blocked_heat3d_fused")
     sdfg.add_symbol("N", dace.int64)
     x, y, z = problem.dtype.format.tile
     grid = [f"int_ceil(N, {extent})" for extent in (z, y, x)]
@@ -150,21 +149,8 @@ def fused_sdfg(problem: Problem, rescale: bool) -> fp_arena.BlockedLoweringResul
         lanes = [f"({coordinate}) % {extent}" for coordinate, extent in zip(index, (z, y, x))]
         return f"{array}[{', '.join(blocks + lanes)}]"
 
-    states = add_steps(sdfg, problem, "V", cell)
-    lowered = fp_arena.lower_blocked_storage(sdfg, bindings)
-    if rescale:
-        for state_label in [state.label for state in states]:
-            array = state_label.split("_")[1]
-            state = next(state for state in lowered.sdfg.states() if state.label == state_label)
-            status = f"V{array}_rescale_status"
-            if status not in lowered.sdfg.arrays:
-                lowered.sdfg.add_array(status, lowered.sdfg.arrays[f"V{array}"].shape, dace.int32)
-            refit = lowered.sdfg.add_state_after(state, f"rescale_{state_label}")
-            fp_arena.add_blocked_rescale(
-                refit, problem.dtype, (f"V{array}", f"S{array}", status), ("N", "N", "N"), label=f"rescale_{array}"
-            )
-        lowered.sdfg.validate()
-    return lowered
+    add_steps(sdfg, problem, "V", cell)
+    return fp_arena.lower_blocked_storage(sdfg, bindings, gpu=gpu)
 
 
 def median_time(run: Callable[[], Any], reps: int) -> float:
@@ -270,22 +256,22 @@ def main() -> None:
         ("whole", *error(decoded(result["VA"], result["SA"]), reference_a), 0, median_time(run_whole, arguments.reps))
     )
 
-    for label, rescale in (("fused", False), ("fused+rescale", True)):
-        lowered = fused_sdfg(problem, rescale)
-        program = compile_program(lowered.sdfg, arguments.gpu)
-        statuses = [name for name, descriptor in lowered.sdfg.arrays.items() if name.endswith("status")]
+    lowered = fused_sdfg(problem, arguments.gpu)
+    program = compile_program(lowered.sdfg, arguments.gpu)
 
-        def run_fused() -> tuple[np.ndarray, dict[str, np.ndarray]]:
-            arrays = {name: np.zeros(concrete_shape(lowered.sdfg.arrays[name].shape, n), np.int32) for name in statuses}
-            actual_a = initial_a.copy()
-            program(A=actual_a, B=initial_b.copy(), N=n, **arrays)
-            return actual_a, arrays
+    def run_fused() -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        arrays = {
+            array.status: np.zeros(concrete_shape(lowered.sdfg.arrays[array.status].shape, n), np.int32)
+            for array in lowered.arrays.values()
+        }
+        actual_a = initial_a.copy()
+        program(A=actual_a, B=initial_b.copy(), N=n, **arrays)
+        return actual_a, arrays
 
-        actual_a, arrays = run_fused()
-        # A refused store keeps its tile's old payload and scale: count them instead of stopping, since a
-        # refit to the current maximum leaves no headroom for the next half step (see docs/blocked.md)
-        failed = sum(int(np.count_nonzero(status)) for status in arrays.values())
-        rows.append((label, *error(actual_a, reference_a), failed, median_time(run_fused, arguments.reps)))
+    actual_a, arrays = run_fused()
+    # A refused store (a non-finite value) keeps its tile's old payload and scale: count them, do not stop
+    failed = sum(int(np.count_nonzero(status)) for status in arrays.values())
+    rows.append(("fused", *error(actual_a, reference_a), failed, median_time(run_fused, arguments.reps)))
 
     print(f"heat3d N={n} steps={problem.steps} format={problem.dtype.typename} reps={arguments.reps}")
     print(f"{'program':<15} {'max rel err':>12} {'rms rel err':>12} {'failed stores':>14} {'median ms':>10}")

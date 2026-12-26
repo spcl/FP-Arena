@@ -2,6 +2,28 @@
 
 # Changelog
 
+## 0.6.0 (2026-12-26)
+
+Fused blocked storage now compresses with a fresh scale for every stored tile.
+
+- A map that writes a blocked array stores whole tiles. Each output tile is decoded, updated, refitted to its largest
+  value and encoded inside the map. A store no longer reports `out_of_range` for a value that outgrew the first scale.
+- New: `lower_blocked_storage(..., gpu=True)` runs a thread block per tile and a thread per element. It needs
+  `fp-arena[dace-extended]`.
+- Removed: `rescale_blocked_map_outputs`. Call `lower_blocked_storage` instead, every store refits. Write the map over
+  the logical cells (`V[int_floor(i, 4), i % 4]` for `i` in `0:N`), not over blocks with constant lanes. Output-only
+  arguments are now read once at the start: pass finite values, for example zeros.
+- `lower_blocked_storage` now refuses a store outside a map, a store that is not at the map's own parameters plus
+  constant offsets, a map that reads the array it stores at another cell, a storing map that reads and writes a native
+  array, and, with `gpu=True`, a tile of more than 1024 elements.
+- `BlockedEncode` and `BlockedRescale` read and encode each element once. A refused tile now gives every element the
+  failure code. A non-finite value fails only its own element.
+- `BlockedEncode` has two new inputs, `_values` and `_scales`, so that a refused tile keeps them on a GPU too.
+  `add_blocked_encode` wires them. If you build the node yourself, connect both arrays as inputs. A transient payload or
+  scale array that nothing wrote before now starts as zeros.
+- A tile of `(1, 1, 1)` now compiles in the fused store.
+- `examples/blocked_heat3d.py` has no `fused+rescale` program any more, since `fused` refits.
+
 ## 0.5.0 (2026-12-26)
 
 - The extra `extended` is renamed: install `fp-arena[dace-extended]`. It requires dace-extended 1.2.0. The extra `dace`

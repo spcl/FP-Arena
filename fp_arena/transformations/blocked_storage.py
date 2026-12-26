@@ -1,14 +1,14 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""Binding records, checked SoA lowering, and whole-block rescaling."""
+"""Binding records, checked SoA lowering with tile-scoped stores, and whole-block rescaling."""
 
 from __future__ import annotations
 
 import copy
 import json
+import math
 import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from itertools import product
 from typing import Any
 
 import dace
@@ -18,21 +18,24 @@ from dace.sdfg import utils as sdfg_utils
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 
+from fp_arena import flavour
 from fp_arena.blocked_nodes import (
     add_blocked_decode,
     add_blocked_encode,
     add_blocked_rescale,
     add_map_read,
-    add_map_write,
+    array_memlet,
     decode_code,
     expand_inline,
-    fit_scale_call,
-    lane_declarations,
+    lane_payload_code,
+    lane_status_code,
     lane_geometry,
     logical_tile,
-    normalize_symbolic_expression,
+    magnitude_code,
     symbolic_dimensions_match,
     symbolic_expressions_match,
+    tile_fit_lines,
+    unify_floor,
 )
 from fp_arena.dtypes import BlockedFloat, blocked_float
 from fp_arena.transformations.change_and_propagate_fp_types import (
@@ -43,6 +46,8 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 )
 
 POLICIES = ("linear", "power_of_two")
+#: The most threads a CUDA or HIP thread block holds.
+GPU_BLOCK_THREADS = 1024
 NATIVE_DTYPES = {"float32": dace.float32, "float64": dace.float64}
 STATUS_NAMES = {
     1: "out_of_range",
@@ -325,50 +330,10 @@ def check_view_aliases(sdfg: dace.SDFG, bindings: Mapping[str, BlockedBinding]) 
                 raise BlockedLoweringError(f"view {access.data!r} aliases blocked array {target.data!r}")
 
 
-def validate_write_mapping(plan: AccessPlan) -> None:
-    """Prove each map iteration writes a distinct cell in the supported index subset."""
-    if plan.entry is None:
-        return
-    rank = len(plan.binding.logical_shape)
-    blocks = plan.coordinates[:rank]
-    within = plan.coordinates[rank:]
-    tile = logical_tile(plan.binding.tile, rank)
-    for parameter in plan.entry.map.params:
-        recovered = False
-        symbol = pystr_to_symbolic(parameter)
-        for dimension, extent in enumerate(tile):
-            block = normalize_symbolic_expression(blocks[dimension])
-            lane = normalize_symbolic_expression(within[dimension])
-            candidates = [block] if extent == 1 else []
-            if extent > 1:
-                for expression in (block, lane):
-                    if expression.func in (symbolic.int_floor, symbolic.CMod):
-                        arguments = list(expression.args)
-                        if arguments and arguments[-1] == extent:
-                            candidates.append(arguments[0])
-            for candidate in candidates:
-                if candidate.free_symbols != {symbol}:
-                    continue
-                difference = pystr_to_symbolic(f"({candidate}) - ({parameter})")
-                expected_block = pystr_to_symbolic(f"int_floor({candidate}, {extent})")
-                expected_lane = pystr_to_symbolic(f"({candidate}) % {extent}")
-                if symbol not in difference.free_symbols and symbolic_expressions_match(block, expected_block):
-                    if symbolic_expressions_match(lane, expected_lane):
-                        recovered = True
-                if extent == 1 and symbolic_expressions_match(block, candidate) and symbolic_expressions_match(lane, 0):
-                    recovered = True
-            if symbolic_expressions_match(block, symbol) and lane.is_Integer and 0 <= int(lane) < extent:
-                recovered = True
-        if not recovered:
-            raise BlockedLoweringError(
-                f"blocked write mapping does not prove exclusive output for map parameter {parameter!r}"
-            )
-
 
 def collect_access_plans(
     sdfg: dace.SDFG,
     bindings: Mapping[str, BlockedBinding],
-    tile_rescale_entry: nodes.MapEntry | None = None,
 ) -> list[AccessPlan]:
     check_view_aliases(sdfg, bindings)
     scales_names = {binding.scales for binding in bindings.values()}
@@ -414,123 +379,79 @@ def collect_access_plans(
                 if isinstance(edge.src.out_connectors.get(edge.src_conn), dace.dtypes.pointer):
                     raise BlockedLoweringError("pointer/bulk blocked tasklet outputs are not supported")
                 entry = scopes[edge.src]
-                mapped_exit = state.exit_node(entry) if entry is not None else None
-                if entry is not None and (scopes[entry] is not None or edge.dst is not mapped_exit):
+                if entry is None:
+                    raise BlockedLoweringError(
+                        f"blocked store to {data.data!r} outside a map: a store owns whole tiles, write it in a map"
+                    )
+                mapped_exit = state.exit_node(entry)
+                if scopes[entry] is not None or edge.dst is not mapped_exit:
                     raise BlockedLoweringError("blocked write must cross one top-level arithmetic map exit")
-                if entry is None and not isinstance(edge.dst, nodes.AccessNode):
-                    raise BlockedLoweringError("unscoped blocked write has an invalid destination")
-                plan = AccessPlan("write", binding, state, edge, edge.src, entry, mapped_exit, coordinates)
-                if tile_rescale_entry is None or entry is not tile_rescale_entry:
-                    validate_write_mapping(plan)
-                plans.append(plan)
+                plans.append(AccessPlan("write", binding, state, edge, edge.src, entry, mapped_exit, coordinates))
                 continue
             raise BlockedLoweringError(f"unsupported blocked access {edge.src} -> {edge.dst}")
-    # Direct read-modify-write tasklets are legal: every input is decoded into a native
-    # transient before the arithmetic tasklet, and its exclusive output is encoded afterwards.
-    # WCR, aliasing output iterations, and multiple writers remain rejected below.
-    writes: dict[tuple[Any, Any, str], list[AccessPlan]] = {}
-    reads: dict[tuple[Any, Any, str], list[AccessPlan]] = {}
-    write_scopes: dict[tuple[Any, str], set[int]] = {}
-    for plan in plans:
-        key = (plan.state, plan.entry, plan.binding.values)
-        if plan.kind == "read":
-            reads.setdefault(key, []).append(plan)
-            continue
-        writes.setdefault(key, []).append(plan)
-        scope_key = (plan.state, plan.binding.values)
-        write_scopes.setdefault(scope_key, set()).add(id(plan.entry))
-    for (state, values), entries in write_scopes.items():
-        if len(entries) > 1:
-            raise BlockedLoweringError(
-                f"multiple maps writing blocked array {values!r} in state {state.label!r} are not supported"
-            )
-    for key, output_writers in writes.items():
-        state, entry, _ = key
-        selected_for_rescale = tile_rescale_entry is not None and entry is tile_rescale_entry
-        if len(output_writers) > 1 and not selected_for_rescale:
-            raise BlockedLoweringError("multiple writers of one blocked array in a map/state are not supported")
-        for write in output_writers:
-            for read in reads.get(key, []):
-                if selected_for_rescale:
-                    rank = len(read.binding.logical_shape)
-                    different_cells = read.coordinates[:rank] != write.coordinates[:rank]
-                else:
-                    different_cells = read.coordinates != write.coordinates
-                if different_cells:
-                    raise BlockedLoweringError(
-                        "a blocked map may read and write the same array only within its exclusive output cell/tile"
-                    )
+    check_store_groups(plans)
     return plans
 
 
-def outer_write_edge(plan: AccessPlan) -> Any:
-    if plan.exit_node is None or not isinstance(plan.edge.dst, nodes.MapExit):
-        raise BlockedLoweringError("map-output rescale requires writes through the selected map exit")
-    inner = plan.edge.dst_conn
-    expected = f"OUT_{inner[3:]}" if isinstance(inner, str) and inner.startswith("IN_") else None
-    candidates = [
-        edge
-        for edge in plan.state.out_edges(plan.exit_node)
-        if edge.data is not None
-        and edge.data.data == plan.binding.values
-        and (expected is None or edge.src_conn == expected)
-    ]
-    if len(candidates) != 1:
-        raise BlockedLoweringError("map-output rescale requires one unambiguous outer memlet path per lane")
-    return candidates[0]
+def check_store_groups(plans: list[AccessPlan]) -> None:
+    """Refuse stores the tile-scoped lowering cannot own: two writers of one array, or a read of the stored
+    array at another cell (another tile may already be re-encoded while it is read)."""
+    for write in plans:
+        if write.kind != "write":
+            continue
+        assert write.entry is not None  # Guaranteed by collect_access_plans.
+        label, values = write.entry.map.label, write.binding.values
+        for other in plans:
+            if other is write or other.state is not write.state or other.binding.values != values:
+                continue
+            if other.kind == "write" and other.entry is not write.entry:
+                raise BlockedLoweringError(
+                    f"multiple maps writing blocked array {values!r} in state {write.state.label!r} are not supported"
+                )
+            if other.entry is not write.entry:
+                continue
+            if other.kind == "write":
+                raise BlockedLoweringError(f"map {label!r} writes blocked array {values!r} more than once")
+            if other.coordinates != write.coordinates:
+                raise BlockedLoweringError(
+                    f"map {label!r} reads blocked array {values!r} at another cell than it stores: another tile "
+                    "may already be re-encoded while it is read; read from a different array"
+                )
+        store_parameters(write)
 
 
-def validate_map_output_groups(
-    plans: list[AccessPlan], entry: nodes.MapEntry
-) -> dict[str, list[AccessPlan]]:
-    groups: dict[str, list[AccessPlan]] = {}
-    for plan in plans:
-        if plan.kind == "write" and plan.entry is entry:
-            groups.setdefault(plan.binding.values, []).append(plan)
-    if not groups:
-        raise BlockedLoweringError("selected map has no marked blocked outputs")
-    for values_name, output_plans in groups.items():
-        binding = output_plans[0].binding
-        state = output_plans[0].state
-        if any(
-            plan.binding.values == values_name and plan.state is state and plan.entry is not entry
-            for plan in plans
+def store_parameters(plan: AccessPlan) -> tuple[tuple[str, Any], ...]:
+    """The map parameter ``p`` and constant offset ``c`` of each dimension of a store:
+    ``V[int_floor(p + c, T), (p + c) % T]``."""
+    assert plan.entry is not None  # Guaranteed by collect_access_plans.
+    rank = len(plan.binding.logical_shape)
+    params = plan.entry.map.params
+    found: list[tuple[str, Any]] = []
+    for dimension, extent in enumerate(logical_tile(plan.binding.tile, rank)):
+        block, lane = plan.coordinates[dimension], plan.coordinates[rank + dimension]
+        floor = unify_floor(block)
+        cell = floor.args[0] if floor.func == symbolic.int_floor and floor.args[1] == extent else floor
+        used = [name for name in params if pystr_to_symbolic(name) in cell.free_symbols]
+        if len(used) != 1:
+            break
+        offset = cell - pystr_to_symbolic(used[0])
+        if any(pystr_to_symbolic(name) in offset.free_symbols for name in params):
+            break
+        lanes = [f"({cell}) % {extent}", *(["0"] if extent == 1 else [])]
+        if not symbolic_expressions_match(block, f"int_floor({cell}, {extent})") or not any(
+            symbolic_expressions_match(lane, expected) for expected in lanes
         ):
-            raise BlockedLoweringError(
-                "map-output rescale forbids other accesses to a selected output in the same state"
-            )
-        rank = len(binding.logical_shape)
-        tile = logical_tile(binding.tile, rank)
-        if len(entry.map.params) != rank or len(entry.map.range) != rank:
-            raise BlockedLoweringError("map-output rescale requires one block-grid parameter per logical dimension")
-        for dimension, parameter in enumerate(entry.map.params):
-            begin, end, step = entry.map.range[dimension]
-            expected_end = pystr_to_symbolic(binding.block_grid[dimension]) - 1
-            if begin != 0 or step != 1 or not symbolic_expressions_match(end, expected_end):
-                raise BlockedLoweringError("map-output rescale requires exactly one iteration per output block")
-            if any(plan.coordinates[dimension] != parameter for plan in output_plans):
-                raise BlockedLoweringError("map-output rescale requires direct block-grid output coordinates")
-        lanes = {}
-        for plan in output_plans:
-            outer_write_edge(plan)
-            lane_parts: list[int] = []
-            for coordinate, extent in zip(plan.coordinates[rank:], tile):
-                try:
-                    parsed = int(pystr_to_symbolic(coordinate))
-                except (TypeError, ValueError) as error:
-                    raise BlockedLoweringError("map-output rescale requires constant within-tile lanes") from error
-                if not 0 <= parsed < extent:
-                    raise BlockedLoweringError("map-output rescale lane lies outside the physical tile")
-                lane_parts.append(parsed)
-            lane = tuple(lane_parts)
-            if lane in lanes:
-                raise BlockedLoweringError("map-output rescale found duplicate writers of one physical lane")
-            lanes[lane] = plan
-        expected_lanes = set(product(*(range(extent) for extent in tile)))
-        if set(lanes) != expected_lanes:
-            raise BlockedLoweringError("map-output rescale requires every lane of every exclusive output tile")
-        groups[values_name] = [lanes[lane] for lane in sorted(lanes)]
-    return groups
+            break
+        found.append((used[0], offset))
+    if len(found) != rank or sorted(name for name, _ in found) != sorted(params):
+        raise BlockedLoweringError(
+            f"map {plan.entry.map.label!r} must store {plan.binding.values!r} at its own parameters plus constant "
+            "offsets, one per dimension: V[int_floor(p + c, T), ..., (p + c) % T, ...]"
+        )
+    for name in params:
+        if plan.entry.map.range[params.index(name)][2] != 1:
+            raise BlockedLoweringError(f"map {plan.entry.map.label!r} must have unit steps to store blocked arrays")
+    return tuple(found)
 
 
 def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
@@ -564,183 +485,382 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
     plan.tasklet.in_connectors[destination_connector] = compute_type
 
 
-def rewrite_write(sdfg: dace.SDFG, plan: AccessPlan, index: int, status_name: str) -> None:
-    state, edge, binding = plan.state, plan.edge, plan.binding
-    dtype = binding.dtype
-    compute_type = dtype.compute_typeclass
-    scale_type = dtype.scale_typeclass
-    code = f"""
-        auto fp_result = fp_arena::blocked::encode<{dtype.compute_ctype}>(_value, _scale);
-        _status = _old_status;
-        if (fp_result.code == fp_arena::blocked::status::ok) {{
-            _data[0] = fp_result.value;
-        }} else if (_status == 0) {{
-            _status = static_cast<std::int32_t>(fp_result.code);
-        }}
+@dataclass(frozen=True)
+class TileScope:
+    """The outer map over the output tiles of one store, with its tile and lane parameters.
+
+    ``covered`` is the C++ condition that the map writes the logical cell of the current lane. With ``gpu`` the
+    tile map is a kernel, every lane map a thread block and the tile buffers shared memory.
     """
-    codec = state.add_tasklet(
-        f"blocked_encode_{binding.values}_{index}",
-        {"_value": compute_type, "_scale": scale_type, "_old_status": dace.int32},
-        {"_data": dace.pointer(dace.int8), "_status": dace.int32},
-        code,
-        language=dace.Language.CPP,
-    )
-    codec.in_connectors.update({"_value": compute_type, "_scale": scale_type, "_old_status": dace.int32})
-    codec.out_connectors.update({"_data": dace.pointer(dace.int8), "_status": dace.int32})
-    destination, destination_connector = edge.dst, edge.dst_conn
-    source_connector = edge.src_conn
-    original_memlet = dace.Memlet.from_memlet(edge.data)
-    original_memlet.dynamic = True
-    state.remove_edge(edge)
-    temporary_name, _ = sdfg.add_scalar(
-        f"blocked_compute_{binding.values}_{index}", compute_type, transient=True, find_new_name=True
-    )
-    temporary = state.add_access(temporary_name)
-    state.add_edge(plan.tasklet, source_connector, temporary, None, dace.Memlet(data=temporary_name))
-    state.add_edge(temporary, None, codec, "_value", dace.Memlet(data=temporary_name))
-    plan.tasklet.out_connectors[source_connector] = compute_type
-    rank = len(binding.logical_shape)
-    scale_expression = f"{binding.scales}[{', '.join(plan.coordinates[:rank])}]"
-    add_map_read(sdfg, state, plan.entry, binding.scales, scale_expression, codec, "_scale")
-    status_expression = f"{status_name}[{', '.join(plan.coordinates)}]"
-    add_map_read(sdfg, state, plan.entry, status_name, status_expression, codec, "_old_status")
-    new_edge = state.add_edge(codec, "_data", destination, destination_connector, original_memlet)
-    if isinstance(destination, nodes.MapExit):
-        destination.in_connectors[destination_connector] = _connector_type(
-            destination, sdfg.arrays[binding.values], new_edge.data, dace.int8, output=False
-        )
-    add_map_write(sdfg, state, plan.exit_node, status_name, status_expression, codec, "_status")
+
+    state: dace.SDFGState
+    entry: nodes.MapEntry
+    exit_node: nodes.MapExit
+    tiles: tuple[str, ...]
+    lanes: tuple[str, ...]
+    tile: tuple[int, ...]
+    covered: str
+    gpu: bool
+
+    def lane_map(self, label: str) -> tuple[nodes.MapEntry, nodes.MapExit]:
+        """A map over the lanes of one tile; it becomes the thread-block map on a GPU."""
+        schedule = dace.ScheduleType.GPU_ThreadBlock if self.gpu else dace.ScheduleType.Default
+        ranges = {lane: f"0:{extent}" for lane, extent in zip(self.lanes, self.tile)}
+        entry, exit_node = self.state.add_map(label, ranges, schedule=schedule)
+        return entry, exit_node
+
+    def once_map(self, label: str) -> tuple[nodes.MapEntry, nodes.MapExit]:
+        """A map over the first lane only: per tile work that one thread of the block does on a GPU."""
+        schedule = dace.ScheduleType.GPU_ThreadBlock if self.gpu else dace.ScheduleType.Default
+        ranges = {f"fp_once_{dimension}": "0:1" for dimension in range(len(self.lanes))}
+        entry, exit_node = self.state.add_map(label, ranges, schedule=schedule)
+        return entry, exit_node
+
+    def cell(self, name: str) -> str:
+        return f"{name}[{', '.join([*self.tiles, *self.lanes])}]"
+
+    def scale(self, name: str) -> str:
+        return f"{name}[{', '.join(self.tiles)}]"
+
+    def lane(self, name: str) -> str:
+        return f"{name}[{', '.join(self.lanes)}]"
 
 
-def map_output_rescale_code(binding: BlockedBinding, blocks: list[str]) -> str:
-    dtype = binding.dtype
-    compute = dtype.compute_ctype
-    rank = len(binding.logical_shape)
-    volume = dtype.format.volume
-    _, _, valid = lane_geometry(binding.tile, binding.logical_shape, blocks)
-    native_values = ", ".join(f"_value_{index}" for index in range(volume))
-    old_statuses = ", ".join(f"_old_status_{index}" for index in range(volume))
-    lines = [
-        f"const {compute} fp_native[{volume}] = {{{native_values}}};",
-        f"const std::int32_t fp_prior[{volume}] = {{{old_statuses}}};",
-        "bool fp_prior_ok = true;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "_status[fp_offset] = fp_prior[fp_offset];",
-        "fp_prior_ok = fp_prior_ok && fp_prior[fp_offset] == 0;",
-        "}",
-        "if (fp_prior_ok) {",
-        f"{compute} fp_max = 0;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, binding.tile),
-        f"if ({valid}) {{",
-        "if (!std::isfinite(fp_native[fp_offset])) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
-        "} else {",
-        "fp_max = std::max(fp_max, std::abs(fp_native[fp_offset]));",
-        "}",
-        "}",
-        "}",
-        f"auto fp_fitted = {fit_scale_call(dtype, 'fp_max')};",
-        "if (fp_fitted.code != fp_arena::blocked::status::ok && _status[0] == 0) {",
-        "_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
-        "}",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, binding.tile),
-        f"if ({valid} && _status[fp_offset] == 0) {{",
-        f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_native[fp_offset], fp_fitted.value);",
-        "if (fp_result.code != fp_arena::blocked::status::ok) {",
-        "_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
-        "}",
-        "}",
-        "}",
-        "bool fp_ok = true;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "fp_ok = fp_ok && _status[fp_offset] == 0;",
-        "}",
-        "if (fp_ok) {",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, binding.tile),
-        f"if ({valid}) {{",
-        "_values[fp_offset] = fp_arena::blocked::encode<"
-        f"{compute}>(fp_native[fp_offset], fp_fitted.value).value;",
-        "} else {",
-        "_values[fp_offset] = 0;",
-        "}",
-        "}",
-        "_scale = fp_fitted.value;",
-        "} else {",
-        # An uncommitted tile keeps its old payload and scale: every output is written on every path
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _values[fp_offset] = _old_values[fp_offset]; }}",
-        "_scale = _old_scale;",
-        "}",
-        "} else {",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _values[fp_offset] = _old_values[fp_offset]; }}",
-        "_scale = _old_scale;",
-        "}",
-    ]
-    return "\n".join(lines)
-
-
-def rewrite_map_output_group(
+def wrap_in_tile_maps(
     sdfg: dace.SDFG,
-    output_plans: list[AccessPlan],
-    status_name: str,
-) -> None:
-    first = output_plans[0]
-    state, entry, binding = first.state, first.entry, first.binding
-    assert entry is not None  # Guaranteed by validate_map_output_groups.
-    rank = len(binding.logical_shape)
-    tile = logical_tile(binding.tile, rank)
-    volume = binding.tile[0] * binding.tile[1] * binding.tile[2]
-    blocks = list(entry.map.params)
-    compute_type = NATIVE_DTYPES[binding.compute_dtype]
-    inputs = {f"_value_{index}": compute_type for index in range(volume)}
-    inputs.update({f"_old_status_{index}": dace.int32 for index in range(volume)})
-    inputs.update({"_old_values": dace.pointer(dace.int8), "_old_scale": NATIVE_DTYPES[binding.scale_dtype]})
+    state: dace.SDFGState,
+    entry: nodes.MapEntry,
+    parameters: tuple[tuple[str, Any], ...],
+    tile: tuple[int, ...],
+    gpu: bool,
+) -> tuple[TileScope, nodes.MapEntry, nodes.MapExit]:
+    """Nest the map ``entry`` in an outer map over its output tiles and a map over the lanes of one tile.
+
+    ``entry`` keeps its body and runs once per lane, at the logical cell of the lane clamped into its old range:
+    lanes outside the range recompute a cell of the same tile and drop the result, so no lane reads outside the
+    arrays. An empty range stays empty: no tile runs. Returns the tile scope and the lane map;
+    the caller connects the lane-map exit.
+    """
+    rank = len(parameters)
+    tiles = tuple(f"fp_tile_{dimension}" for dimension in range(rank))
+    lanes = tuple(f"fp_lane_{dimension}" for dimension in range(rank))
+    label = entry.map.label
+    outer_ranges = {}
+    covered = []
+    for dimension, (parameter, offset) in enumerate(parameters):
+        index = entry.map.params.index(parameter)
+        begin, end, _ = entry.map.range[index]
+        extent = tile[dimension]
+        cell = f"{tiles[dimension]} * {extent} + {lanes[dimension]}"
+        # One past the first tile when the range is empty, since a tile would run the body at a clamped cell
+        first, last = begin + offset, end + offset
+        start = f"int_floor({first}, {extent}) + Max(0, Min(1, ({begin}) - ({end})))"
+        outer_ranges[tiles[dimension]] = f"{start}:int_floor({last}, {extent}) + 1"
+        covered.append(f"{cell} >= {symbolic.symstr(first, cpp_mode=True)}")
+        covered.append(f"{cell} <= {symbolic.symstr(last, cpp_mode=True)}")
+        clamped = pystr_to_symbolic(f"Min(Max({cell} - ({offset}), {begin}), {end})")
+        entry.map.range[index] = (clamped, clamped, 1)
+    schedule = dace.ScheduleType.GPU_Device if gpu else entry.map.schedule
+    entry.map.schedule = dace.ScheduleType.Sequential
+    outer_entry, outer_exit = state.add_map(f"{label}_tiles", outer_ranges, schedule=schedule)
+    scope = TileScope(state, outer_entry, outer_exit, tiles, lanes, tile, " && ".join(covered), gpu)
+    lane_entry, lane_exit = scope.lane_map(f"{label}_lanes")
+    for edge in list(state.in_edges(entry)):
+        state.remove_edge(edge)
+        if edge.data.is_empty():
+            state.add_edge(edge.src, edge.src_conn, outer_entry, None, dace.Memlet())
+            continue
+        memlet = array_memlet(sdfg, edge.data.data)
+        state.add_memlet_path(
+            edge.src, outer_entry, lane_entry, entry, memlet=memlet, src_conn=edge.src_conn, dst_conn=edge.dst_conn
+        )
+    exit_node = state.exit_node(entry)
+    for edge in list(state.out_edges(exit_node)):
+        if edge.data.is_empty():
+            state.remove_edge(edge)
+            state.add_edge(outer_exit, None, edge.dst, edge.dst_conn, dace.Memlet())
+        elif edge.data.wcr is not None:
+            raise BlockedLoweringError(f"map {label!r} stores blocked arrays and has a WCR output, not supported")
+    for node in (lane_entry, entry):
+        if state.in_degree(node) == 0:
+            state.add_edge(outer_entry if node is lane_entry else lane_entry, None, node, None, dace.Memlet())
+    return scope, lane_entry, lane_exit
+
+
+def route_outputs(sdfg: dace.SDFG, scope: TileScope, exit_node: nodes.MapExit, lane_exit: nodes.MapExit) -> None:
+    """Route the remaining (native) outputs of the wrapped map out through the lane and tile maps."""
+    state = scope.state
+    for edge in list(state.out_edges(exit_node)):
+        if isinstance(edge.dst, nodes.MapExit):
+            continue
+        state.remove_edge(edge)
+        state.add_memlet_path(
+            exit_node, lane_exit, scope.exit_node, edge.dst, memlet=array_memlet(sdfg, edge.data.data),
+            src_conn=edge.src_conn, dst_conn=edge.dst_conn,
+        )
+    if state.out_degree(lane_exit) == 0:
+        state.add_edge(lane_exit, None, scope.exit_node, None, dace.Memlet())
+
+
+@dataclass(frozen=True)
+class TileBuffers:
+    """The local containers of one stored array in one tile: its values, maximum, fitted scale and fit status."""
+
+    values: str
+    maximum: str
+    scale: str
+    fit: str
+
+    @staticmethod
+    def add(sdfg: dace.SDFG, binding: BlockedBinding, scope: TileScope) -> TileBuffers:
+        dtype = binding.dtype
+        tile = scope.tile
+        storage = dace.StorageType.GPU_Shared if scope.gpu else dace.StorageType.Default
+        names = []
+        for suffix, shape, typeclass in (
+            ("tile", list(tile), dtype.compute_typeclass),
+            ("tile_max", [1], dtype.compute_typeclass),
+            ("tile_scale", [1], dtype.scale_typeclass),
+            ("tile_fit", [1], dace.int32),
+        ):
+            name, _ = sdfg.add_array(
+                f"{binding.values}_{suffix}", shape, typeclass, storage=storage, transient=True, find_new_name=True
+            )
+            names.append(name)
+        return TileBuffers(*names)
+
+
+def maximum_memlet(buffers: TileBuffers) -> dace.Memlet:
+    return dace.Memlet(f"{buffers.maximum}[0]", wcr="lambda a, b: max(a, b)")
+
+
+def add_tile_load(scope: TileScope, binding: BlockedBinding, buffers: TileBuffers) -> tuple[Any, Any]:
+    """Zero the tile maximum, then one sweep: decode every lane of the old tile into the buffer, and add the
+    magnitude of every lane the map does not write to the maximum (lanes it writes add their new value).
+
+    Returns the access nodes of the loaded buffer and of the partial maximum.
+    """
+    state, dtype = scope.state, binding.dtype
+    compute = dtype.compute_ctype
+    initial = state.add_tasklet(f"{binding.values}_tile_maximum_init", {}, {"codec_maximum"}, "codec_maximum = 0")
+    once_entry, once_exit = scope.once_map(f"{binding.values}_tile_maximum_init")
+    state.add_memlet_path(scope.entry, once_entry, initial, memlet=dace.Memlet())
+    zeroed = state.add_access(buffers.maximum)
+    state.add_memlet_path(
+        initial, once_exit, zeroed, memlet=dace.Memlet(f"{buffers.maximum}[0]"), src_conn="codec_maximum"
+    )
+    load_entry, load_exit = scope.lane_map(f"{binding.values}_tile_load")
+    # The maximum is zeroed before any lane runs: on a GPU the load map ends with a block barrier
+    state.add_edge(zeroed, None, load_entry, None, dace.Memlet())
     codec = state.add_tasklet(
-        f"blocked_rescale_output_{binding.values}",
-        inputs,
-        {
-            "_values": dace.pointer(dace.int8),
-            "_scale": NATIVE_DTYPES[binding.scale_dtype],
-            "_status": dace.pointer(dace.int32),
-        },
-        map_output_rescale_code(binding, blocks),
+        f"{binding.values}_tile_decode",
+        {"codec_data": dace.int8, "codec_scale": dtype.scale_typeclass},
+        {"codec_out": dtype.compute_typeclass, "codec_magnitude": dtype.compute_typeclass},
+        f"codec_out = fp_arena::blocked::decode<{compute}>(codec_data, codec_scale);\n"
+        f"codec_magnitude = ({scope.covered}) ? {compute}(0) : {magnitude_code(compute, 'codec_out')};",
         language=dace.Language.CPP,
     )
-    for index, plan in enumerate(output_plans):
-        assert plan.exit_node is not None  # Guaranteed by outer_write_edge.
-        edge = plan.edge
-        outer = outer_write_edge(plan)
-        outer_access = outer.dst
-        source_connector = edge.src_conn
-        inner_connector = edge.dst_conn
-        outer_connector = outer.src_conn
-        state.remove_edge(edge)
-        state.remove_edge(outer)
-        plan.exit_node.remove_in_connector(inner_connector)
-        plan.exit_node.remove_out_connector(outer_connector)
-        if isinstance(outer_access, nodes.AccessNode) and state.degree(outer_access) == 0:
-            state.remove_node(outer_access)
-        temporary_name, _ = sdfg.add_scalar(
-            f"blocked_rescale_native_{binding.values}_{index}", compute_type, transient=True, find_new_name=True
+    for name, expression, connector in (
+        (binding.values, scope.cell(binding.values), "codec_data"),
+        (binding.scales, scope.scale(binding.scales), "codec_scale"),
+    ):
+        state.add_memlet_path(
+            state.add_read(name), scope.entry, load_entry, codec, memlet=dace.Memlet(expression), dst_conn=connector
         )
-        temporary = state.add_access(temporary_name)
-        state.add_edge(plan.tasklet, source_connector, temporary, None, dace.Memlet(data=temporary_name))
-        state.add_edge(temporary, None, codec, f"_value_{index}", dace.Memlet(data=temporary_name))
-        plan.tasklet.out_connectors[source_connector] = compute_type
-        status_expression = f"{status_name}[{', '.join(plan.coordinates)}]"
-        add_map_read(sdfg, state, entry, status_name, status_expression, codec, f"_old_status_{index}")
-    suffix = ", ".join(f"0:{extent}" for extent in tile)
-    values_expression = f"{binding.values}[{', '.join(blocks)}, {suffix}]"
-    scale_expression = f"{binding.scales}[{', '.join(blocks)}]"
-    status_expression = f"{status_name}[{', '.join(blocks)}, {suffix}]"
-    add_map_read(sdfg, state, entry, binding.values, values_expression, codec, "_old_values")
-    add_map_read(sdfg, state, entry, binding.scales, scale_expression, codec, "_old_scale")
-    exit_node = state.exit_node(entry)
-    add_map_write(sdfg, state, exit_node, binding.values, values_expression, codec, "_values")
-    add_map_write(sdfg, state, exit_node, binding.scales, scale_expression, codec, "_scale")
-    add_map_write(sdfg, state, exit_node, status_name, status_expression, codec, "_status")
+    loaded = state.add_access(buffers.values)
+    state.add_memlet_path(
+        codec, load_exit, loaded, memlet=dace.Memlet(scope.lane(buffers.values)), src_conn="codec_out"
+    )
+    partial = state.add_access(buffers.maximum)
+    state.add_memlet_path(codec, load_exit, partial, memlet=maximum_memlet(buffers), src_conn="codec_magnitude")
+    return loaded, partial
+
+
+def add_lane_store(
+    sdfg: dace.SDFG,
+    write: AccessPlan,
+    scope: TileScope,
+    lane_maps: tuple[nodes.MapEntry, nodes.MapExit],
+    buffers: TileBuffers,
+    loaded: Any,
+) -> tuple[Any, Any, Any]:
+    """Redirect the map's store of ``write`` into the tile buffer, adding its magnitude to the tile maximum.
+    Every lane writes its own cell: the new value, or the ``loaded`` one where the map does not store.
+
+    Returns the access nodes of the computed buffer, of the tile maximum and of the array the map stored into,
+    which keeps the edges to everything that reads the new values.
+    """
+    state, binding, exit_node = write.state, write.binding, write.exit_node
+    assert write.entry is not None and exit_node is not None  # Guaranteed by collect_access_plans.
+    lane_entry, lane_exit = lane_maps
+    compute = binding.dtype.compute_typeclass
+    outer = next(iter(state.out_edges_by_connector(exit_node, f"OUT_{write.edge.dst_conn[3:]}")))
+    state.remove_edge(outer)
+    state.remove_edge(write.edge)
+    exit_node.remove_in_connector(write.edge.dst_conn)
+    exit_node.remove_out_connector(f"OUT_{write.edge.dst_conn[3:]}")
+    value, _ = sdfg.add_scalar(f"{binding.values}_lane_value", compute, transient=True, find_new_name=True)
+    value_access = state.add_access(value)
+    state.add_edge(write.tasklet, write.edge.src_conn, value_access, None, dace.Memlet(data=value))
+    write.tasklet.out_connectors[write.edge.src_conn] = compute
+    store = state.add_tasklet(
+        f"{binding.values}_lane_store",
+        {"codec_value": compute, "codec_loaded": compute},
+        {"codec_out": compute, "codec_magnitude": compute},
+        f"codec_out = ({scope.covered}) ? codec_value : codec_loaded;\n"
+        f"codec_magnitude = {magnitude_code(binding.dtype.compute_ctype, 'codec_value')};",
+        language=dace.Language.CPP,
+    )
+    state.add_edge(value_access, None, store, "codec_value", dace.Memlet(data=value))
+    own_cell = scope.lane(buffers.values)
+    state.add_memlet_path(
+        loaded, lane_entry, write.entry, store, memlet=dace.Memlet(own_cell), dst_conn="codec_loaded"
+    )
+    computed = state.add_access(buffers.values)
+    state.add_memlet_path(store, exit_node, lane_exit, computed, memlet=dace.Memlet(own_cell), src_conn="codec_out")
+    reduced = state.add_access(buffers.maximum)
+    state.add_memlet_path(
+        store, exit_node, lane_exit, reduced, memlet=maximum_memlet(buffers), src_conn="codec_magnitude"
+    )
+    return computed, reduced, outer.dst
+
+
+def add_tile_fit(scope: TileScope, binding: BlockedBinding, buffers: TileBuffers, reduced: Any) -> tuple[Any, Any]:
+    """Fit the tile's scale to its maximum, once per tile (:func:`tile_fit_lines`), and store it in the scales
+    array, or the old scale of a refused tile (a scalar output, which spcl's dace writes back on every path).
+
+    Returns the access nodes of the scale and the tile status.
+    """
+    state, dtype = scope.state, binding.dtype
+    code = [
+        *tile_fit_lines(dtype, "codec_maximum"),
+        "codec_scale = fp_scale;",
+        "codec_fit = fp_fit;",
+        "codec_new_scale = fp_fit == 0 ? fp_scale : codec_old_scale;",
+    ]
+    codec = state.add_tasklet(
+        f"{binding.values}_tile_fit",
+        {"codec_maximum": dtype.compute_typeclass, "codec_old_scale": dtype.scale_typeclass},
+        {"codec_scale": dtype.scale_typeclass, "codec_fit": dace.int32, "codec_new_scale": dtype.scale_typeclass},
+        "\n".join(code),
+        language=dace.Language.CPP,
+    )
+    once_entry, once_exit = scope.once_map(f"{binding.values}_tile_fit")
+    state.add_memlet_path(
+        reduced, once_entry, codec, memlet=dace.Memlet(f"{buffers.maximum}[0]"), dst_conn="codec_maximum"
+    )
+    state.add_memlet_path(
+        state.add_read(binding.scales), scope.entry, once_entry, codec,
+        memlet=dace.Memlet(scope.scale(binding.scales)), dst_conn="codec_old_scale",
+    )
+    state.add_memlet_path(
+        codec, once_exit, scope.exit_node, state.add_write(binding.scales),
+        memlet=dace.Memlet(scope.scale(binding.scales)), src_conn="codec_new_scale",
+    )
+    scale = state.add_access(buffers.scale)
+    fit = state.add_access(buffers.fit)
+    state.add_memlet_path(codec, once_exit, scale, memlet=dace.Memlet(f"{buffers.scale}[0]"), src_conn="codec_scale")
+    state.add_memlet_path(codec, once_exit, fit, memlet=dace.Memlet(f"{buffers.fit}[0]"), src_conn="codec_fit")
+    return scale, fit
+
+
+def tile_encode_code(binding: BlockedBinding, scope: TileScope) -> str:
+    """One lane of a tile store: encode once with the fitted scale, or keep the old payload if the tile fails."""
+    _, _, valid = lane_geometry(binding.tile, binding.logical_shape, list(scope.tiles))
+    return "\n".join(
+        [
+            f"const bool fp_valid = {valid};",
+            f"const std::int32_t fp_code = {lane_status_code('codec_value', 'fp_valid', 'codec_fit')};",
+            "codec_status = codec_old_status != 0 ? codec_old_status : fp_code;",
+            "codec_data = codec_fit != 0 ? codec_old_data : "
+            f"{lane_payload_code(binding.dtype, 'codec_value', 'fp_valid', 'codec_scale')};",
+        ]
+    )
+
+
+def add_tile_encode(
+    scope: TileScope,
+    binding: BlockedBinding,
+    buffers: TileBuffers,
+    inputs: tuple[Any, Any, Any],
+    destination: Any,
+    status: str,
+) -> None:
+    """One sweep over the lanes: encode each lane once, write its payload into ``destination`` and its status."""
+    state, dtype = scope.state, binding.dtype
+    computed, scale, fit = inputs
+    encode_entry, encode_exit = scope.lane_map(f"{binding.values}_tile_encode")
+    codec = state.add_tasklet(
+        f"{binding.values}_tile_encode",
+        {"codec_value": dtype.compute_typeclass, "codec_scale": dtype.scale_typeclass, "codec_fit": dace.int32,
+         "codec_old_data": dace.int8, "codec_old_status": dace.int32},
+        {"codec_data": dace.int8, "codec_status": dace.int32},
+        tile_encode_code(binding, scope),
+        language=dace.Language.CPP,
+    )
+    for access, memlet, connector in (
+        (computed, dace.Memlet(scope.lane(buffers.values)), "codec_value"),
+        (scale, dace.Memlet(f"{buffers.scale}[0]"), "codec_scale"),
+        (fit, dace.Memlet(f"{buffers.fit}[0]"), "codec_fit"),
+    ):
+        state.add_memlet_path(access, encode_entry, codec, memlet=memlet, dst_conn=connector)
+    for name, connector in ((binding.values, "codec_old_data"), (status, "codec_old_status")):
+        state.add_memlet_path(
+            state.add_read(name), scope.entry, encode_entry, codec, memlet=dace.Memlet(scope.cell(name)),
+            dst_conn=connector,
+        )
+    for access, name, connector in (
+        (destination, binding.values, "codec_data"),
+        (state.add_write(status), status, "codec_status"),
+    ):
+        state.add_memlet_path(
+            codec, encode_exit, scope.exit_node, access, memlet=dace.Memlet(scope.cell(name)), src_conn=connector
+        )
+
+
+def lower_tile_store(sdfg: dace.SDFG, writes: list[AccessPlan], statuses: Mapping[str, str], gpu: bool) -> None:
+    """Rewrite the map of ``writes`` into a tile-scoped store of every blocked array it writes.
+
+    Per output tile and stored array: one sweep decodes the old tile into a local buffer, one runs the map body
+    for the lanes the map covers (into the buffer); both add to the tile maximum. One fit per tile, then one
+    sweep encodes every lane and writes payload, status and scale. One map over tiles holds the maps over lanes;
+    on a GPU each tile is a thread block and each lane a thread.
+    """
+    first = writes[0]
+    state, entry = first.state, first.entry
+    assert entry is not None and first.exit_node is not None  # Guaranteed by collect_access_plans.
+    tile = logical_tile(first.binding.tile, len(first.binding.logical_shape))
+    parameters = store_parameters(first)
+    for write in writes[1:]:
+        if logical_tile(write.binding.tile, len(tile)) != tile or store_parameters(write) != parameters:
+            raise BlockedLoweringError(
+                f"map {entry.map.label!r} stores blocked arrays with different tiles or offsets"
+            )
+    read = {edge.data.data for edge in state.in_edges(entry) if not edge.data.is_empty()}
+    written = {edge.data.data for edge in state.out_edges(first.exit_node) if not edge.data.is_empty()}
+    native = sorted((read & written) - {write.binding.values for write in writes})
+    if native:
+        raise BlockedLoweringError(
+            f"map {entry.map.label!r} stores blocked arrays and reads and writes {native}: lanes outside its range "
+            "repeat cells of the range, which would apply an update twice"
+        )
+    if gpu and math.prod(tile) > GPU_BLOCK_THREADS:
+        raise BlockedLoweringError(
+            f"map {entry.map.label!r}: a tile of {math.prod(tile)} lanes does not fit a GPU thread block of "
+            f"{GPU_BLOCK_THREADS} threads"
+        )
+    scope, lane_entry, lane_exit = wrap_in_tile_maps(sdfg, state, entry, parameters, tile, gpu)
+    for write in writes:
+        buffers = TileBuffers.add(sdfg, write.binding, scope)
+        loaded, partial = add_tile_load(scope, write.binding, buffers)
+        state.add_edge(partial, None, lane_entry, None, dace.Memlet())
+        computed, reduced, destination = add_lane_store(
+            sdfg, write, scope, (lane_entry, lane_exit), buffers, loaded
+        )
+        scale, fit = add_tile_fit(scope, write.binding, buffers, reduced)
+        status = statuses[write.binding.values]
+        add_tile_encode(scope, write.binding, buffers, (computed, scale, fit), destination, status)
+    route_outputs(sdfg, scope, first.exit_node, lane_exit)
 
 
 def refresh_boundaries(sdfg: dace.SDFG, bindings: Mapping[str, BlockedBinding]) -> None:
@@ -779,39 +899,35 @@ def add_input_encoder(sdfg: dace.SDFG, state: dace.SDFGState, binding: BlockedBi
     expand_inline(sdfg, state, node)
 
 
-def add_status_initializer(sdfg: dace.SDFG, state: dace.SDFGState, status_name: str) -> None:
-    rank = len(sdfg.arrays[status_name].shape)
-    parameters = [f"fp_status_{dimension}" for dimension in range(rank)]
-    ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, sdfg.arrays[status_name].shape)}
-    entry, exit_node = state.add_map(f"blocked_status_init_map_{status_name}", ranges)
-    codec = state.add_tasklet(
-        f"blocked_status_init_{status_name}", {}, {"_status": dace.int32}, "_status = 0", language=dace.Language.Python
-    )
-    state.add_edge(entry, None, codec, None, dace.Memlet())
-    add_map_write(sdfg, state, exit_node, status_name, f"{status_name}[{', '.join(parameters)}]", codec, "_status")
-
 
 def lower_blocked_storage(
     sdfg: dace.SDFG,
     bindings: Mapping[str, BlockedBinding],
     *,
     preserve_interface: bool = True,
-    _tile_rescale: tuple[int, int] | None = None,
+    gpu: bool = False,
 ) -> BlockedLoweringResult:
-    """Lower split native SoA pairs using paired decode/checked encode tasklets.
+    """Lower split native SoA pairs: every read decodes in place, every map that writes stores whole tiles.
 
     :param sdfg: Program whose values/scales pairs are already tiled and split by the caller.
     :param bindings: Values-name to in-memory binding records.
     :param preserve_interface: Recreate native logical arguments and convert at both boundaries.
+    :param gpu: Schedule every tile store for a GPU (a kernel over tiles, a thread block per tile, a thread per
+        lane, the tile in shared memory); offload the rest with ``apply_gpu_transformations`` afterwards. Needs
+        dace-extended: spcl's ``apply_gpu_transformations`` makes the lane maps sequential, and the threads of a
+        block would then share one tile buffer.
     :returns: A transformed deep copy; any exception leaves the caller's SDFG untouched.
 
-    Fixed-scale lowering consumes every preserved source as initialized, including output-only arrays whose
-    scales and unwritten cells must survive. Complete pure-output tiles can instead use map-output rescaling,
-    which does not read their source buffers. Callers must reduce the returned status arrays with
-    :func:`check_blocked_status` before using outputs.
+    A map that writes a blocked array becomes a map over its output tiles holding maps over the lanes of one
+    tile (:func:`lower_tile_store`): the tile is decoded into a local buffer, the map body writes the lanes it
+    covers, and the tile is refitted and encoded once. The lowering encodes every preserved source at the
+    start, so lanes a map does not write keep their values. Callers must reduce the returned status arrays
+    with :func:`check_blocked_status` before using outputs.
     """
     if not preserve_interface:
         raise BlockedLoweringError("caller-supplied SoA interfaces are not implemented; use preserve_interface=True")
+    if gpu:
+        flavour.extended_only("A GPU tile store (lower_blocked_storage(gpu=True))")
     normalized = dict(bindings)
     if not normalized or set(normalized) != {binding.values for binding in normalized.values()}:
         raise BlockedLoweringError("bindings must be nonempty and keyed by their exact values names")
@@ -821,24 +937,8 @@ def lower_blocked_storage(
     working = copy.deepcopy(sdfg)
     for binding in normalized.values():
         validate_binding(working, binding)
-    tile_rescale_entry = None
-    if _tile_rescale is not None:
-        state_id, entry_id = _tile_rescale
-        tile_rescale_entry = working.node(state_id).node(entry_id)
-        if not isinstance(tile_rescale_entry, nodes.MapEntry):
-            raise BlockedLoweringError("map-output rescale target is not a map entry")
-    plans = collect_access_plans(working, normalized, tile_rescale_entry)
-    output_groups = validate_map_output_groups(plans, tile_rescale_entry) if tile_rescale_entry is not None else {}
-    rescaled_plans = {id(plan) for group in output_groups.values() for plan in group}
+    plans = collect_access_plans(working, normalized)
     written_values = {plan.binding.values for plan in plans if plan.kind == "write"}
-    write_only_rescale_values = set()
-    for binding in normalized.values():
-        binding_plans = [plan for plan in plans if plan.binding.values == binding.values]
-        writes = [plan for plan in binding_plans if plan.kind == "write"]
-        if not writes or any(plan.kind == "read" for plan in binding_plans):
-            continue
-        if tile_rescale_entry is not None and all(id(plan) in rescaled_plans for plan in writes):
-            write_only_rescale_values.add(binding.values)
 
     for binding in normalized.values():
         original = copy.deepcopy(binding.original_descriptor)
@@ -857,25 +957,21 @@ def lower_blocked_storage(
         statuses[binding.values] = status_name
         working.arrays[binding.values].dtype = dace.int8
 
+    stores: dict[nodes.MapEntry, list[AccessPlan]] = {}
     for index, plan in enumerate(plans):
-        if id(plan) in rescaled_plans:
-            continue
         if plan.kind == "read":
             rewrite_read(working, plan, index)
-        else:
-            rewrite_write(working, plan, index, statuses[plan.binding.values])
-    for values_name, output_plans in output_groups.items():
-        rewrite_map_output_group(working, output_plans, statuses[values_name])
+        elif plan.entry is not None:
+            stores.setdefault(plan.entry, []).append(plan)
+    for writes in stores.values():
+        lower_tile_store(working, writes, statuses, gpu)
     refresh_boundaries(working, normalized)
 
     original_start = working.start_block
     entry_state = working.add_state_before(original_start, label="blocked_encode_inputs", is_start_block=True)
     _add_fusion_barrier(entry_state)
     for binding in normalized.values():
-        if binding.values in write_only_rescale_values:
-            add_status_initializer(working, entry_state, statuses[binding.values])
-        else:
-            add_input_encoder(working, entry_state, binding, statuses[binding.values])
+        add_input_encoder(working, entry_state, binding, statuses[binding.values])
 
     for sink in list(working.sink_nodes()):
         outputs = [binding for binding in normalized.values() if binding.values in written_values]
@@ -897,29 +993,6 @@ def lower_blocked_storage(
     working.validate()
     return BlockedLoweringResult(working, lowered)
 
-
-def rescale_blocked_map_outputs(
-    sdfg: dace.SDFG,
-    bindings: Mapping[str, BlockedBinding],
-    map_entry: nodes.MapEntry,
-    *,
-    preserve_interface: bool = True,
-) -> BlockedLoweringResult:
-    """Lower a map with newly fitted scales for all of its blocked outputs.
-
-    Every map iteration must exclusively compute complete physical tiles for each
-    blocked output. Ordinary pointwise/stencil maps are rejected transactionally.
-    """
-    states = [state for state in sdfg.states() if map_entry in state.nodes()]
-    if not isinstance(map_entry, nodes.MapEntry) or len(states) != 1:
-        raise BlockedLoweringError("map-output rescale requires one top-level map entry")
-    state = states[0]
-    return lower_blocked_storage(
-        sdfg,
-        bindings,
-        preserve_interface=preserve_interface,
-        _tile_rescale=(sdfg.node_id(state), state.node_id(map_entry)),
-    )
 
 
 def add_rescale_map(
