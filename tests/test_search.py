@@ -544,7 +544,7 @@ def test_gpu_vectorize_on_spcl_dace_names_the_extended_extra(monkeypatch: pytest
         retarget.resolve_vectorize_config("gpu", True)
 
 
-def _scalar_temporaries_sdfg() -> dace.SDFG:
+def scalar_temporaries_sdfg() -> dace.SDFG:
     """``b = (a + c) * (a - c)`` through the scalar temporaries ``tmp`` and ``other``."""
     sdfg = dace.SDFG("scalar_temporaries")
     for name in ("a", "b", "c"):
@@ -567,7 +567,7 @@ def _scalar_temporaries_sdfg() -> dace.SDFG:
 def test_selection_applies_to_scalar_temporaries_before_merging() -> None:
     """Reproducer (never remove): scalar temporaries were merged before include and exclude saw their names, so an
     included one got no knob and an excluded one was lowered with the others."""
-    sdfg = _scalar_temporaries_sdfg()
+    sdfg = scalar_temporaries_sdfg()
 
     def names(selection: KnobSelection) -> set[str]:
         return {k.name for k in find_knobs(sdfg, selection)}
@@ -578,7 +578,7 @@ def test_selection_applies_to_scalar_temporaries_before_merging() -> None:
     assert names(KnobSelection(sources=False, overrides=True, exclude=frozenset({"tmp"}))) == {"b", "other"}
 
 
-def _no_mixed_rules(monkeypatch: pytest.MonkeyPatch) -> SelectionSearchConfig:
+def no_mixed_rules(monkeypatch: pytest.MonkeyPatch) -> SelectionSearchConfig:
     """An exhaustive search of ``c = a * b`` whose promotion rules do not cover fp16 with fp64."""
     monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
     sdfg = dace.SDFG("direct_product")
@@ -609,7 +609,7 @@ def _no_mixed_rules(monkeypatch: pytest.MonkeyPatch) -> SelectionSearchConfig:
 def test_search_skips_configs_the_precision_pass_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
     """Reproducer (never remove): a config the precision pass refused aborted the search from its key task."""
     with pytest.warns(UserWarning, match="Skipping config"):
-        result = run_search(_no_mixed_rules(monkeypatch))
+        result = run_search(no_mixed_rules(monkeypatch))
 
     refused = [e.precision for e in result.evaluations if e.outcome == "failed"]
     assert sorted(refused, key=str) == [{"a": "fp16"}, {"b": "fp16"}]
@@ -624,14 +624,14 @@ def test_search_aborts_on_a_bug_in_the_key_task(monkeypatch: pytest.MonkeyPatch)
     def broken(pin_map: PrecisionMap) -> NoReturn:
         raise ValueError("a bug")
 
-    cfg = _no_mixed_rules(monkeypatch)
+    cfg = no_mixed_rules(monkeypatch)
     monkeypatch.setattr(search, "_key_task", broken)
     with pytest.raises(ValueError, match="a bug"):
         run_search(cfg)
 
 
 @dace.program
-def _through_array(a: dace.float64[N], c: dace.float64[N]) -> None:
+def through_array(a: dace.float64[N], c: dace.float64[N]) -> None:
     t = a * 2.5
     c[:] = t + a
 
@@ -639,7 +639,7 @@ def _through_array(a: dace.float64[N], c: dace.float64[N]) -> None:
 @pytest.mark.parametrize(
     ("sdfg", "knobs"),
     [
-        (_through_array.to_sdfg(simplify=False), KnobSelection(overrides=True, constants=True, exclude=frozenset({"c"}))),
+        (through_array.to_sdfg(simplify=False), KnobSelection(overrides=True, constants=True, exclude=frozenset({"c"}))),
         (_PINGPONG, KnobSelection()),
     ],
     ids=["override", "in-place"],
@@ -677,4 +677,4 @@ def test_reported_precision_rebuilds_the_measured_program(
 
     reported = [canonical_typing(exp, e.precision) for e in result.evaluations if not e.cached]
     assert len(measured) > 2
-    assert sorted(typing for typing, _ in reported) == sorted(typing for typing, _ in measured)
+    assert sorted(key[0] for key in reported) == sorted(key[0] for key in measured)
