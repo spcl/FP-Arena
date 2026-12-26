@@ -11,6 +11,7 @@
 - Lowering gives the send and receive buffers of one message one type. A receive buffer kept its original type.
 - A half-precision cast that fails, or a build folder that cannot be removed, raises. Both were ignored.
 - A search no longer leaves build folders behind on NFS.
+- Blocked codec calls print as their C++ names with dace-extended 1.2.0, which has a new class of printers.
 - Packed grids are matched in the `py_floor` spelling of dace-extended 1.2.0 too.
 - `sympy` is a declared dependency.
 

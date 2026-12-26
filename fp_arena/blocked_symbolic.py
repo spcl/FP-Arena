@@ -21,6 +21,11 @@ import sympy
 from dace import symbolic
 from dace.codegen import cppunparse
 
+from fp_arena import flavour
+
+#: The class of DaCe's printers. In DaCe extended ``DaceSympyPrinter`` only picks one and is not their base.
+DACE_PRINTER = symbolic.DacePrinter if flavour.EXTENDED else symbolic.DaceSympyPrinter
+
 
 class BlockedCall(sympy.Function):
     """A blocked codec call: prints as itself in Python and as ``cpp_name`` in C++."""
@@ -29,7 +34,7 @@ class BlockedCall(sympy.Function):
 
     def _sympystr(self, printer: Any) -> str:
         arguments = ", ".join(printer._print(argument) for argument in self.args)
-        cpp = isinstance(printer, symbolic.DaceSympyPrinter) and printer.cpp_mode
+        cpp = isinstance(printer, DACE_PRINTER) and printer.cpp_mode
         name = self.cpp_name if cpp else type(self).__name__
         return f"{name}({arguments})"
 
