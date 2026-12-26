@@ -79,7 +79,7 @@ fp_arena = ["runtime/include/**/*.h", "corpus/cloudsc/*.h5"]
 testpaths = ["tests"]
 addopts = "--color=yes"
 # Needs a CUDA toolchain and device; deselect with -m "not gpu".
-markers = ["gpu", "extended: needs dace-extended, skipped on spcl's dace"]
+markers = ["gpu", "mpi: needs mpirun and mpi4py", "extended: needs dace-extended, skipped on spcl's dace"]
 
 [tool.mypy]
 python_version = "3.12"

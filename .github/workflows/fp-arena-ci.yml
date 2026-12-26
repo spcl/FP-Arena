@@ -66,8 +66,8 @@ jobs:
       run: |
         sudo apt-get update
         # gcc/g++ (C++20) + cmake/ninja drive DaCe's CPU codegen build; the
-        # generated maps use OpenMP (libgomp).
-        sudo apt-get install -y cmake ninja-build gcc g++ libgomp1 libmpfr-dev
+        # generated maps use OpenMP (libgomp). One test runs on two MPI ranks.
+        sudo apt-get install -y cmake ninja-build gcc g++ libgomp1 libmpfr-dev openmpi-bin libopenmpi-dev
 
     - name: Install FP-Arena with DaCe ${{ matrix.dace }}
       run: |
@@ -77,7 +77,7 @@ jobs:
           dace-git) pip install ./fp-arena "dace @ git+https://github.com/spcl/dace.git@main" ;;
           *) pip install "./fp-arena[${{ matrix.dace }}]" ;;
         esac
-        pip install pytest ml_dtypes
+        pip install pytest ml_dtypes mpi4py
 
     - name: Run FP-Arena tests
       run: |

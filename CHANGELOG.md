@@ -2,6 +2,11 @@
 
 # Changelog
 
+## Unreleased
+
+- MPI exchanges carry `float16` data, as two bytes per element. DaCe refused the type. A `float16` reduction over MPI is
+  refused by name. DaCe extended 1.2.1 brings both, and FP-Arena then drops its own version.
+
 ## 0.6.0 (2026-12-26)
 
 Fused blocked storage now compresses with a fresh scale for every stored tile.
