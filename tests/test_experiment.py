@@ -832,3 +832,30 @@ def test_severity_of_a_non_finite_linear_error_is_infinite() -> None:
     assert _severity({"c": _stats(l2_norm=5e-3)}, limits) == pytest.approx(0.5)
     assert _severity({"c": _stats(l2_norm=np.inf)}, limits) == np.inf
     assert _severity({"c": _stats(l2_norm=np.nan)}, limits) == np.inf
+
+
+@pytest.mark.extended
+def test_offload_mirrors_a_transient_the_host_writes_for_a_kernel() -> None:
+    """Reproducer (never remove): an access node a host tasklet writes and a kernel reads counted as written by the
+    device, so it got no mirror and the kernel read host memory."""
+    # Imported here: spcl's dace lacks the passes it uses
+    from fp_arena.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gpu
+
+    sdfg = dace.SDFG("host_written_transient")
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_transient("phase", [2], dace.float64)
+    state = sdfg.add_state()
+    phase = state.add_access("phase")
+    for i in range(2):
+        init = state.add_tasklet(f"init{i}", {}, {"o"}, f"o = {i}.0")
+        state.add_edge(init, "o", phase, None, dace.Memlet(f"phase[{i}]"))
+    entry, exit_node = state.add_map("kernel", {"i": "0:8"})
+    body = state.add_tasklet("body", {"x"}, {"y"}, "y = x")
+    state.add_memlet_path(phase, entry, body, dst_conn="x", memlet=dace.Memlet("phase[i % 2]"))
+    state.add_memlet_path(body, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
+
+    offload_cloudsc_to_gpu(sdfg)
+
+    (read,) = [edge.src for edge in state.in_edges(entry)]
+    assert sdfg.arrays[read.data].storage == dace.StorageType.GPU_Global
+    assert [edge.src for edge in state.in_edges(read)] == [phase]
