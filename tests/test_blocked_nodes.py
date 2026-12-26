@@ -116,6 +116,27 @@ def test_rescale_node_matches_the_numpy_reference(proposed: bool) -> None:
     np.testing.assert_array_equal(scales, expected.scales)
 
 
+def test_refused_rescale_tiles_keep_their_payload_and_scale() -> None:
+    dtype = fp_arena.blocked_float(tile=(4, 1, 1))
+    sdfg, state = blocked_sdfg(dtype, "blocked_nodes_rescale_refused", (10,))
+    sdfg.add_array("P", [3], dace.float64)
+    fp_arena.add_blocked_rescale(state, dtype, ("V", "S", "St"), (10,), "P")
+    stored = reference_encode(np.linspace(-3.0, 3.0, 10), dtype.format)
+    # Tile 1 gets a proposed scale its maximum does not fit, tile 2 has an invalid old scale
+    old_scales = stored.scales.copy()
+    old_scales[2] = np.nan
+    proposed = stored.scales * np.array([2.0, 0.5, 2.0])
+    values, scales, status = stored.values.copy(), old_scales.copy(), np.zeros((3, 4), np.int32)
+    sdfg(A=np.zeros(10), V=values, S=scales, St=status, P=proposed)
+    np.testing.assert_array_equal(values[1:], stored.values[1:])
+    np.testing.assert_array_equal(scales[1:], old_scales[1:])
+    np.testing.assert_array_equal(status, [[0, 0, 0, 0], [1, 1, 1, 1], [3, 3, 0, 0]])
+    expected = reference_rescale(BlockedArrays(stored.values[:1], stored.scales[:1], (4,), dtype.format),
+                                 scales=proposed[:1])
+    np.testing.assert_array_equal(values[0], expected.values[0])
+    assert scales[0] == proposed[0]
+
+
 def test_nodes_serialize_and_refuse_mismatched_arrays() -> None:
     sdfg, state = blocked_sdfg(FORMAT_3D, "blocked_nodes_json", (4, 4, 4))
     fp_arena.add_blocked_rescale(state, FORMAT_3D, ("V", "S", "St"), (4, 4, 4))

@@ -40,8 +40,11 @@ the result type of an operation on a `BlockedFloat` operand (`TypeError`). Decod
   encode again. Use it after a computation changed the magnitudes of a tile that kept its old scale.
 
 Encode and rescale are checked. Every element gets an int32 status (0 is ok, 1 `out_of_range`, 2 `non_finite`,
-3 `invalid_scale`). A tile commits its payload and scale only when every status in it is 0. A failing tile keeps its
-old payload and scale. Nothing wraps or saturates. `fp_arena.check_blocked_status({name: status_array})` raises
+3 `invalid_scale`). Each operation reads every element of a tile once, takes the tile's largest magnitude, fits
+once, and encodes every element once. A tile commits its payload and scale only when its largest magnitude encodes
+with the scale, so then every element does. A failing tile keeps its old payload and scale. A non-finite value
+fails only its own element with `non_finite`; any other failure (a proposed scale too small, an invalid old scale)
+gives every element of the tile its code. Nothing wraps or saturates. `fp_arena.check_blocked_status({name: status_array})` raises
 `BlockedStoreError` with the array, the flat index and the code of the first failure. Check the status before using
 the result. A status array reports the last operation that wrote it, so check it after every operation that reuses it.
 
@@ -73,12 +76,43 @@ sdfg.add_array("St", [2, 2, 2, 4, 4, 4], dace.int32)
 fp_arena.add_blocked_encode(sdfg.add_state(), dtype, "A", "V", "S", "St")
 ```
 
-**Fused kernels: in-map rewriting.** `fp_arena.lower_blocked_storage(sdfg, bindings)` takes an SDFG whose stencil maps
-already index packed arrays (`V[int_floor(i, X), i % X]`) and rewrites every read into a decode tasklet and every write
-into a checked encode tasklet inside the map. A write keeps the tile's scale fitted at the input encode. The lowering
-encodes the native inputs before the program and decodes the outputs after it, with the same library nodes (expanded
-in place). `rescale_blocked_array` refits a lowered array before its output decode, and `rescale_blocked_map_outputs`
-fits new scales in a map that writes whole tiles.
+**Fused kernels: tile-scoped stores.** `fp_arena.lower_blocked_storage(sdfg, bindings)` takes an SDFG whose maps
+already index packed arrays (`V[int_floor(i, X), i % X]`). Every read in a map becomes a decode tasklet. Every map
+that writes a blocked array becomes a store that owns whole output tiles: an outer map over the tiles the map touches
+holds maps over the lanes of one tile. Per tile:
+
+1. one sweep decodes the old tile into a local buffer,
+2. one sweep runs the map body into the buffer,
+3. one fit gives a fresh scale for the largest magnitude of the tile, and writes it,
+4. one sweep encodes every lane and writes payload and status.
+
+A lane the map does not cover keeps its value. Only lanes inside the array count for the maximum. Every store refits,
+so it never reports `out_of_range` under the fitted scale. It reports `non_finite` (on the lane with the non-finite
+value) or the code of a failed fit (on every lane). A refused tile keeps its old payload and scale, and a status
+stays set over later stores.
+
+The lowering encodes every native argument before the program and decodes the written ones after it. That includes
+output-only arguments: they must hold finite values (zeros will do), or the status reports `non_finite`.
+`rescale_blocked_array` refits a lowered array before its output decode, for example to proposed scales.
+
+The lowering refuses these with a `BlockedLoweringError` and leaves the SDFG unchanged:
+
+- a store outside a map,
+- a map that does not store at its own parameters plus constant offsets (`V[int_floor(p + c, T), (p + c) % T]`,
+  one parameter per dimension, unit steps),
+- two writers of one blocked array, in one map or in two maps of a state,
+- a map that reads the array it stores at another cell (another tile may already be encoded again). heat3d
+  alternates A and B, so it reads one array and stores the other. A read of the stored cell is allowed,
+- a storing map with a write-conflict (WCR) output, or one that reads and writes a native array (lanes outside the
+  map's range repeat cells of it),
+- one map storing blocked arrays with different tiles or offsets,
+- with `gpu=True`, a tile of more than 1024 lanes.
+
+On the CPU the tile map takes the schedule of the original map and the lane maps run in sequence.
+`lower_blocked_storage(..., gpu=True)` makes the tile map a kernel with one thread block per tile and one thread per
+lane (a 4x4x4 tile is 64 threads). The tile buffer is in shared memory and the block reduces the maximum.
+`apply_gpu_transformations` then offloads the rest. `gpu=True` needs dace-extended and raises
+`ExtendedOnlyError` on spcl's dace, whose offload makes the lane maps sequential.
 
 ## Codec calls in tasklets and expressions
 
@@ -109,21 +143,18 @@ state.add_mapped_tasklet(
 - Only int8 payloads, float32/float64 scales and compute types, ranks 1 to 3, and `X >= Y >= Z` tiles.
 - No arithmetic on the payload, and no payload in WCR, views or nested SDFGs of the fused lowering.
 - A tile commits atomically, the array does not: after a failure other tiles hold new data. The status says which.
-- The fused lowering accepts the access patterns it can prove exclusive (see `lower_blocked_storage`). It refuses
-  everything else and leaves the SDFG unchanged.
 - `blocked_decode` computes in double. For float32 compute with a float64 scale this rounds once where the generated
   float32 codec rounds the scale first.
-- GPU expansions use the same tasklets. Only the CPU path is tested here.
+- GPU expansions and tile stores use the same tasklets as the CPU. Tests marked `gpu` compare them bit for bit.
 
 ## Worked example: heat3d
 
 `examples/blocked_heat3d.py` advances the heat3d stencil (`fp_arena.corpus.heat3d`, same arithmetic) from zero-mean
-normal fields, stores A and B blocked (int8 payload, fp64 scale per 4x4x4 tile), and compares four programs against
-fp64:
+normal fields, stores A and B blocked (int8 payload, fp64 scale per 4x4x4 tile), and compares three programs:
 
+- `fp64`: the native program, the reference,
 - `whole`: `BlockedDecode` -> native steps -> `BlockedEncode`, the storage holds the state between runs,
-- `fused`: every stencil access decodes and encodes in the map, scales stay fixed,
-- `fused+rescale`: as `fused`, with a `BlockedRescale` of the written array after every half step.
+- `fused`: every stencil read decodes in the map, and every half step stores whole tiles.
 
 ```
 python examples/blocked_heat3d.py --n 24 --steps 4 --reps 5
@@ -131,11 +162,7 @@ python examples/blocked_heat3d.py --n 24 --steps 4 --reps 5
 
 It prints the maximum and RMS error of the final A relative to max|A|, the number of refused stores, and the
 median wall time of each program.
-With `--gpu` every program is transformed to run on an NVIDIA GPU and the same table is printed (times include the
-host-device copies).
-Diffusion shrinks the fields, so the fixed scales of `fused` spend fewer payload levels on the values, and
-`fused+rescale` wins some of that precision back. The error is about 1/127 of a tile's largest value per encode.
-A rescale fits each tile to its current maximum, which leaves no headroom: in the next half step a larger value
-from a neighbouring tile is refused with `out_of_range` and the tile keeps its old payload. The example counts these
-stores (at `--n 64 --steps 10`, about 50 of 262144 per array) and does not stop on them. A program that must not lose
-stores checks every status with `check_blocked_status`, or rescales with a proposed scale that has headroom.
+With `--gpu` every program is transformed to run on an NVIDIA GPU, `fused` with a thread block per tile, and the
+same table is printed (times include the host-device copies).
+Every store fits each tile to its current maximum, so the error is about 1/254 of a tile's largest value per half
+step, and no store is refused: a value larger than the old maximum of its tile gets a larger scale.

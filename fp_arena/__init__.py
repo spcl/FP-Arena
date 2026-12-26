@@ -91,7 +91,6 @@ from fp_arena.transformations.blocked_storage import (
     check_blocked_status,
     lower_blocked_storage,
     rescale_blocked_array,
-    rescale_blocked_map_outputs,
     validate_metadata_record,
 )
 from fp_arena.transformations.change_and_propagate_fp_types import (
@@ -164,7 +163,6 @@ __all__ = [
     "register",
     "rescale",
     "rescale_blocked_array",
-    "rescale_blocked_map_outputs",
     "required_environments",
     "sfloat_e3m4",
     "sfloat_e4m3",

@@ -3,6 +3,7 @@
 
 import copy
 import json
+import re
 from dataclasses import replace
 from typing import Any, cast
 
@@ -14,7 +15,8 @@ import fp_arena
 from fp_arena.blocked import BlockedArrays, BlockedFormat
 from fp_arena.blocked import decode as reference_decode
 from fp_arena.blocked import encode as reference_encode
-from fp_arena.blocked import quantize_with_scale, rescale as reference_rescale
+from fp_arena.flavour import EXTENDED, ExtendedOnlyError
+from fp_arena.blocked import rescale as reference_rescale
 
 NATIVE = {"float32": dace.float32, "float64": dace.float64}
 NUMPY: dict[str, Any] = {"float32": np.float32, "float64": np.float64}
@@ -119,44 +121,48 @@ def rmw_sdfg(overlap: bool = False) -> tuple[Any, dict[str, fp_arena.BlockedBind
     return sdfg, {"V": record}
 
 
-def whole_tile_sdfg(
-    native_nonfinite: bool = False, relayout: bool = False
-) -> tuple[Any, dict[str, fp_arena.BlockedBinding], Any]:
+def add_cell_map(
+    state: dace.SDFGState,
+    label: str,
+    source: Any,
+    destination: Any,
+    code: str,
+    cells: str = "0:N",
+) -> None:
+    """A map over logical cells storing ``code`` of ``source[i]`` into ``destination[i]``, both rank-one pairs."""
+    entry, exit_node = state.add_map(label, {"i": cells})
+    tasklet = state.add_tasklet(f"{label}_native", {"_in": dace.float64}, {"_out": dace.float64}, code)
+    cell = "int_floor(i, 2), i % 2"
+    state.add_memlet_path(source, entry, tasklet, dst_conn="_in", memlet=dace.Memlet(f"{source.data}[{cell}]"))
+    state.add_memlet_path(
+        tasklet, exit_node, destination, src_conn="_out", memlet=dace.Memlet(f"{destination.data}[{cell}]")
+    )
+
+
+def two_output_sdfg(relayout: bool = False) -> tuple[Any, dict[str, fp_arena.BlockedBinding]]:
+    """One map reading V and storing both W and U."""
     records = {
-        "W": binding("W", "T", "A", relayout=relayout),
-        "U": binding("U", "R", "B", relayout=relayout),
+        "V": binding(relayout=relayout),
+        "W": binding("W", "T", "B", relayout=relayout),
+        "U": binding("U", "R", "C", relayout=relayout),
     }
-    sdfg = dace.SDFG("blocked_whole_tiles")
+    sdfg = dace.SDFG("blocked_two_outputs")
     sdfg.add_symbol("N", dace.int64)
     for record in records.values():
         sdfg.add_array(record.values, [record.block_grid[0], 2], dace.float64, transient=True)
         sdfg.add_array(record.scales, [record.block_grid[0]], dace.float64, transient=True)
     state = sdfg.add_state()
-    entry, exit_node = state.add_map("whole_tiles", {"b": f"0:{grid('N', 2)}"})
-    for values, sign in (("W", ""), ("U", "-")):
-        first_lane = f"{sign}(2 * b)"
-        if native_nonfinite and values == "W":
-            first_lane = f"(b == 0 ? std::numeric_limits<double>::quiet_NaN() : {first_lane})"
-        inputs = {"_old_lane0": dace.float64, "_old_lane1": dace.float64} if native_nonfinite and values == "W" else {}
-        tasklet = state.add_tasklet(
-            f"compute_{values}", inputs, {"_lane0": dace.float64, "_lane1": dace.float64},
-            f"_lane0 = {first_lane};\n_lane1 = {sign}(2 * b + 1);",
-            language=dace.Language.CPP,
+    entry, exit_node = state.add_map("two_outputs", {"i": "0:N"})
+    tasklet = state.add_tasklet(
+        "split", {"_in": dace.float64}, {"_plus": dace.float64, "_minus": dace.float64}, "_plus = _in\n_minus = -_in"
+    )
+    cell = "int_floor(i, 2), i % 2"
+    state.add_memlet_path(state.add_read("V"), entry, tasklet, dst_conn="_in", memlet=dace.Memlet(f"V[{cell}]"))
+    for connector, values in (("_plus", "W"), ("_minus", "U")):
+        state.add_memlet_path(
+            tasklet, exit_node, state.add_write(values), src_conn=connector, memlet=dace.Memlet(f"{values}[{cell}]")
         )
-        state.add_edge(entry, None, tasklet, None, dace.Memlet())
-        for connector, lane in (("_lane0", 0), ("_lane1", 1)):
-            if native_nonfinite and values == "W":
-                state.add_memlet_path(
-                    state.add_read(values), entry, tasklet, dst_conn=f"_old{connector}",
-                    memlet=dace.Memlet(f"{values}[b, {lane}]"),
-                )
-            access = state.add_write(values)
-            inner, outer = f"IN_{values}_{lane}", f"OUT_{values}_{lane}"
-            exit_node.add_in_connector(inner)
-            exit_node.add_out_connector(outer)
-            state.add_edge(tasklet, connector, exit_node, inner, dace.Memlet(f"{values}[b, {lane}]"))
-            state.add_edge(exit_node, outer, access, None, dace.Memlet.from_array(values, sdfg.arrays[values]))
-    return sdfg, records, entry
+    return sdfg, records
 
 
 def heat3d_packed_sdfg(
@@ -231,40 +237,57 @@ def heat3d_packed_sdfg(
     return sdfg, records, first_entry
 
 
+def tile_store(
+    stored: BlockedArrays, updated: np.ndarray, written: tuple[slice, ...], compute: Any = np.float64
+) -> BlockedArrays:
+    """NumPy model of a fused store: decode the old tiles, overwrite the cells the map writes, refit and encode
+    every tile the map touches, and keep every other tile."""
+    fmt = stored.format
+    shape = stored.logical_shape
+    rank = len(shape)
+    buffer = reference_decode(stored, compute)
+    buffer[written] = updated[written]
+    fresh = reference_encode(buffer, fmt, compute_dtype=compute)
+    tile = fmt.logical_tile(rank)
+    block_grid = stored.scales.shape
+    mask = np.zeros([blocks * extent for blocks, extent in zip(block_grid, tile)], bool)
+    mask[written] = True
+    interleaved = [size for blocks, extent in zip(block_grid, tile) for size in (blocks, extent)]
+    touched = mask.reshape(interleaved).any(axis=tuple(range(1, 2 * rank, 2)))
+    lanes = touched.reshape(block_grid + (1,) * rank)
+    return BlockedArrays(
+        np.where(lanes, fresh.values, stored.values), np.where(touched, fresh.scales, stored.scales), shape, fmt
+    )
+
+
+def heat(source: np.ndarray) -> np.ndarray:
+    center = source[1:-1, 1:-1, 1:-1]
+    return cast(
+        np.ndarray,
+        0.125 * (source[2:, 1:-1, 1:-1] - 2.0 * center + source[:-2, 1:-1, 1:-1])
+        + 0.125 * (source[1:-1, 2:, 1:-1] - 2.0 * center + source[1:-1, :-2, 1:-1])
+        + 0.125 * (source[1:-1, 1:-1, 2:] - 2.0 * center + source[1:-1, 1:-1, :-2])
+        + center,
+    )
+
+
 def heat3d_reference(
-    a: np.ndarray, b: np.ndarray, policy: str = "linear"
-) -> tuple[np.ndarray, np.ndarray]:
-    fmt = BlockedFormat(tile=(2, 2, 2), policy=policy)
-    stored_a = reference_encode(a, fmt, compute_dtype=np.float64)
-    stored_b = reference_encode(b, fmt, compute_dtype=np.float64)
-    decoded_a = reference_decode(stored_a, np.float64)
-    decoded_b = reference_decode(stored_b, np.float64)
-
-    def heat(source: np.ndarray) -> np.ndarray:
-        center = source[1:-1, 1:-1, 1:-1]
-        return cast(
-            np.ndarray,
-            0.125 * (source[2:, 1:-1, 1:-1] - 2.0 * center + source[:-2, 1:-1, 1:-1])
-            + 0.125 * (source[1:-1, 2:, 1:-1] - 2.0 * center + source[1:-1, :-2, 1:-1])
-            + 0.125 * (source[1:-1, 1:-1, 2:] - 2.0 * center + source[1:-1, 1:-1, :-2])
-            + center,
-        )
-
-    updated_b = decoded_b.copy()
-    updated_b[1:-1, 1:-1, 1:-1] = heat(decoded_a)
-    stored_b = BlockedArrays(
-        quantize_with_scale(updated_b, stored_b.scales, fmt, np.float64), stored_b.scales, b.shape, fmt
-    )
-    decoded_b = reference_decode(stored_b, np.float64)
-    updated_a = decoded_a.copy()
-    updated_a[1:-1, 1:-1, 1:-1] = heat(decoded_b)
-    stored_a = BlockedArrays(
-        quantize_with_scale(updated_a, stored_a.scales, fmt, np.float64), stored_a.scales, a.shape, fmt
-    )
-    return reference_decode(stored_a, np.float64), decoded_b
+    a: np.ndarray, b: np.ndarray, policy: str = "linear", tile: tuple[int, int, int] = (2, 2, 2)
+) -> tuple[BlockedArrays, BlockedArrays]:
+    """Encode A and B, then the half steps A -> B and B -> A, each storing the interior with :func:`tile_store`."""
+    fmt = BlockedFormat(tile=tile, policy=policy)
+    stored_a = reference_encode(a, fmt)
+    stored_b = reference_encode(b, fmt)
+    interior = (slice(1, -1),) * 3
+    updated = np.zeros(b.shape)
+    updated[interior] = heat(reference_decode(stored_a))
+    stored_b = tile_store(stored_b, updated, interior)
+    updated[interior] = heat(reference_decode(stored_b))
+    stored_a = tile_store(stored_a, updated, interior)
+    return stored_a, stored_b
 
 
-def fixed_stencil_reference(
+def stencil_reference(
     a: np.ndarray,
     b: np.ndarray,
     tile_extent: int,
@@ -274,16 +297,11 @@ def fixed_stencil_reference(
     storage: bool = False,
 ) -> Any:
     np_compute = NUMPY[compute]
-    np_scale = NUMPY[scale]
-    fmt = BlockedFormat(scale_dtype=np_scale, tile=(tile_extent, 1, 1), policy=policy)
-    initial_a = reference_encode(a, fmt, compute_dtype=np_compute)
-    initial_b = reference_encode(b, fmt, compute_dtype=np_compute)
-    decoded_a = reference_decode(initial_a, np_compute)
-    decoded_b = reference_decode(initial_b, np_compute)
-    updated = decoded_b.copy()
+    fmt = BlockedFormat(scale_dtype=NUMPY[scale], tile=(tile_extent, 1, 1), policy=policy)
+    decoded_a = reference_decode(reference_encode(a, fmt, compute_dtype=np_compute), np_compute)
+    updated = np.zeros_like(decoded_a)
     updated[1:-1] = (decoded_a[:-2] + decoded_a[2:]) / np_compute(2)
-    values = quantize_with_scale(updated, initial_b.scales, fmt, np_compute)
-    stored = BlockedArrays(values, initial_b.scales, b.shape, fmt)
+    stored = tile_store(reference_encode(b, fmt, compute_dtype=np_compute), updated, (slice(1, -1),), np_compute)
     return stored if storage else reference_decode(stored, np_compute)
 
 
@@ -355,10 +373,9 @@ def test_asymmetric_rank2_sdfg_matches_numpy_layout() -> None:
     })
     fp_arena.check_blocked_status(statuses)
     fmt = BlockedFormat(tile=(3, 2, 1))
-    initial_a = reference_encode(a, fmt)
     initial_b = reference_encode(b, fmt)
-    updated = (reference_decode(initial_a) + reference_decode(initial_b)) / 2
-    expected = BlockedArrays(quantize_with_scale(updated, initial_b.scales, fmt), initial_b.scales, b.shape, fmt)
+    updated = (reference_decode(reference_encode(a, fmt)) + reference_decode(initial_b)) / 2
+    expected = tile_store(initial_b, updated, (slice(None), slice(None)))
     np.testing.assert_array_equal(b, reference_decode(expected))
 
 
@@ -412,7 +429,7 @@ def test_preserved_source_name_participates_in_status_collision_avoidance() -> N
     })
     fp_arena.check_blocked_status(statuses)
     np.testing.assert_array_equal(actual_a, SUCCESS_A)
-    np.testing.assert_array_equal(actual_b, fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear",
+    np.testing.assert_array_equal(actual_b, stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear",
                                                                     "float64", "float64"))
 
 
@@ -425,7 +442,7 @@ def test_lowered_fp64_stencil_structure_and_numerics(policy: str) -> None:
     lowered = result.sdfg
     actual_a, actual_b, statuses = run_lowered(result, SUCCESS_A, SUCCESS_B)
     np.testing.assert_array_equal(actual_a, SUCCESS_A)
-    np.testing.assert_array_equal(actual_b, fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, policy, "float64", "float64"))
+    np.testing.assert_array_equal(actual_b, stencil_reference(SUCCESS_A, SUCCESS_B, 2, policy, "float64", "float64"))
     fp_arena.check_blocked_status(statuses)
 
     arithmetic = next(
@@ -439,7 +456,7 @@ def test_lowered_fp64_stencil_structure_and_numerics(policy: str) -> None:
     ]
     encodes = [
         node for node in state.nodes()
-        if isinstance(node, dace.nodes.Tasklet) and node.label.startswith("blocked_encode_W")
+        if isinstance(node, dace.nodes.Tasklet) and node.label == "W_tile_encode"
     ]
     assert len(decodes) == 3 and len(encodes) == 1
     assert all(node.in_connectors["_data"] == dace.int8 for node in decodes)
@@ -447,21 +464,31 @@ def test_lowered_fp64_stencil_structure_and_numerics(policy: str) -> None:
     assert all(node.out_connectors["_decoded"] == dace.float64 for node in decodes)
     assert all(dtype == dace.float64 for dtype in arithmetic.in_connectors.values())
     assert arithmetic.out_connectors["_out"] == dace.float64
-    assert encodes[0].in_connectors["_value"] == dace.float64
-    assert encodes[0].in_connectors["_scale"] == dace.float64
-    arithmetic_entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry) and "stencil" in node.label)
+    assert encodes[0].in_connectors["codec_value"] == dace.float64
+    assert encodes[0].in_connectors["codec_scale"] == dace.float64
+    scopes = state.scope_dict()
+    entries = {node.map.label: node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)}
+    # The stencil map runs once per lane of a lane map, in the map over the tiles of W
+    assert scopes[entries["stencil"]] is entries["stencil_lanes"]
+    assert scopes[entries["stencil_lanes"]] is entries["stencil_tiles"]
+    assert scopes[entries["stencil_tiles"]] is None
+    assert scopes[encodes[0]] is entries["W_tile_encode"]
+    assert scopes[entries["W_tile_encode"]] is entries["stencil_tiles"]
     for codec in decodes:
         scale_edge = next(iter(state.in_edges_by_connector(codec, "_scale")))
         assert scale_edge.data.data == "S"
         assert len(scale_edge.data.subset) == 1
-        assert state.scope_dict()[codec] is arithmetic_entry
-    encode_scale = next(iter(state.in_edges_by_connector(encodes[0], "_scale")))
-    assert encode_scale.data.data == "T"
-    assert len(encode_scale.data.subset) == 1
+        assert scopes[codec] is entries["stencil"]
+    # The scale is written once per tile, by the fit
+    fit = next(node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "W_tile_fit")
+    fitted_scale = next(iter(state.out_edges_by_connector(fit, "codec_new_scale")))
+    assert fitted_scale.data.data == "T"
+    assert len(fitted_scale.data.subset) == 1
     generated = "\n".join(unit.code for unit in lowered.generate_code())
     assert '#include "fp_arena/blocked_float.h"' in generated
-    assert generated.count("fp_arena::blocked::decode<double>") >= 3
-    assert "fp_arena::blocked::encode<double>" in generated
+    assert generated.count("fp_arena::blocked::decode<double>") >= 4
+    assert "fp_arena::blocked::fit_scale<double" in generated
+    assert "fp_arena::blocked::encode_value<double>" in generated
     assert fp_arena.needs_precise_math(lowered)
     assert dace.nodes.full_class_path(fp_arena.FPArenaBlocked) in fp_arena.required_environments(lowered)
 
@@ -472,7 +499,7 @@ def test_canonical_relayout_symbols_lower_and_execute(policy: str) -> None:
     result = fp_arena.lower_blocked_storage(sdfg, records)
     actual_a, actual_b, statuses = run_lowered(result, SUCCESS_A, SUCCESS_B, tile_extent=4)
     np.testing.assert_array_equal(actual_a, SUCCESS_A)
-    np.testing.assert_array_equal(actual_b, fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 4, policy,
+    np.testing.assert_array_equal(actual_b, stencil_reference(SUCCESS_A, SUCCESS_B, 4, policy,
                                                                    "float64", "float64"))
     fp_arena.check_blocked_status(statuses)
     assert result.arrays["A"].metadata["block_grid"] == ["__int_floor(N + 3, 4)"]
@@ -488,18 +515,45 @@ def test_biased_floor_grid_with_wrong_bias_is_refused_immutably() -> None:
     assert_unchanged_on_refusal(sdfg, wrong_records)
 
 
-def test_checked_overflow_is_visible_and_does_not_wrap_output() -> None:
+# Reproducer (never remove): fixed-scale fused store refused values above the first-fit maximum
+def test_store_refits_values_above_the_first_fit_maximum() -> None:
     sdfg, records = stencil_sdfg()
     result = fp_arena.lower_blocked_storage(sdfg, records)
     a = np.array([0.0, 0.0, 400.0, 0.0])
     b = np.zeros(4)
     _, actual_b, statuses = run_lowered(result, a, b)
+    fp_arena.check_blocked_status(statuses)
+    assert actual_b[1] == 200.0
+    np.testing.assert_array_equal(actual_b, stencil_reference(a, b, 2, "linear", "float64", "float64"))
+
+
+def test_non_finite_lane_refuses_its_tile_and_flags_only_that_lane() -> None:
+    sdfg, records = stencil_sdfg()
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    a = np.array([1e308, 0.0, 1e308, 0.0, 0.0, 0.0])
+    b = np.arange(1.0, 7.0)
+    _, actual_b, statuses = run_lowered(result, a, b)
     with pytest.raises(fp_arena.BlockedStoreError) as error:
         fp_arena.check_blocked_status(statuses)
-    assert error.value.code == 1
-    assert statuses["B"][0, 1] == 1
-    fp_arena.check_blocked_status({"A": statuses["A"]})
-    assert actual_b[1] == 0.0
+    assert (error.value.flat_index, error.value.code) == (1, 2)
+    assert np.count_nonzero(statuses["B"]) == 1
+    fmt = BlockedFormat(tile=(2, 1, 1))
+    updated = np.zeros(6)
+    updated[1:-1] = (reference_decode(reference_encode(a, fmt))[:-2] + reference_decode(reference_encode(a, fmt))[2:]) / 2
+    # Tile 0 (cells 0 and 1) keeps its old payload and scale, the other tiles store
+    expected = tile_store(reference_encode(b, fmt), updated, (slice(2, 5),))
+    np.testing.assert_array_equal(actual_b, reference_decode(expected))
+
+
+def test_offset_self_read_is_refused_naming_map_and_array() -> None:
+    sdfg, records = rmw_sdfg()
+    state = next(iter(sdfg.states()))
+    read = next(edge for edge in state.edges() if isinstance(edge.dst, dace.nodes.Tasklet) and edge.data.data == "V")
+    read.data = dace.Memlet("V[int_floor(i + 1, 2), (i + 1) % 2]")
+    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
+    with pytest.raises(fp_arena.BlockedLoweringError, match="map 'rmw' reads blocked array 'V' at another cell"):
+        fp_arena.lower_blocked_storage(sdfg, records)
+    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
 
 
 def test_cross_map_writers_of_one_array_are_refused_immutably() -> None:
@@ -529,7 +583,7 @@ def test_cross_compute_and_scale_combinations(compute: str, scale: str) -> None:
     a = NUMPY[compute](SUCCESS_A)
     b = NUMPY[compute](SUCCESS_B)
     _, actual_b, statuses = run_lowered(result, a, b)
-    np.testing.assert_array_equal(actual_b, fixed_stencil_reference(a, b, 2, "linear", compute, scale))
+    np.testing.assert_array_equal(actual_b, stencil_reference(a, b, 2, "linear", compute, scale))
     fp_arena.check_blocked_status(statuses)
 
 
@@ -542,14 +596,11 @@ def test_legal_read_modify_write_decodes_before_native_arithmetic() -> None:
     fp_arena.check_blocked_status({"A": status})
     fmt = BlockedFormat(tile=(2, 1, 1))
     initial = reference_encode(SUCCESS_A, fmt)
-    decoded = reference_decode(initial)
-    expected_stored = BlockedArrays(
-        quantize_with_scale(decoded / 2, initial.scales, fmt), initial.scales, SUCCESS_A.shape, fmt
-    )
-    np.testing.assert_array_equal(actual_a, reference_decode(expected_stored))
+    expected = tile_store(initial, reference_decode(initial) / 2, (slice(None),))
+    np.testing.assert_array_equal(actual_a, reference_decode(expected))
 
 
-def test_block_map_constant_nonzero_lane_executes_and_bad_lane_is_refused() -> None:
+def test_store_at_a_constant_lane_is_refused_immutably() -> None:
     record = binding()
     sdfg = dace.SDFG("blocked_constant_lane")
     sdfg.add_symbol("N", dace.int64)
@@ -566,28 +617,10 @@ def test_block_map_constant_nonzero_lane_executes_and_bad_lane_is_refused() -> N
     state.add_memlet_path(
         tasklet, exit_node, state.add_write("V"), src_conn="_out", memlet=dace.Memlet("V[b, 1]")
     )
-
-    invalid = copy.deepcopy(sdfg)
-    invalid_state = next(iter(invalid.states()))
-    block = dace.symbol("b")
-    for edge in invalid_state.edges():
-        if edge.data.data == "V" and edge.data.subset.num_elements() == 1:
-            edge.data.subset = dace.subsets.Range([(block, block, 1), (2, 2, 1)])
-    assert_unchanged_on_refusal(invalid, {"V": record})
-
-    result = fp_arena.lower_blocked_storage(sdfg, {"V": record})
-    actual = SUCCESS_A.copy()
-    status = np.zeros((3, 2), np.int32)
-    result.sdfg(N=len(actual), A=actual, **{result.arrays["A"].status: status})
-    fp_arena.check_blocked_status({"A": status})
-    fmt = BlockedFormat(tile=(2, 1, 1))
-    initial = reference_encode(SUCCESS_A, fmt)
-    updated = reference_decode(initial)
-    updated[1::2] /= 2
-    expected = BlockedArrays(
-        quantize_with_scale(updated, initial.scales, fmt), initial.scales, SUCCESS_A.shape, fmt
-    )
-    np.testing.assert_array_equal(actual, reference_decode(expected))
+    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
+    with pytest.raises(fp_arena.BlockedLoweringError, match="must store 'V' at its own parameters"):
+        fp_arena.lower_blocked_storage(sdfg, {"V": record})
+    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
 
 
 @pytest.mark.parametrize(
@@ -636,159 +669,175 @@ def test_unsupported_access_refusals_are_immutable(access_kind: str) -> None:
     assert_unchanged_on_refusal(sdfg, records)
 
 
-def test_map_output_rescale_handles_two_whole_tile_outputs() -> None:
-    sdfg, records, entry = whole_tile_sdfg()
-    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
-    result = fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
-    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
-    actual_a, actual_b, statuses = run_lowered(result, SUCCESS_A, SUCCESS_B)
+@pytest.mark.parametrize("relayout", [False, True])
+def test_one_map_stores_two_arrays_without_reading_their_values(relayout: bool) -> None:
+    sdfg, records = two_output_sdfg(relayout)
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    # Cells the map covers never count their old value: finite garbage in an output-only argument is harmless
+    a = np.arange(5, dtype=np.float64)
+    b, c = np.full(5, 1e300), np.full(5, -1e300)
+    statuses = {source: np.full((3, 2), 0, np.int32) for source in result.arrays}
+    result.sdfg(N=5, A=a.copy(), B=b, C=c, **{result.arrays[source].status: s for source, s in statuses.items()})
     fp_arena.check_blocked_status(statuses)
     fmt = BlockedFormat(tile=(2, 1, 1))
-    expected_a = reference_decode(reference_encode(np.arange(5, dtype=np.float64), fmt))
-    expected_b = reference_decode(reference_encode(-np.arange(5, dtype=np.float64), fmt))
-    np.testing.assert_array_equal(actual_a, expected_a)
-    np.testing.assert_array_equal(actual_b, expected_b)
-    state = next(state for state in result.sdfg.states() if any(
-        isinstance(node, dace.nodes.Tasklet) and node.label == "blocked_rescale_output_W" for node in state.nodes()
-    ))
-    for values in ("W", "U"):
-        codec = next(node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)
-                     and node.label == f"blocked_rescale_output_{values}")
-        assert all(dtype == dace.float64 for name, dtype in codec.in_connectors.items() if name.startswith("_value_"))
-        assert codec.in_connectors["_old_status_0"] == dace.int32
-        assert codec.out_connectors["_scale"] == dace.float64
+    loaded = reference_decode(reference_encode(a, fmt))
+    np.testing.assert_array_equal(b, reference_decode(reference_encode(loaded, fmt)))
+    np.testing.assert_array_equal(c, reference_decode(reference_encode(-loaded, fmt)))
 
-
-def test_map_output_rescale_accepts_mixed_canonical_grid_expressions() -> None:
-    sdfg, records, entry = whole_tile_sdfg(relayout=True)
-    result = fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
-    actual_a, actual_b, statuses = run_lowered(result, SUCCESS_A, SUCCESS_B)
-    fp_arena.check_blocked_status(statuses)
-    fmt = BlockedFormat(tile=(2, 1, 1))
-    np.testing.assert_array_equal(actual_a, reference_decode(reference_encode(np.arange(5, dtype=np.float64), fmt)))
-    np.testing.assert_array_equal(actual_b, reference_decode(reference_encode(-np.arange(5, dtype=np.float64), fmt)))
-    assert result.arrays["A"].metadata["block_grid"] == ["__int_floor(N + 1, 2)"]
-
-
-def test_map_output_rescale_refuses_inequivalent_symbolic_grid_immutably() -> None:
-    sdfg, records, entry = whole_tile_sdfg(relayout=True)
-    entry.map.range = dace.subsets.Range.from_string("0:__int_floor(N, 2)")
-    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError, match="exactly one iteration"):
-        fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
-    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
-
-
-@pytest.mark.parametrize("garbage", [np.nan, 1e300])
-def test_map_output_rescale_ignores_write_only_input_buffers(garbage: float) -> None:
-    sdfg, records, entry = whole_tile_sdfg()
-    result = fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
-    # A stale status must be reset by the entry state's Python status initializers
-    actual_a, actual_b, statuses = run_lowered(result, np.full(5, garbage), np.full(5, garbage), stale_status=7)
-    fp_arena.check_blocked_status(statuses)
-    fmt = BlockedFormat(tile=(2, 1, 1))
-    np.testing.assert_array_equal(actual_a, reference_decode(reference_encode(np.arange(5, dtype=np.float64), fmt)))
-    np.testing.assert_array_equal(actual_b, reference_decode(reference_encode(-np.arange(5, dtype=np.float64), fmt)))
-    entry_state = result.sdfg.start_block
-    assert entry_state.label == "blocked_encode_inputs"
-    assert all(node.data not in {"A", "B"} for node in entry_state.data_nodes())
     expanded = copy.deepcopy(result.sdfg)
     expanded.expand_library_nodes()
-    added = [
+    barriers = [
         node for node, _ in expanded.all_nodes_recursive()
-        if isinstance(node, dace.nodes.Tasklet) and node.label.startswith(("blocked_status_init_", "fusion_barrier"))
+        if isinstance(node, dace.nodes.Tasklet) and node.label == "fusion_barrier"
     ]
-    assert sorted(node.label for node in added) == [
-        "blocked_status_init_U_blocked_status", "blocked_status_init_W_blocked_status", "fusion_barrier", "fusion_barrier"
-    ]
-    assert all(node.language is dace.Language.Python for node in added)
+    assert len(barriers) == 2 and all(node.language is dace.Language.Python for node in barriers)
 
 
-def test_map_output_rescale_nonfinite_tile_is_not_committed() -> None:
-    sdfg, records, entry = whole_tile_sdfg(native_nonfinite=True)
-    result = fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
-    actual_a, actual_b, statuses = run_lowered(result, SUCCESS_A, SUCCESS_B)
-    with pytest.raises(fp_arena.BlockedStoreError) as error:
-        fp_arena.check_blocked_status(statuses)
-    assert error.value.code == 2
-    assert statuses["A"][0, 0] == 2
-    fp_arena.check_blocked_status({"B": statuses["B"]})
-
+# Reproducer (never remove): the tile store wrote a new access node, so a later map of the state read the stored
+# array before it was stored
+def test_a_later_map_of_the_state_reads_the_stored_values() -> None:
+    records = {"V": binding(), "W": binding("W", "T", "B")}
+    sdfg = dace.SDFG("blocked_chain")
+    sdfg.add_symbol("N", dace.int64)
+    for record in records.values():
+        sdfg.add_array(record.values, [record.block_grid[0], 2], dace.float64, transient=True)
+        sdfg.add_array(record.scales, [record.block_grid[0]], dace.float64, transient=True)
+    state = sdfg.add_state()
+    middle = state.add_access("W")
+    add_cell_map(state, "double", state.add_read("V"), middle, "_out = _in * 2")
+    add_cell_map(state, "triple", middle, state.add_write("V"), "_out = _in * 3")
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    a, b = np.arange(1.0, 7.0), np.zeros(6)
+    statuses = {source: np.zeros((3, 2), np.int32) for source in result.arrays}
+    result.sdfg(N=6, A=a, B=b, **{result.arrays[source].status: s for source, s in statuses.items()})
+    fp_arena.check_blocked_status(statuses)
     fmt = BlockedFormat(tile=(2, 1, 1))
-    initial = reference_decode(reference_encode(SUCCESS_A, fmt))
-    recomputed = reference_decode(reference_encode(np.arange(5, dtype=np.float64), fmt))
-    expected_a = initial.copy()
-    expected_a[2:] = recomputed[2:]
-    np.testing.assert_array_equal(actual_a, expected_a)
-    np.testing.assert_array_equal(actual_b, reference_decode(reference_encode(-np.arange(5, dtype=np.float64), fmt)))
+    stored_a = reference_encode(np.arange(1.0, 7.0), fmt)
+    stored_b = reference_encode(reference_decode(stored_a) * 2, fmt)
+    np.testing.assert_array_equal(b, reference_decode(stored_b))
+    np.testing.assert_array_equal(a, reference_decode(reference_encode(reference_decode(stored_b) * 3, fmt)))
 
 
-def test_map_output_rescale_refuses_pointwise_and_partial_maps_immutably() -> None:
+# Reproducer (never remove): a map with an empty range ran one tile, at a cell outside the range
+@pytest.mark.parametrize("extent", [1, 2])
+def test_a_store_map_with_an_empty_range_stores_nothing(extent: int) -> None:
     sdfg, records = stencil_sdfg()
-    state = next(iter(sdfg.states()))
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    a, b = np.array([1.0, 2.0])[:extent], np.array([3.0, 4.0])[:extent]
+    _, actual_b, statuses = run_lowered(result, a, b)
+    fp_arena.check_blocked_status(statuses)
+    np.testing.assert_array_equal(actual_b, reference_decode(reference_encode(b, BlockedFormat(tile=(2, 1, 1)))))
+
+
+# Reproducer (never remove): lanes outside the range repeat cells of it, so a native update ran more than once
+def test_a_store_map_that_updates_a_native_array_is_refused_immutably() -> None:
+    sdfg, records = stencil_sdfg()
+    sdfg.add_array("C", ["N"], dace.float64)
+    state = sdfg.start_state
     entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
+    tasklet = state.add_tasklet("accumulate", {"_in": dace.float64}, {"_out": dace.float64}, "_out = _in + 1")
+    state.add_memlet_path(state.add_read("C"), entry, tasklet, dst_conn="_in", memlet=dace.Memlet("C[i]"))
+    state.add_memlet_path(
+        tasklet, state.exit_node(entry), state.add_write("C"), src_conn="_out", memlet=dace.Memlet("C[i]")
+    )
     snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError):
-        fp_arena.rescale_blocked_map_outputs(sdfg, records, entry)
+    with pytest.raises(fp_arena.BlockedLoweringError, match="map 'stencil' .* reads and writes \\['C'\\]"):
+        fp_arena.lower_blocked_storage(sdfg, records)
     assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
 
-    partial, partial_records, partial_entry = whole_tile_sdfg()
-    partial_state = next(iter(partial.states()))
-    tasklet = next(node for node in partial_state.nodes() if isinstance(node, dace.nodes.Tasklet)
-                   and node.label == "compute_U")
-    second_lane = next(iter(partial_state.out_edges_by_connector(tasklet, "_lane1")))
-    outer = next(iter(partial_state.out_edges_by_connector(second_lane.dst, second_lane.dst_conn.replace("IN_", "OUT_"))))
-    partial_state.remove_edge(second_lane)
-    partial_state.remove_edge(outer)
-    partial_state.remove_node(outer.dst)
-    snapshot = json.dumps(partial.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError):
-        fp_arena.rescale_blocked_map_outputs(partial, partial_records, partial_entry)
-    assert json.dumps(partial.to_json(), sort_keys=True) == snapshot
 
-    racing, racing_records, racing_entry = whole_tile_sdfg()
-    racing_state = next(iter(racing.states()))
-    other_entry, other_exit = racing_state.add_map("other_writer", {"b": f"0:{grid('N', 2)}"})
-    other_tasklet = racing_state.add_tasklet(
-        "other_writer_native", {}, {"_out": dace.float64}, "_out = 0;", language=dace.Language.CPP
-    )
-    racing_state.add_edge(other_entry, None, other_tasklet, None, dace.Memlet())
-    racing_state.add_memlet_path(
-        other_tasklet, other_exit, racing_state.add_write("W"), src_conn="_out", memlet=dace.Memlet("W[b, 0]")
-    )
-    snapshot = json.dumps(racing.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError, match="multiple maps writing"):
-        fp_arena.rescale_blocked_map_outputs(racing, racing_records, racing_entry)
-    assert json.dumps(racing.to_json(), sort_keys=True) == snapshot
+# Reproducer (never remove): the tile store refused a store at an offset, as the Python frontend writes a stencil
+@pytest.mark.parametrize("tile_extent", [2, 4])
+def test_a_store_at_a_constant_offset_of_the_parameters(tile_extent: int) -> None:
+    # Rank 2 with a tile of extent 1 in the first dimension
+    records = {}
+    for values, scales, source in (("V", "S", "A"), ("W", "T", "B")):
+        records[values] = fp_arena.BlockedBinding(
+            values=values,
+            scales=scales,
+            source=source,
+            original_descriptor=dace.data.Array(dace.float64, [dace.symbol("M"), dace.symbol("N")]),
+            logical_shape=("M", "N"),
+            block_grid=("M", grid("N", tile_extent)),
+            tile=(tile_extent, 1, 1),
+        )
+    sdfg = dace.SDFG("blocked_offset_store")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    for record in records.values():
+        shape = [*record.block_grid, 1, tile_extent]
+        sdfg.add_array(record.values, shape, dace.float64, transient=True)
+        sdfg.add_array(record.scales, record.block_grid, dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("shifted", {"j": "0:M-1", "i": "0:N-4"})
+    tasklet = state.add_tasklet("negate", {"_in": dace.float64}, {"_out": dace.float64}, "_out = -_in")
+    cell = f"j + 1, int_floor(i + 3, {tile_extent}), 0, (i + 3) % {tile_extent}"
+    state.add_memlet_path(state.add_read("V"), entry, tasklet, dst_conn="_in", memlet=dace.Memlet(f"V[{cell}]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write("W"), src_conn="_out", memlet=dace.Memlet(f"W[{cell}]"))
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+
+    a = np.arange(1.0, 34.0).reshape(3, 11)
+    b = np.linspace(20.0, 30.0, 33).reshape(3, 11)
+    status_shape = (3, (11 + tile_extent - 1) // tile_extent, 1, tile_extent)
+    statuses = {source: np.zeros(status_shape, np.int32) for source in result.arrays}
+    actual_b = b.copy()
+    result.sdfg(M=3, N=11, A=a.copy(), B=actual_b, **{
+        result.arrays[source].status: s for source, s in statuses.items()
+    })
+    fp_arena.check_blocked_status(statuses)
+    fmt = BlockedFormat(tile=(tile_extent, 1, 1))
+    written = (slice(1, None), slice(3, -1))
+    updated = np.zeros(b.shape)
+    updated[written] = -reference_decode(reference_encode(a, fmt))[written]
+    expected = tile_store(reference_encode(b, fmt), updated, written)
+    np.testing.assert_array_equal(actual_b, reference_decode(expected))
+
+
+def test_a_store_outside_a_map_is_refused_immutably() -> None:
+    sdfg = dace.SDFG("blocked_unscoped_store")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("V", [grid("N", 2), 2], dace.float64, transient=True)
+    sdfg.add_array("S", [grid("N", 2)], dace.float64, transient=True)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("first_cell", {}, {"_out": dace.float64}, "_out = 1.0")
+    state.add_edge(tasklet, "_out", state.add_write("V"), None, dace.Memlet("V[0, 0]"))
+    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
+    with pytest.raises(fp_arena.BlockedLoweringError, match="blocked store to 'V' outside a map"):
+        fp_arena.lower_blocked_storage(sdfg, {"V": binding()})
+    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
+
+
+def test_a_tile_larger_than_a_thread_block_is_refused_on_gpu() -> None:
+    sdfg, records = stencil_sdfg(tile_extent=2048)
+    fp_arena.lower_blocked_storage(sdfg, records)
+    if not EXTENDED:
+        with pytest.raises(ExtendedOnlyError, match="GPU tile store"):
+            fp_arena.lower_blocked_storage(sdfg, records, gpu=True)
+        return
+    with pytest.raises(fp_arena.BlockedLoweringError, match="does not fit a GPU thread block of 1024 threads"):
+        fp_arena.lower_blocked_storage(sdfg, records, gpu=True)
 
 
 @pytest.mark.parametrize("policy", ["linear", "power_of_two"])
-def test_fp64_heat3d_structure_numerics_and_pointwise_rescale_refusal(
-    policy: str,
-) -> None:
-    sdfg, records, pointwise_entry = heat3d_packed_sdfg(policy=policy)
+def test_fp64_heat3d_partial_tiles_match_the_tile_store_model(policy: str) -> None:
+    sdfg, records, _ = heat3d_packed_sdfg(policy=policy)
     snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError):
-        fp_arena.rescale_blocked_map_outputs(sdfg, records, pointwise_entry)
-    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
     result = fp_arena.lower_blocked_storage(sdfg, records)
     assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
 
-    coordinates = np.indices((5, 5, 5))
-    initial_a = 1.0 + 0.01 * (coordinates[2] + 2 * coordinates[1] + 3 * coordinates[0])
-    initial_b = initial_a.copy()
+    # N = 5 with 2x2x2 tiles: the interior 1..3 covers no tile whole, and the last tiles are ragged
+    rng = np.random.default_rng(3)
+    initial_a = rng.normal(0.0, 10.0, (5, 5, 5))
+    initial_b = rng.normal(0.0, 10.0, (5, 5, 5))
     actual_a, actual_b = initial_a.copy(), initial_b.copy()
-    statuses = {
-        source: np.zeros((3, 3, 3, 2, 2, 2), np.int32)
-        for source in result.arrays
-    }
+    statuses = {source: np.zeros((3, 3, 3, 2, 2, 2), np.int32) for source in result.arrays}
     result.sdfg(N=5, A=actual_a, B=actual_b, **{
         result.arrays[source].status: status for source, status in statuses.items()
     })
     fp_arena.check_blocked_status(statuses)
     expected_a, expected_b = heat3d_reference(initial_a, initial_b, policy=policy)
-    np.testing.assert_allclose(actual_a, expected_a, rtol=2e-14, atol=2e-14)
-    np.testing.assert_allclose(actual_b, expected_b, rtol=2e-14, atol=2e-14)
+    np.testing.assert_array_equal(actual_a, reference_decode(expected_a))
+    np.testing.assert_array_equal(actual_b, reference_decode(expected_b))
 
     for label, values in (("B", "VA"), ("A", "VB")):
         state = next(state for state in result.sdfg.states() if any(
@@ -800,18 +849,83 @@ def test_fp64_heat3d_structure_numerics_and_pointwise_rescale_refusal(
         assert arithmetic.out_connectors["_out"] == dace.float64
         decodes = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)
                    and node.label.startswith(f"blocked_decode_{values}")]
-        destination = "VB" if label == "B" else "VA"
-        encodes = [node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)
-                   and node.label.startswith(f"blocked_encode_{destination}")]
-        assert len(decodes) == 7 and len(encodes) == 1
+        assert len(decodes) == 7
         assert all(node.in_connectors["_data"] == dace.int8 and node.in_connectors["_scale"] == dace.float64
                    and node.out_connectors["_decoded"] == dace.float64 for node in decodes)
-        entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
-        assert all(state.scope_dict()[node] is entry for node in [*decodes, *encodes])
+        entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry)
+                     and node.map.label == f"heat_{label}")
+        assert all(state.scope_dict()[node] is entry for node in decodes)
         for codec in decodes:
             scale_edge = next(iter(state.in_edges_by_connector(codec, "_scale")))
             assert scale_edge.data.data == ("SA" if values == "VA" else "SB")
             assert len(scale_edge.data.subset) == 3
+
+
+def heat3d_gpu_kernel(code: str, label: str) -> str:
+    """The source of the ``__global__`` kernel of the tile map ``label``."""
+    match = re.search(rf"__global__ void[^\n]*_{label}_tiles_", code)
+    assert match is not None, f"no kernel for {label}"
+    return code[match.start() : code.index("\n}\n", match.start())]
+
+
+def test_gpu_tile_store_is_a_thread_block_per_tile() -> None:
+    sdfg, records, _ = heat3d_packed_sdfg()
+    if not EXTENDED:
+        with pytest.raises(ExtendedOnlyError, match="GPU tile store"):
+            fp_arena.lower_blocked_storage(sdfg, records, gpu=True)
+        return
+    result = fp_arena.lower_blocked_storage(sdfg, records, gpu=True)
+    result.sdfg.apply_gpu_transformations()
+    for state in result.sdfg.states():
+        scopes = state.scope_dict()
+        for node in state.nodes():
+            if isinstance(node, dace.nodes.MapEntry) and node.map.label.endswith("_tiles"):
+                assert node.map.schedule == dace.ScheduleType.GPU_Device
+                lanes = [child for child in state.nodes() if isinstance(child, dace.nodes.MapEntry)
+                         and scopes[child] is node]
+                # Load, compute and encode sweeps over all lanes; zeroing and fit by the first thread only
+                assert sorted(int(lane.map.range.num_elements()) for lane in lanes) == [1, 1, 8, 8, 8]
+                assert all(lane.map.schedule == dace.ScheduleType.GPU_ThreadBlock for lane in lanes)
+    code = "\n".join(file.clean_code for file in result.sdfg.generate_code())
+    for label in ("heat_B", "heat_A"):
+        kernel = heat3d_gpu_kernel(code, label)
+        # One block of 2x2x2 threads per tile, the tile and its maximum in shared memory
+        assert "__launch_bounds__(8)" in kernel
+        assert "__shared__" in kernel and "_tile[8]" in kernel
+        assert "threadIdx.z" in kernel and "blockIdx.z" in kernel
+        assert "__syncthreads()" in kernel
+        assert "fp_arena::blocked::fit_scale<" in kernel and "fp_arena::blocked::encode_value<" in kernel
+
+
+@pytest.mark.gpu
+@pytest.mark.extended
+def test_gpu_heat3d_tile_store_matches_cpu_bit_for_bit() -> None:
+    rng = np.random.default_rng(4)
+    initial_a = rng.normal(0.0, 10.0, (5, 5, 5))
+    initial_b = rng.normal(0.0, 10.0, (5, 5, 5))
+    runs = []
+    for gpu in (False, True):
+        sdfg, records, _ = heat3d_packed_sdfg()
+        sdfg.name = f"blocked_heat3d_{'gpu' if gpu else 'cpu'}"
+        result = fp_arena.lower_blocked_storage(sdfg, records, gpu=gpu)
+        if gpu:
+            result.sdfg.apply_gpu_transformations()
+        arrays: dict[str, np.ndarray] = {
+            result.arrays[source].status: np.zeros((3, 3, 3, 2, 2, 2), np.int32) for source in result.arrays
+        }
+        # Expose the payloads and scales to compare them too
+        for name, shape, dtype in (("VA", (3, 3, 3, 2, 2, 2), np.int8), ("VB", (3, 3, 3, 2, 2, 2), np.int8),
+                                   ("SA", (3, 3, 3), np.float64), ("SB", (3, 3, 3), np.float64)):
+            result.sdfg.arrays[name].transient = False
+            arrays[name] = np.zeros(shape, dtype)
+        arrays.update(A=initial_a.copy(), B=initial_b.copy())
+        result.sdfg(N=5, **arrays)
+        runs.append(arrays)
+    for name, cpu in runs[0].items():
+        np.testing.assert_array_equal(runs[1][name], cpu, err_msg=name)
+    fp_arena.check_blocked_status({name: runs[1][name] for name in runs[1] if name.endswith("status")})
+    expected_a, _ = heat3d_reference(initial_a, initial_b)
+    np.testing.assert_array_equal(runs[1]["A"], reference_decode(expected_a))
 
 
 def test_whole_array_refit_and_fixed_scale_failure() -> None:
@@ -832,7 +946,7 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
         **{result.status: refit_status},
     )
     fp_arena.check_blocked_status({**statuses, "rescale": refit_status})
-    stored = fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64", storage=True)
+    stored = stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64", storage=True)
     expected = reference_decode(reference_rescale(stored))
     np.testing.assert_array_equal(actual_b, expected)
     assert result.metadata["scale_policy"] == "linear"
@@ -858,7 +972,7 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
         fp_arena.check_blocked_status({"rescale": fixed_rescale_status})
     assert error.value.code == 1
     np.testing.assert_array_equal(
-        fixed_b, fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64")
+        fixed_b, stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64")
     )
     assert fixed.metadata["scale_policy"] == "power_of_two"
 
@@ -880,7 +994,7 @@ def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_repla
     assert proposed_edge.data.data == "proposed"
     assert proposed_edge.data.subset[0][0] == dace.symbol("fp_rescale_block_0")
 
-    stored = fixed_stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64", storage=True)
+    stored = stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64", storage=True)
     proposed = stored.scales * 2
     actual_a = SUCCESS_A.copy()
     actual_b = SUCCESS_B.copy()

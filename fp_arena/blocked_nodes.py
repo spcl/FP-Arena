@@ -12,8 +12,10 @@ and ``scales`` (one native scale per tile, shape ``block_grid``). Three nodes co
 
 Their ``pure`` expansion is a map over tiles (decode: over elements) whose C++ tasklets call the
 ``fp_arena::blocked::`` codec. The same builders serve :func:`fp_arena.lower_blocked_storage`, so
-there is one implementation. Encode and rescale are checked: each tile computes every status first
-and commits its payload and scale only if all are zero, otherwise it keeps its old payload and scale.
+there is one implementation. Encode and rescale are checked: each tile loads every element once while
+taking its maximum, fits once, encodes every element once, and commits its payload and scale only if the
+maximum encodes, otherwise it keeps its old payload and scale. The fused tile store shares the fit and lane
+code (:func:`tile_fit_lines`, :func:`lane_status_code`, :func:`lane_payload_code`).
 Read the int32 ``_status`` array (one entry per payload element) with
 :func:`fp_arena.check_blocked_status`, which raises on the first failure.
 """
@@ -34,11 +36,16 @@ from fp_arena.dtypes import BlockedFloat
 from fp_arena.environments import FPArenaBlocked
 
 
-def normalize_symbolic_expression(expression: Any) -> Any:
-    """Normalize canonical DaCe floor spellings used by packed storage contracts."""
+def unify_floor(expression: Any) -> Any:
+    """``expression`` with every DaCe floor spelling as ``int_floor``."""
     expression = pystr_to_symbolic(str(expression)).replace(symbolic.__int_floor, symbolic.int_floor)
     # dace-extended 1.2.0 reads `//` as Python's floor; on the nonnegative extents here both agree.
-    expression = expression.replace(symbolic.py_floor, symbolic.int_floor)
+    return expression.replace(symbolic.py_floor, symbolic.int_floor)
+
+
+def normalize_symbolic_expression(expression: Any) -> Any:
+    """Normalize canonical DaCe floor spellings used by packed storage contracts."""
+    expression = unify_floor(expression)
 
     def biased_floor_to_ceil(numerator: Any, factor: Any) -> Any:
         if factor.is_Integer and factor.is_positive:
@@ -163,141 +170,119 @@ def decode_code(dtype: BlockedFloat) -> str:
     return f"_decoded = fp_arena::blocked::decode<{dtype.compute_ctype}>(_data, _scale);"
 
 
-def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str]) -> str:
-    """One tile of a checked encode: fit the scale, check every lane, commit only if all are ok."""
+NON_FINITE = "static_cast<std::int32_t>(fp_arena::blocked::status::non_finite)"
+
+
+def magnitude_code(compute_ctype: str, value: str) -> str:
+    """The magnitude a lane adds to its tile maximum: infinite for a non-finite value, so the fit refuses the tile."""
+    return f"std::isfinite({value}) ? std::abs({value}) : std::numeric_limits<{compute_ctype}>::infinity()"
+
+
+def tile_fit_lines(dtype: BlockedFloat, maximum: str, proposed: str | None = None, refused: str = "false") -> list[str]:
+    """Declare ``fp_scale`` (fitted to ``maximum``, or ``proposed``) and the int32 tile status ``fp_fit``.
+
+    ``fp_fit`` is ``invalid_scale`` when ``refused`` holds, ``non_finite`` for an infinite maximum (a non-finite
+    lane), else the status of fitting and of encoding the maximum with ``fp_scale``: if the maximum encodes, every
+    lane does, so a tile commits exactly when ``fp_fit`` is 0.
+    """
+    compute = dtype.compute_ctype
+    ok = "fp_arena::blocked::status::ok"
+    encodes = f"fp_arena::blocked::encode_status<{compute}>({maximum}, fp_scale)"
+    if proposed is None:
+        lines = [
+            f"const auto fp_fitted = {fit_scale_call(dtype, maximum)};",
+            f"const {dtype.scale_ctype} fp_scale = fp_fitted.value;",
+        ]
+        encodes = f"fp_fitted.code != {ok} ? static_cast<std::int32_t>(fp_fitted.code) : {encodes}"
+    else:
+        lines = [f"const {dtype.scale_ctype} fp_scale = {proposed};"]
+    return [
+        *lines,
+        f"const std::int32_t fp_fit = ({refused}) ? static_cast<std::int32_t>(fp_arena::blocked::status::invalid_scale)",
+        f"    : !std::isfinite({maximum}) ? {NON_FINITE} : {encodes};",
+    ]
+
+
+def lane_status_code(value: str, valid: str, fit: str) -> str:
+    """The status of one lane of a tile with status ``fit``: a refused tile flags its non-finite lanes if a
+    non-finite value refused it, else every lane."""
+    return (
+        f"!({valid}) || {fit} == 0 ? 0 : !std::isfinite({value}) ? {NON_FINITE} : {fit} == {NON_FINITE} ? 0 : {fit}"
+    )
+
+
+def lane_payload_code(dtype: BlockedFloat, value: str, valid: str, scale: str) -> str:
+    """The payload of one lane of a committed tile: padding lanes hold 0."""
+    return f"({valid}) ? fp_arena::blocked::encode_value<{dtype.compute_ctype}>({value}, {scale}) : std::int8_t(0)"
+
+
+def tile_store_code(
+    dtype: BlockedFloat,
+    logical_shape: Sequence[str],
+    blocks: list[str],
+    load: str,
+    kept_scale: str,
+    in_place: bool = False,
+    proposed: str | None = None,
+) -> str:
+    """One tile of a whole-array store: load every lane into a local buffer once (``load`` assigns ``fp_value``
+    from ``fp_offset``) while taking the tile maximum, fit once, then encode every lane once.
+
+    A refused tile keeps its old payload and its scale ``kept_scale``. The scalar ``_new_scale`` is written on every
+    path, since spcl's dace writes a scalar output back on every path. An ``in_place`` store (``_old_values`` and
+    ``kept_scale`` are what it decodes) writes the payload on every path too and refuses an invalid old scale.
+    """
     compute = dtype.compute_ctype
     tile = dtype.format.tile
-    rank = len(blocks)
     volume = dtype.format.volume
-    _, logical, valid = lane_geometry(tile, logical_shape, blocks)
+    _, _, valid = lane_geometry(tile, logical_shape, blocks)
+    declarations = lane_declarations(len(blocks), tile)
+    refused = f"!std::isfinite({kept_scale}) || !({kept_scale} > 0)" if in_place else "false"
+    payload = lane_payload_code(dtype, "fp_tile[fp_offset]", valid, "fp_scale")
+    commit = (
+        [f"_payload[fp_offset] = fp_fit == 0 ? {payload} : _old_values[fp_offset];"]
+        if in_place
+        else ["if (fp_fit == 0) {", f"_payload[fp_offset] = {payload};", "}"]
+    )
+    return "\n".join(
+        [
+            f"{compute} fp_tile[{volume}];",
+            f"{compute} fp_max = 0;",
+            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
+            *declarations,
+            f"{compute} fp_value = 0;",
+            f"if (({valid}) && !({refused})) {{",
+            load,
+            f"fp_max = std::max(fp_max, {magnitude_code(compute, 'fp_value')});",
+            "}",
+            "fp_tile[fp_offset] = fp_value;",
+            "}",
+            *tile_fit_lines(dtype, "fp_max", proposed, refused),
+            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
+            *declarations,
+            f"_lane_status[fp_offset] = {lane_status_code('fp_tile[fp_offset]', valid, 'fp_fit')};",
+            *commit,
+            "}",
+            f"_new_scale = fp_fit == 0 ? fp_scale : {kept_scale};",
+        ]
+    )
+
+
+def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str]) -> str:
+    """One tile of a checked encode: fit the scale to the tile maximum, commit every lane only if the tile fits."""
+    _, logical, _ = lane_geometry(dtype.format.tile, logical_shape, blocks)
     flat = native_flat_index(logical_shape, list(logical))
-    lines = [
-        f"{compute} fp_max = 0;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "_lane_status[fp_offset] = 0;",
-        *lane_declarations(rank, tile),
-        f"if ({valid}) {{",
-        f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        "if (!std::isfinite(fp_value)) {",
-        "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
-        "} else {",
-        "fp_max = std::max(fp_max, std::abs(fp_value));",
-        "}",
-        "}",
-        "}",
-        f"auto fp_fitted = {fit_scale_call(dtype, 'fp_max')};",
-        "if (fp_fitted.code != fp_arena::blocked::status::ok) {",
-        "_lane_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
-        "}",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, tile),
-        f"if ({valid} && _lane_status[fp_offset] == 0) {{",
-        f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value);",
-        "if (fp_result.code != fp_arena::blocked::status::ok) {",
-        "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
-        "}",
-        "}",
-        "}",
-        "bool fp_ok = true;",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        "fp_ok = fp_ok && _lane_status[fp_offset] == 0;",
-        "}",
-        "if (fp_ok) {",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, tile),
-        f"if ({valid}) {{",
-        f"const {compute} fp_value = static_cast<{compute}>(_input[{flat}]);",
-        f"_payload[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_fitted.value).value;",
-        "} else {",
-        "_payload[fp_offset] = 0;",
-        "}",
-        "}",
-        "_new_scale = fp_fitted.value;",
-        "} else {",
-        # A refused tile keeps its scale: the scalar output is written back on every path
-        "_new_scale = _prior_scale;",
-        "}",
-    ]
-    return "\n".join(lines)
+    load = f"fp_value = static_cast<{dtype.compute_ctype}>(_input[{flat}]);"
+    return tile_store_code(dtype, logical_shape, blocks, load, "_prior_scale")
 
 
 def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str], proposed: bool) -> str:
-    """One tile of a checked rescale: decode, refit (or take the proposed scale), commit only if all lanes fit."""
+    """One tile of a checked rescale: decode once, refit (or take the proposed scale), encode once."""
     compute = dtype.compute_ctype
-    scale = dtype.scale_ctype
-    tile = dtype.format.tile
-    rank = len(blocks)
-    volume = dtype.format.volume
-    _, _, valid = lane_geometry(tile, logical_shape, blocks)
-    lines = [
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ _lane_status[fp_offset] = 0; }}",
-        f"{compute} fp_max = 0;",
-        f"const {scale} fp_old_scale = _old_scale;",
-        "const bool fp_old_ok = std::isfinite(fp_old_scale) && fp_old_scale > 0;",
-        "if (!fp_old_ok) {",
-        "_lane_status[0] = static_cast<std::int32_t>(fp_arena::blocked::status::invalid_scale);",
-        "}",
-        f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-        *lane_declarations(rank, tile),
-        f"if (fp_old_ok && {valid}) {{",
-        f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-        "if (!std::isfinite(fp_value)) {",
-        "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_arena::blocked::status::non_finite);",
-        "} else {",
-        "fp_max = std::max(fp_max, std::abs(fp_value));",
-        "}",
-        "}",
-        "}",
-    ]
-    if proposed:
-        lines.append(f"const {scale} fp_new_scale = _proposed_scale;")
-    else:
-        lines.extend(
-            [
-                f"auto fp_fitted = {fit_scale_call(dtype, 'fp_max')};",
-                f"const {scale} fp_new_scale = fp_fitted.value;",
-                "if (fp_fitted.code != fp_arena::blocked::status::ok && _lane_status[0] == 0) {",
-                "_lane_status[0] = static_cast<std::int32_t>(fp_fitted.code);",
-                "}",
-            ]
-        )
-    lines.extend(
-        [
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            *lane_declarations(rank, tile),
-            f"if (_lane_status[fp_offset] == 0 && {valid}) {{",
-            f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-            f"auto fp_result = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale);",
-            "if (fp_result.code != fp_arena::blocked::status::ok) {",
-            "_lane_status[fp_offset] = static_cast<std::int32_t>(fp_result.code);",
-            "}",
-            "}",
-            "}",
-            "bool fp_ok = true;",
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            "fp_ok = fp_ok && _lane_status[fp_offset] == 0;",
-            "}",
-            "if (fp_ok) {",
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
-            *lane_declarations(rank, tile),
-            f"if ({valid}) {{",
-            f"const {compute} fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], fp_old_scale);",
-            f"_payload[fp_offset] = fp_arena::blocked::encode<{compute}>(fp_value, fp_new_scale).value;",
-            "} else {",
-            "_payload[fp_offset] = 0;",
-            "}",
-            "}",
-            "_new_scale = fp_new_scale;",
-            "} else {",
-            # A refused block keeps its old payload and scale: every output is written on both paths
-            f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{ "
-            "_payload[fp_offset] = _old_values[fp_offset]; }",
-            "_new_scale = fp_old_scale;",
-            "}",
-        ]
+    load = f"fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], _old_scale);"
+    return tile_store_code(
+        dtype, logical_shape, blocks, load, "_old_scale", True, "_proposed_scale" if proposed else None
     )
-    return "\n".join(lines)
 
 
 def build_decode_map(
