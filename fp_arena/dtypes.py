@@ -402,8 +402,9 @@ class StorageOnly(typeclass):
         return cast(int, self.base.bytes)
 
     @property
-    def dtype(self) -> Any:
-        return self.base.dtype
+    def dtype(self) -> "StorageOnly":
+        # DaCe serializes ``dtype``
+        return self
 
     @property
     def ctype(self) -> str:
@@ -499,7 +500,7 @@ def register() -> dict[str, SRFloat]:
         dace_dtypes.TYPECLASS_TO_STRING.setdefault(tc, tc.ctype)
 
     inject("mpfr", mpfr)
-
+    dace_serialize._DACE_SERIALIZE_TYPES.setdefault("mpfr", mpfr)
     dace_serialize._DACE_SERIALIZE_TYPES.setdefault("StorageFloat", StorageFloat)
     dace_serialize._DACE_SERIALIZE_TYPES.setdefault("storage_only", StorageOnly)
     dace_serialize._DACE_SERIALIZE_TYPES.setdefault("BlockedFloat", BlockedFloat)

@@ -72,5 +72,5 @@ c = np.ones(1024, np.float32)
 axpy(a=a, b=b, c=c)
 ```
 
-Stochastic rounding needs exact IEEE rounding, so SDFGs that use an FP-Arena type compile without fast-math.
-`gpu_vectorize` needs DaCe extended; on spcl's dace it is a no-op with a warning.
+Stochastic rounding needs exact IEEE rounding, so SDFGs that use a stochastic-rounding, MPFR or blocked type compile
+without fast-math.

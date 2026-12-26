@@ -81,4 +81,3 @@ class TimersGPU(RuntimeEnvironment):
     """Makes :class:`Timers` synchronize the device; attached beside it on GPU experiments."""
 
     cmake_compile_flags: ClassVar[list[str]] = ["-DFP_ARENA_TIMER_GPU"]
-    headers: ClassVar[dict[str, list[str]]] = {"frame": ["cuda_runtime.h"]}
