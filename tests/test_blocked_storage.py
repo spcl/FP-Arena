@@ -380,10 +380,10 @@ def test_asymmetric_rank2_sdfg_matches_numpy_layout() -> None:
 
 
 def assert_unchanged_on_refusal(
-    sdfg: Any, records: dict[str, fp_arena.BlockedBinding]
+    sdfg: Any, records: dict[str, fp_arena.BlockedBinding], match: str | None = None
 ) -> None:
     snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
-    with pytest.raises(fp_arena.BlockedLoweringError):
+    with pytest.raises(fp_arena.BlockedLoweringError, match=match):
         fp_arena.lower_blocked_storage(sdfg, records)
     assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
 
@@ -646,7 +646,10 @@ def test_unsupported_access_refusals_are_immutable(access_kind: str) -> None:
     elif access_kind == "scales":
         arithmetic.add_in_connector("_reserved_scale")
         arithmetic.in_connectors["_reserved_scale"] = dace.float64
-        state.add_edge(state.add_read("S"), None, arithmetic, "_reserved_scale", dace.Memlet("S[int_floor(i, 2)]"))
+        state.add_memlet_path(
+            state.add_read("S"), state.entry_node(arithmetic), arithmetic, dst_conn="_reserved_scale",
+            memlet=dace.Memlet("S[int_floor(i, 2)]"),
+        )  # fmt: skip
     elif access_kind == "nested":
         inner = dace.SDFG("nested_blocked")
         inner.add_array("nested_value", [1], dace.float64)
@@ -666,7 +669,7 @@ def test_unsupported_access_refusals_are_immutable(access_kind: str) -> None:
         library.add_in_connector("_in")
         state.add_node(library)
         state.add_edge(state.add_read("V"), None, library, "_in", dace.Memlet("V[0, 0]"))
-    assert_unchanged_on_refusal(sdfg, records)
+    assert_unchanged_on_refusal(sdfg, records, match="reserved scales" if access_kind == "scales" else None)
 
 
 @pytest.mark.parametrize("relayout", [False, True])

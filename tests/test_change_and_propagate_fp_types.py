@@ -1934,64 +1934,6 @@ def _product_sdfg(n: int) -> dace.SDFG:
     return sdfg
 
 
-def test_storage_only_computes_at_the_original_type() -> None:
-    """Inputs stored as fp16, product computed and kept in fp64."""
-    n = 64
-    sdfg = _product_sdfg(n)
-    change_and_propagate_fp_types(
-        sdfg, {"A": dace.float16, "B": dace.float16}, storage_only=True
-    )
-    sdfg.validate()
-
-    assert sdfg.arrays["fp_casted_A_float16"].dtype == dace.float16
-    assert sdfg.arrays["T"].dtype == dace.float64
-    assert sdfg.arrays["C"].dtype == dace.float64
-
-    rng = np.random.default_rng(0)
-    A = rng.uniform(1.0, 2.0, n)
-    B = rng.uniform(1.0, 2.0, n)
-    C = np.zeros(n)
-    sdfg(A=A, B=B, C=C)
-    A16 = A.astype(np.float16)
-    B16 = B.astype(np.float16)
-    np.testing.assert_array_equal(C, A16.astype(np.float64) * B16.astype(np.float64))
-    # An fp16 product would round: the check above tells the two apart.
-    assert not np.array_equal(C, (A16 * B16).astype(np.float64))
-
-
-def test_storage_only_rounds_stores() -> None:
-    """A pinned output is rounded on store; the transient feeding it stays fp64."""
-    n = 64
-    sdfg = _product_sdfg(n)
-    change_and_propagate_fp_types(sdfg, {"C": dace.float16}, storage_only=True)
-    sdfg.validate()
-    assert sdfg.arrays["T"].dtype == dace.float64
-
-    rng = np.random.default_rng(1)
-    A = rng.uniform(1.0, 2.0, n)
-    B = rng.uniform(1.0, 2.0, n)
-    C = np.zeros(n)
-    sdfg(A=A, B=B, C=C)
-    np.testing.assert_array_equal(C, (A * B).astype(np.float16).astype(np.float64))
-
-
-def test_storage_only_rejects_library_node_on_retyped_data() -> None:
-    """A Reduce would read the fp16 array in place and sum at fp16."""
-    sdfg = dace.SDFG("storage_only_reduce")
-    sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_scalar("S", dace.float64, transient=True)
-    s = sdfg.add_state("s")
-    reduce_node = s.add_reduce("lambda a, b: a + b", axes=[0], identity=0)
-    # spcl's dace adds no connectors to a Reduce; DaCe extended does.
-    reduce_node.add_in_connector("_in")
-    reduce_node.add_out_connector("_out")
-    s.add_edge(s.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:4]"))
-    s.add_edge(reduce_node, "_out", s.add_write("S"), None, dace.Memlet("S"))
-
-    with pytest.raises(NotImplementedError, match="storage_only"):
-        change_and_propagate_fp_types(sdfg, {"A": dace.float16}, storage_only=True)
-
-
 def test_float16sr_widens_with_double() -> None:
     """float16sr joined with fp64 gives float64sr."""
     n = 8
@@ -2092,73 +2034,6 @@ def test_mixed_storage_inputs_compute_in_fp64() -> None:
         np.asarray(args["A"], dtype=np.float32) * np.asarray(args["B"])
     ).astype(np.float64)
     assert not np.array_equal(args["D"], fp32_product + args["C"] * 2.0)
-
-
-if __name__ == "__main__":
-    test_transient_intermediate_propagates()
-    test_all_nontransient_interface_preserved()
-    test_mixed_precision_promotes()
-    test_map_passthrough()
-    test_conditional_write_connector_stays_a_pointer()
-    test_conditional_write_survives_retyping()
-    test_reduce_node()
-    test_initial_type_pinned()
-    test_long_chain_convergence()
-    test_unconnected_array_unchanged()
-    test_interface_copy_in_also_for_outputs()
-    test_interface_copies_survive_simplify()
-    test_requires_two_fixpoint_passes()
-    test_three_level_lattice()
-    test_cyclic_dependency_terminates()
-    test_end_to_end_float32_runs()
-    test_default_rules_used_and_not_merged()
-    test_end_to_end_demoted_written_array_runs()
-    test_boundary_cast_inserted_for_fusion()
-    test_constant_type_default_leaves_literals_untouched()
-    test_constant_type_casts_float_literals()
-    test_constant_type_leaves_int_literals()
-    test_constant_type_only_touches_python_tasklets()
-    test_constant_type_end_to_end_float32_precision()
-    test_narrower_constant_type_leaves_what_literals_flow_into()
-    test_literal_only_transient_takes_constant_type()
-    test_literal_only_transient_stays_double_without_constant_type()
-    test_literal_symbols_stay_double_without_constant_type()
-    test_symbols_end_to_end_float32()
-    test_double_symbol_widens_the_tasklet_reading_it()
-    test_nested_symbol_follows_its_mapping()
-    test_interface_symbol_lowered_through_a_copy()
-    test_interface_symbol_stays_double_without_constant_type()
-    test_scalar_input_takes_constant_type()
-    test_explicit_pin_beats_constant_type_for_scalars()
-    test_written_and_unread_scalars_are_not_constants()
-    test_heat3d_no_fp64_in_generated_code()
-    test_end_to_end_demoted_written_array_runs()
-    test_direct_copy_cast_inserted()
-    test_direct_copy_cast_degenerate_dims()
-    test_nested_uniform_pin_no_boundary_casts()
-    test_nested_pin_propagates_through_boundary()
-    test_nested_inout_connector()
-    test_nested_mixed_precision_promotes()
-    test_nested_two_levels()
-    test_nested_constant_type_reaches_inner_tasklets()
-    test_shared_nested_sdfg_rejected()
-    test_narrowing_write_becomes_an_explicit_cast()
-    test_widening_write_also_becomes_an_explicit_cast()
-    test_mixed_operands_are_cast_to_the_join()
-    test_narrowing_write_survives_gpu_vectorization()
-    test_half_ternary_arms_are_cast()
-    test_half_ternary_compiles_on_gpu()
-    test_frontend_views_follow_viewed_array()
-    test_write_through_view_into_pinned_array()
-    test_reinterpreting_view_rejected()
-    test_reference_rejected()
-    test_storage_only_computes_at_the_original_type()
-    test_storage_only_rounds_stores()
-    test_storage_only_rejects_library_node_on_retyped_data()
-    test_float16sr_widens_with_double()
-    test_float16sr_end_to_end()
-    test_mixed_storage_inputs_compute_in_fp64()
-    print("All tests passed.")
 
 
 def _halo_exchange_sdfg() -> dace.SDFG:

@@ -291,13 +291,15 @@ def test_storage_only_output_rounds_on_store() -> None:
 
 
 def test_mixed_storage_widths_compute_at_the_compute_type() -> None:
-    sdfg, _, _ = mapped_tasklet_sdfg(
+    sdfg, _, tasklet = mapped_tasklet_sdfg(
         "mixed", {"a": F32, "b": F32}, {"c": F32}, "c = a * b"
     )
     sdfg.arrays["A"].dtype = F16
     lower_storage_only(
         sdfg, {"A": F16, "B": F32, "C": F32}, {"A": F64, "B": F64, "C": F64}
     )
+    # The product of these inputs is exact in fp64, so its fp32 rounding does not tell the compute type
+    assert tasklet.in_connectors["a"] == tasklet.in_connectors["b"] == tasklet.out_connectors["c"] == F64
     rng = np.random.default_rng(4)
     a = rng.standard_normal(4).astype(np.float16)
     b = rng.standard_normal(4).astype(np.float32)
