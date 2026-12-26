@@ -9,7 +9,7 @@ import sys
 import dace
 import numpy as np
 import pytest
-from dace.libraries.comm.nodes import Allreduce, Alltoall, Reduce, ReduceScatter
+from dace.libraries.comm.nodes import Allreduce, Alltoall, BlockGather, Reduce, ReduceScatter
 
 import fp_arena  # noqa: F401  (importing teaches DaCe the type)
 
@@ -60,6 +60,27 @@ def test_a_message_carries_float16_as_two_bytes() -> None:
 def test_a_float16_reduction_is_refused(reduction: type) -> None:
     with pytest.raises(NotImplementedError, match="cannot reduce float16"):
         message_sdfg(reduction("total")).expand_library_nodes()
+
+
+@pytest.mark.parametrize("grids", [["_gather_grid"], ["_gather_grid", "_reduce_grid"]])
+def test_a_block_gather_is_refused_only_where_it_reduces(grids: list[str]) -> None:
+    sdfg = dace.SDFG(f"half_block_gather_{len(grids)}")
+    sdfg.add_array("A", [4], dace.float16)
+    sdfg.add_array("B", [8], dace.float16)
+    subarray = sdfg.add_subarray(dace.float16, [8], [4])
+    state = sdfg.add_state()
+    node = BlockGather("gather")
+    state.add_node(node)
+    state.add_edge(state.add_read("A"), None, node, "_inp_buffer", dace.Memlet("A[0:4]"))
+    state.add_edge(node, "_out_buffer", state.add_write("B"), None, dace.Memlet("B[0:8]"))
+    for connector, name in [("_subarray", subarray), *((grid, sdfg.add_pgrid([2])) for grid in grids)]:
+        node.add_in_connector(connector)
+        state.add_edge(state.add_read(name), None, node, connector, dace.Memlet(f"{name}[0]"))
+    if "_reduce_grid" in grids:
+        with pytest.raises(NotImplementedError, match="cannot reduce float16"):
+            sdfg.expand_library_nodes()
+    else:
+        sdfg.expand_library_nodes()
 
 
 def test_a_float32_reduction_still_expands() -> None:

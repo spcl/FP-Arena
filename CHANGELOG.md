@@ -6,6 +6,8 @@
 
 - MPI exchanges carry `float16` data, as two bytes per element. DaCe refused the type. A `float16` reduction over MPI is
   refused by name. DaCe extended 1.2.1 brings both, and FP-Arena then drops its own version.
+- MPFR with an exponent width (`set_mpfr_exponent_bits`) follows IEEE: the largest exponent was one too small,
+  subnormals were lost, math functions skipped them, and only the thread that set the width applied it.
 
 ## 0.6.0 (2026-12-26)
 

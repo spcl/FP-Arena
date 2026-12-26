@@ -13,6 +13,7 @@ import dace
 from dace.dtypes import typeclass
 from dace.libraries.comm import utils
 from dace.libraries.comm.nodes.allreduce import ExpandAllreduceMPI
+from dace.libraries.comm.nodes.gather import BlockGather, ExpandBlockGatherMPI
 from dace.libraries.comm.nodes.reduce import ExpandReduceMPI
 from dace.libraries.comm.nodes.reduce_scatter import ExpandReduceScatterMPI
 
@@ -21,10 +22,11 @@ taught = False
 
 
 def refusing_half(expansion: Callable[..., Any]) -> Callable[..., Any]:
-    """The MPI expansion of a reduction, refusing float16 data."""
+    """The MPI expansion of a node that reduces, refusing float16 data. A BlockGather reduces over a reduce grid only."""
 
     def expand(node: Any, state: dace.SDFGState, sdfg: dace.SDFG, *args: Any, **kwargs: Any) -> Any:
-        for edge in state.all_edges(node):
+        reduces = not isinstance(node, BlockGather) or any(state.in_edges_by_connector(node, "_reduce_grid"))
+        for edge in state.all_edges(node) if reduces else ():
             if edge.data.data is not None and sdfg.arrays[edge.data.data].dtype.base_type == dace.float16:
                 raise NotImplementedError(f"{node.label}: MPI cannot reduce float16")
         return expansion(node, state, sdfg, *args, **kwargs)
@@ -44,5 +46,5 @@ def register() -> None:
         return "MPI_UINT16_T" if dtype == dace.float16 else original(dtype)
 
     utils.MPI_DDT = mpi_type
-    for reduction in (ExpandAllreduceMPI, ExpandReduceMPI, ExpandReduceScatterMPI):
+    for reduction in (ExpandAllreduceMPI, ExpandBlockGatherMPI, ExpandReduceMPI, ExpandReduceScatterMPI):
         reduction.expansion = staticmethod(refusing_half(reduction.expansion))

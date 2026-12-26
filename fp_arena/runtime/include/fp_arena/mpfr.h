@@ -6,38 +6,36 @@
 
 namespace dace {
 
-// Process-global exponent width (0 = unlimited).
-// Set once before any computation via set_mpfr_exponent_bits(). Not
-// thread-safe.
+// Exponent width of an IEEE format (0 = unlimited), for all values and threads.
+// Set it before any computation.
 inline unsigned int mpfr_exponent_bits = 0;
-
-// Configure the exponent range for all dace::mpfr values.
-// emax = 2^(bits-1)-1, emin = 1-emax.
 
 inline void set_mpfr_exponent_bits(unsigned int bits) {
   mpfr_exponent_bits = bits;
-  if (bits > 0) {
-    mpfr_exp_t emax = (mpfr_exp_t(1) << (bits - 1)) - 1;
-    mpfr_set_emin(1 - emax);
-    mpfr_set_emax(emax);
-  } else {
-    mpfr_set_emin(MPFR_EMIN_DEFAULT);
-    mpfr_set_emax(MPFR_EMAX_DEFAULT);
-  }
 }
 
 template <unsigned int Precision> class mpfr {
 private:
   mpfr_t val;
 
+public:
+  // Rounds the result of an operation, whose ternary value is t, into the IEEE
+  // range with subnormals. MPFR significands lie in [1/2, 1), so its exponents
+  // are one above IEEE's. MPFR keeps the range per thread, and its lower end
+  // depends on the precision, so it holds only in here.
   void clamp_exp(int t) {
     if (mpfr_exponent_bits > 0) {
-      int temp = mpfr_check_range(val, t, MPFR_RNDN);
-      mpfr_subnormalize(val, temp, MPFR_RNDN);
+      const mpfr_exp_t emin = mpfr_get_emin(), emax = mpfr_get_emax();
+      const mpfr_exp_t largest = mpfr_exp_t(1) << (mpfr_exponent_bits - 1);
+      mpfr_set_emax(largest);
+      mpfr_set_emin(4 - largest - mpfr_exp_t(Precision));
+      t = mpfr_check_range(val, t, MPFR_RNDN);
+      mpfr_subnormalize(val, t, MPFR_RNDN);
+      mpfr_set_emin(emin);
+      mpfr_set_emax(emax);
     }
   }
 
-public:
   // Constructors
   mpfr() { mpfr_init2(val, Precision); }
 
@@ -229,7 +227,7 @@ namespace math {
 #define FP_ARENA_MPFR_UNARY(NAME, MPFR_FN)                                     \
   template <unsigned int P> inline mpfr<P> NAME(const mpfr<P> &a) {            \
     mpfr<P> r;                                                                 \
-    MPFR_FN(r.raw(), a.raw(), MPFR_RNDN);                                      \
+    r.clamp_exp(MPFR_FN(r.raw(), a.raw(), MPFR_RNDN));                         \
     return r;                                                                  \
   }
 
@@ -246,7 +244,7 @@ FP_ARENA_MPFR_UNARY(fabs, mpfr_abs)
 template <unsigned int P>
 inline mpfr<P> pow(const mpfr<P> &a, const mpfr<P> &b) {
   mpfr<P> r;
-  mpfr_pow(r.raw(), a.raw(), b.raw(), MPFR_RNDN);
+  r.clamp_exp(mpfr_pow(r.raw(), a.raw(), b.raw(), MPFR_RNDN));
   return r;
 }
 
@@ -260,7 +258,7 @@ template <unsigned int P> inline mpfr<P> pow(const double &a, const mpfr<P> &b) 
 
 template <unsigned int P> inline mpfr<P> pow(const mpfr<P> &a, const int &b) {
   mpfr<P> r;
-  mpfr_pow_si(r.raw(), a.raw(), b, MPFR_RNDN);
+  r.clamp_exp(mpfr_pow_si(r.raw(), a.raw(), b, MPFR_RNDN));
   return r;
 }
 

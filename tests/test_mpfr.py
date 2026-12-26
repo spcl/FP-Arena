@@ -274,17 +274,8 @@ def test_cap_chain_transient() -> None:
 
 # ── exponent-bits tests ──────────────────────────────────────────────────────
 #
-# All tests use 5 exponent bits, giving:
-#   emax = 2^(5-1) - 1 = 15
-#   emin = 1 - 15     = -14
-#
-# MPFR exponent convention: x = m * 2^e with 1/2 <= |m| < 1.
-#   16384 = 2^14 = 0.5 * 2^15  →  MPFR exponent 15  (= emax, largest normal)
-#   32768 = 2^15 = 0.5 * 2^16  →  MPFR exponent 16  (> emax → overflow → +inf)
-#
-# Minimum subnormal exponent: emin - (precision - 1) = -14 - 127 = -141.
-# Starting from 1.0 and dividing by 2 n times gives MPFR exponent -(n-1);
-# at n=143 the exponent reaches -142 < -141 and the value flushes to 0.
+# Five exponent bits, as float16: values from 2^16 up overflow. With 128 bits of precision the smallest subnormal is
+# 2^(-14 - 127).
 
 
 def _make_exp_bits_sdfg(name: str, body: str) -> dace.SDFG:
@@ -299,7 +290,7 @@ def _make_exp_bits_sdfg(name: str, body: str) -> dace.SDFG:
 
 
 def test_exponent_bits_value_in_range() -> None:
-    """With emax=15, 1.0 + 1.0 = 2.0 is within range and unchanged."""
+    """1.0 + 1.0 = 2.0 is within range and unchanged."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_in_range",
         "dace::set_mpfr_exponent_bits(5);\n"
@@ -313,11 +304,11 @@ def test_exponent_bits_value_in_range() -> None:
 
 
 def test_exponent_bits_overflow_construction() -> None:
-    """With emax=15, constructing 32768.0 (MPFR exponent 16) gives +inf."""
+    """65536.0 is above the largest value."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_overflow_ctor",
         "dace::set_mpfr_exponent_bits(5);\n"
-        "dace::mpfr<128> a(32768.0);\n"  # 2^15, MPFR exp 16 > emax=15
+        "dace::mpfr<128> a(65536.0);\n"
         "o = (double)a;",
     )
     csdfg = sdfg.compile()
@@ -327,11 +318,11 @@ def test_exponent_bits_overflow_construction() -> None:
 
 
 def test_exponent_bits_overflow_arithmetic() -> None:
-    """With emax=15, 16384.0 * 2.0 = 32768.0 (MPFR exponent 16) gives +inf."""
+    """32768.0 * 2.0 is above the largest value."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_overflow_arith",
         "dace::set_mpfr_exponent_bits(5);\n"
-        "dace::mpfr<128> a(16384.0), b(2.0);\n"  # result exp 16 > emax=15
+        "dace::mpfr<128> a(32768.0), b(2.0);\n"
         "o = (double)(a * b);",
     )
     csdfg = sdfg.compile()
@@ -345,7 +336,7 @@ def test_exponent_bits_math_exp_overflow() -> None:
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_math_overflow_checked",
         "dace::set_mpfr_exponent_bits(5);\n"
-        "dace::mpfr<128> a(11.0);\n"
+        "dace::mpfr<128> a(12.0);\n"
         "o = (double)dace::math::exp(a);",
     )
     out = np.zeros(1, dtype=np.float64)
@@ -359,7 +350,7 @@ def test_exponent_bits_math_pow_overflow() -> None:
         sdfg = _make_exp_bits_sdfg(
             f"mpfr_exp_math_pow_{suffix}_checked",
             "dace::set_mpfr_exponent_bits(5);\n"
-            "dace::mpfr<128> a(200.0);\n"
+            "dace::mpfr<128> a(300.0);\n"
             f"o = (double)dace::math::pow(a, {exponent});",
         )
         out = np.zeros(1, dtype=np.float64)
@@ -368,11 +359,7 @@ def test_exponent_bits_math_pow_overflow() -> None:
 
 
 def test_exponent_bits_underflow_to_zero() -> None:
-    """With emin=-14 and precision=128, values below the min subnormal flush to 0.
-
-    Dividing 1.0 by 2 repeatedly: after n steps the MPFR exponent is -(n-1).
-    At n=143 the exponent is -142 < emin-(precision-1)=-141, so it rounds to 0.
-    """
+    """2^-200 is far below the smallest subnormal."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_underflow",
         "dace::set_mpfr_exponent_bits(5);\n"
@@ -384,6 +371,45 @@ def test_exponent_bits_underflow_to_zero() -> None:
     out = np.zeros(1, dtype=np.float64)
     csdfg(out=out)
     assert out[0] == 0.0, f"Expected 0.0, got {out[0]}"
+
+
+def test_five_exponent_and_eleven_precision_bits_are_float16() -> None:
+    """Reproducer (never remove): the largest exponent was one too small, subnormals were lost, and only the thread
+    that set the width applied it. Conversion, square root and product equal NumPy's float16 on every thread."""
+    values = np.arange(2**16, dtype=np.uint16).view(np.float16).astype(np.float64)
+    values = np.unique(values[np.isfinite(values)])
+    midpoints = (values[1:] + values[:-1]) / 2
+    x = np.concatenate([values, midpoints, np.nextafter(midpoints, np.inf), [65519.999, 65520.0, 1e9, 2.0**-25]])
+    sdfg = dace.SDFG("mpfr_is_float16")
+    outputs = {"converted": "v", "root": "dace::math::sqrt(dace::math::abs(v))", "product": "v * dace::mpfr<11>(0.3)"}
+    sdfg.add_array("x", x.shape, dace.float64)
+    for name in outputs:
+        sdfg.add_array(name, x.shape, dace.float64)
+    before, state = sdfg.add_state("width", is_start_block=True), sdfg.add_state("compute")
+    sdfg.add_edge(before, state, dace.InterstateEdge())
+    before.add_tasklet("width", {}, {}, "dace::set_mpfr_exponent_bits(5);", language=dace.Language.CPP, side_effects=True)
+    state.add_mapped_tasklet(
+        "compute",
+        {"i": f"0:{x.size}"},
+        {"_x": dace.Memlet("x[i]")},
+        "\n".join(["dace::mpfr<11> v(_x);", *(f"_{name} = (double)({code});" for name, code in outputs.items())]),
+        {f"_{name}": dace.Memlet(f"{name}[i]") for name in outputs},
+        language=dace.Language.CPP,
+        external_edges=True,
+    )
+    sdfg.enable_fp_arena_extensions()
+    got = {name: np.zeros_like(x) for name in outputs}
+    sdfg(x=x, **got)
+    with np.errstate(over="ignore"):
+        half = x.astype(np.float16)
+        factor = float(np.float16(0.3))
+        expected = {
+            "converted": half,
+            "root": np.sqrt(np.abs(half.astype(np.float64))).astype(np.float16),
+            "product": (half.astype(np.float64) * factor).astype(np.float16),
+        }
+    for name, want in expected.items():
+        np.testing.assert_array_equal(got[name], want.astype(np.float64), err_msg=name)
 
 
 if __name__ == "__main__":
@@ -399,4 +425,5 @@ if __name__ == "__main__":
     test_exponent_bits_overflow_construction()
     test_exponent_bits_overflow_arithmetic()
     test_exponent_bits_underflow_to_zero()
+    test_five_exponent_and_eleven_precision_bits_are_float16()
     print("All SDFG tests passed.")
