@@ -472,7 +472,8 @@ def cast_tasklet(
                 "constructor would round through float"
             )
         # On the half grid already, so the float its constructor takes is exact.
-        code = "_out = dace::float16(fp_arena::round_to_half(static_cast<double>(_in)));"
+        value = "static_cast<double>(_in)" if decoded else "_in"
+        code = f"_out = dace::float16(fp_arena::round_to_half({value}));"
         language = dace.Language.CPP
         environments = {nodes.full_class_path(FPArenaSR)}
     else:
