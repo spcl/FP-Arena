@@ -15,8 +15,7 @@ FP-Arena stores a blocked array as two arrays (the SoA layout):
 | scales | float32 or float64 | `[ceil(N0/Z), ceil(N1/Y), ceil(N2/X)]` |
 
 A tile that sticks out of the array (a ragged edge) stores 0 in its padding lanes, and no operation reads them. Rank 1
-needs `Y = Z = 1` and rank 2 needs `Z = 1`. The C++ header `fp_arena/blocked_float.h` also has an AoS `block` class
-(payload and scale side by side). The DaCe path does not use it.
+needs `Y = Z = 1` and rank 2 needs `Z = 1`.
 
 ## The type
 
@@ -100,6 +99,8 @@ output-only arguments: they must hold finite values (zeros will do), or the stat
 The lowering refuses these with a `BlockedLoweringError` and leaves the SDFG unchanged:
 
 - a store outside a map,
+- a copy of a whole blocked array or of its elements to another array (use a tasklet),
+- a values array whose tile dimensions are not C-contiguous. The native source may have any strides,
 - a map that does not store at its own parameters plus constant offsets (`V[int_floor(p + c, T), (p + c) % T]`,
   one parameter per dimension, unit steps),
 - two writers of one blocked array, in one map or in two maps of a state,

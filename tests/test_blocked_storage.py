@@ -10,6 +10,8 @@ from typing import Any, cast
 import dace
 import numpy as np
 import pytest
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 
 import fp_arena
 from fp_arena.blocked import BlockedArrays, BlockedFormat
@@ -1116,3 +1118,116 @@ def test_wcr_and_direct_copy_refusals_are_immutable() -> None:
     destination = direct_state.add_write("other")
     direct_state.add_edge(source, None, destination, None, dace.Memlet.from_array("V", direct.arrays["V"]))
     assert_unchanged_on_refusal(direct, {"V": binding()})
+
+
+def fixed_sdfg(name: str) -> tuple[Any, dict[str, fp_arena.BlockedBinding]]:
+    """An empty program over ``A`` (8 cells) stored as ``V`` and ``S`` with tiles of 4."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("V", [2, 4], dace.float64, transient=True)
+    sdfg.add_array("S", [2], dace.float64, transient=True)
+    record = fp_arena.BlockedBinding(
+        "V", "S", "A", dace.data.Array(dace.float64, [8]), ("8",), ("2",), (4, 1, 1)
+    )
+    return sdfg, {"V": record}
+
+
+@pytest.mark.parametrize("through_map", [False, True])
+def test_copies_named_after_their_other_end_are_refused_immutably(through_map: bool) -> None:
+    """Reproducer (never remove): a copy whose memlet names the other array read the raw payload."""
+    sdfg, records = fixed_sdfg("blocked_named_copy")
+    sdfg.add_array("B", [2, 4], dace.float64)
+    state = sdfg.add_state()
+    source = state.add_read("V")
+    if through_map:
+        sdfg.add_scalar("t", dace.float64, transient=True)
+        entry, exit_node = state.add_map("cells", {"i": "0:2", "j": "0:4"})
+        cell = state.add_access("t")
+        state.add_memlet_path(source, entry, cell, memlet=dace.Memlet("V[i, j]"))
+        next(iter(state.in_edges(cell))).data = dace.Memlet(data="t", subset="0", other_subset="i, j")
+        state.add_memlet_path(cell, exit_node, state.add_write("B"), memlet=dace.Memlet("B[i, j]"))
+    else:
+        state.add_edge(source, None, state.add_write("B"), None, dace.Memlet("B[0:2, 0:4]"))
+    snapshot = json.dumps(sdfg.to_json(), sort_keys=True)
+    with pytest.raises(fp_arena.BlockedLoweringError, match="direct copies of blocked array 'V'"):
+        fp_arena.lower_blocked_storage(sdfg, records)
+    assert json.dumps(sdfg.to_json(), sort_keys=True) == snapshot
+
+
+@pytest.mark.parametrize("exit_edge", [False, True])
+def test_a_loop_from_the_start_state_encodes_and_decodes_once(exit_edge: bool) -> None:
+    """Reproducer (never remove): the input encoder ran on every iteration of a loop back to the start state,
+    and a program that ends because no condition holds was not decoded."""
+    sdfg, records = fixed_sdfg("blocked_start_loop")
+    sdfg.add_symbol("i", dace.int32)
+    body = sdfg.add_state("body", is_start_block=True)
+    cell = "V[int_floor(p, 4), p % 4]"
+    body.add_mapped_tasklet(
+        "double", {"p": "0:8"}, {"x": dace.Memlet(cell)}, "y = x * 2", {"y": dace.Memlet(cell)}, external_edges=True
+    )
+    latch = sdfg.add_state("latch")
+    sdfg.add_edge(body, latch, dace.InterstateEdge(assignments={"i": "i + 1"}))
+    sdfg.add_edge(latch, body, dace.InterstateEdge("i < 3"))
+    if exit_edge:
+        sdfg.add_edge(latch, sdfg.add_state("end"), dace.InterstateEdge("i >= 3"))
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    a = np.arange(8.0)
+    status = np.zeros((2, 4), np.int32)
+    result.sdfg(A=a, i=0, **{result.arrays["A"].status: status})
+    fp_arena.check_blocked_status({"A": status})
+    # Doubling a whole tile keeps its payload and doubles its scale
+    fmt = BlockedFormat(tile=(4, 1, 1))
+    np.testing.assert_array_equal(a, 8 * reference_decode(reference_encode(np.arange(8.0), fmt)))
+
+
+@pytest.mark.parametrize("rescale", [False, True])
+def test_outputs_are_decoded_before_a_return(rescale: bool) -> None:
+    """Reproducer (never remove): a program left through a ReturnBlock did not decode its outputs."""
+    sdfg, records = fixed_sdfg("blocked_return")
+    sdfg.add_symbol("k", dace.int32)
+    body = sdfg.add_state("body", is_start_block=True)
+    body.add_mapped_tasklet(
+        "seven", {"p": "0:8"}, {}, "y = 7.0", {"y": dace.Memlet("V[int_floor(p, 4), p % 4]")}, external_edges=True
+    )
+    choice = ConditionalBlock("choice")
+    sdfg.add_node(choice)
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    branch.add_node(ReturnBlock("leave"), is_start_block=True)
+    choice.add_branch(CodeBlock("k > 0"), branch)
+    sdfg.add_edge(body, choice, dace.InterstateEdge())
+    sdfg.add_edge(choice, sdfg.add_state("last"), dace.InterstateEdge())
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    program, statuses = result.sdfg, [result.arrays["A"].status]
+    if rescale:
+        refit = fp_arena.rescale_blocked_array(program, result.arrays["A"])
+        program, statuses = refit.sdfg, [*statuses, refit.status]
+    for k in (0, 1):
+        a = np.arange(8.0)
+        program(A=a, k=k, **{name: np.zeros((2, 4), np.int32) for name in statuses})
+        np.testing.assert_array_equal(a, np.full(8, 7.0))
+
+
+def test_a_fortran_ordered_source_is_encoded_and_strided_tiles_are_refused() -> None:
+    """Reproducer (never remove): the input encoder and the tile store ignored the strides of their arrays."""
+    sdfg = dace.SDFG("blocked_fortran")
+    sdfg.add_array("V", [1, 2, 2, 2], dace.float64, transient=True)
+    sdfg.add_array("S", [1, 2], dace.float64, transient=True)
+    sdfg.add_array("B", [2, 4], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "read",
+        {"i": "0:2", "j": "0:4"},
+        {"x": dace.Memlet("V[int_floor(i, 2), int_floor(j, 2), i % 2, j % 2]")},
+        "y = x",
+        {"y": dace.Memlet("B[i, j]")},
+        external_edges=True,
+    )
+    source = dace.data.Array(dace.float64, [2, 4], strides=[1, 2])
+    records = {"V": fp_arena.BlockedBinding("V", "S", "A", source, ("2", "4"), ("1", "2"), (2, 2, 1))}
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    a, b = np.asfortranarray(np.arange(8.0).reshape(2, 4)), np.zeros((2, 4))
+    result.sdfg(A=a, B=b, **{result.arrays["A"].status: np.zeros((1, 2, 2, 2), np.int32)})
+    expected = reference_decode(reference_encode(np.arange(8.0).reshape(2, 4), BlockedFormat(tile=(2, 2, 1))))
+    np.testing.assert_array_equal(b, expected)
+
+    sdfg.arrays["V"].strides = (8, 4, 1, 2)
+    with pytest.raises(fp_arena.BlockedLoweringError, match="tile dimensions of 'V' must be C-contiguous"):
+        fp_arena.lower_blocked_storage(sdfg, records)

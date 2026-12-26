@@ -403,3 +403,46 @@ def test_a_biased_floor_matches_the_ceiling_in_either_floor_spelling(
 ) -> None:
     assert symbolic_expressions_match(f"{floor}(N + 3, 4)", "int_ceil(N, 4)")
     assert not symbolic_expressions_match(f"{floor}(N + 2, 4)", "int_ceil(N, 4)")
+
+
+def test_encode_follows_the_strides_of_its_source() -> None:
+    """Reproducer (never remove): the encoder read a Fortran-ordered source in C order."""
+    dtype = fp_arena.blocked_float(tile=(2, 2, 1))
+    sdfg, state = blocked_sdfg(dtype, "blocked_nodes_fortran", (2, 4))
+    sdfg.arrays["A"].strides = (1, 2)
+    fp_arena.add_blocked_encode(state, dtype, "A", "V", "S", "St")
+    native = np.asfortranarray(np.arange(8.0).reshape(2, 4))
+    values, scales, status = np.zeros((1, 2, 2, 2), np.int8), np.zeros((1, 2)), np.zeros((1, 2, 2, 2), np.int32)
+    sdfg(A=native, V=values, S=scales, St=status)
+    expected = reference_encode(np.ascontiguousarray(native), dtype.format)
+    np.testing.assert_array_equal(values, expected.values)
+    np.testing.assert_array_equal(scales, expected.scales)
+
+
+@pytest.mark.parametrize("name, connector", [("V", "_values"), ("St", "_status")])
+def test_encode_refuses_tiles_that_are_not_contiguous(name: str, connector: str) -> None:
+    """Reproducer (never remove): a store indexes a tile as one buffer, whatever its strides."""
+    dtype = fp_arena.blocked_float(tile=(2, 2, 1))
+    sdfg, state = blocked_sdfg(dtype, "blocked_nodes_strided_tile", (2, 4))
+    sdfg.arrays[name].strides = (8, 4, 1, 2)
+    fp_arena.add_blocked_encode(state, dtype, "A", "V", "S", "St")
+    with pytest.raises(dace.sdfg.InvalidSDFGError, match=f"tile dimensions of {connector} must be C-contiguous"):
+        sdfg.validate()
+
+
+def test_encode_of_a_product_extent_compiles() -> None:
+    """Reproducer (never remove): the shape ``N*N`` was pasted into C++ as ``N**2``."""
+    dtype = fp_arena.blocked_float(tile=(4, 1, 1))
+    sdfg = dace.SDFG("blocked_nodes_square")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", ["N*N"], dace.float64)
+    sdfg.add_array("V", ["int_ceil(N*N, 4)", 4], dace.int8)
+    sdfg.add_array("S", ["int_ceil(N*N, 4)"], dace.float64)
+    sdfg.add_array("St", ["int_ceil(N*N, 4)", 4], dace.int32)
+    fp_arena.add_blocked_encode(sdfg.add_state(), dtype, "A", "V", "S", "St")
+    native = np.arange(9.0)
+    values, scales, status = np.zeros((3, 4), np.int8), np.zeros(3), np.zeros((3, 4), np.int32)
+    sdfg(A=native, V=values, S=scales, St=status, N=3)
+    expected = reference_encode(native, dtype.format)
+    np.testing.assert_array_equal(values, expected.values)
+    np.testing.assert_array_equal(scales, expected.scales)
