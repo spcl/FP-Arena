@@ -55,13 +55,15 @@ the result. A status array reports the last operation that wrote it, so check it
 | Node | Inputs | Outputs |
 |---|---|---|
 | `BlockedDecode(name, dtype)` | `_values`, `_scales` | `_out` (compute dtype, logical shape) |
-| `BlockedEncode(name, dtype)` | `_in` (compute dtype) | `_values`, `_scales`, `_status` |
+| `BlockedEncode(name, dtype)` | `_in` (compute dtype), `_values`, `_scales` | `_values`, `_scales`, `_status` |
 | `BlockedRescale(name, dtype, logical_shape, proposed=False)` | `_values`, `_scales` (and `_proposed`) | `_values`, `_scales`, `_status` |
 
 Every memlet covers its whole array. `fp_arena.add_blocked_decode`, `add_blocked_encode` and `add_blocked_rescale` add
 a node with its access nodes and memlets to a state. The `pure` expansion (the default) is a map over tiles (decode:
 over elements) whose C++ tasklets call the `fp_arena::blocked::` codec. Validation checks the dtypes and shapes of all
 arrays against the format.
+A tile that does not encode keeps its old payload and scale, so encode and rescale take both as inputs too.
+`add_blocked_encode` zeroes a transient payload or scale array that nothing wrote before.
 
 ```python
 import dace

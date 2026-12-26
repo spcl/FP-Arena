@@ -6,7 +6,8 @@ A blocked array is two arrays: ``values`` (int8 payload, shape ``block_grid + lo
 and ``scales`` (one native scale per tile, shape ``block_grid``). Three nodes convert whole arrays:
 
 - :class:`BlockedDecode`: ``_values``, ``_scales`` -> ``_out`` (native, logical shape);
-- :class:`BlockedEncode`: ``_in`` (native) -> ``_values``, ``_scales``, ``_status`` (fits every tile's scale);
+- :class:`BlockedEncode`: ``_in`` (native), ``_values``, ``_scales`` -> ``_values``, ``_scales``, ``_status``
+  (fits every tile's scale);
 - :class:`BlockedRescale`: ``_values``, ``_scales`` in place, plus ``_status`` (refits every tile's scale,
   or applies ``_proposed`` scales).
 
@@ -216,34 +217,41 @@ def lane_payload_code(dtype: BlockedFloat, value: str, valid: str, scale: str) -
     return f"({valid}) ? fp_arena::blocked::encode_value<{dtype.compute_ctype}>({value}, {scale}) : std::int8_t(0)"
 
 
+def lane(dtype: BlockedFloat, connector: str) -> str:
+    """Lane ``fp_offset`` of a tile connector (:func:`lane_type`)."""
+    return connector if dtype.format.volume == 1 else f"{connector}[fp_offset]"
+
+
+def lane_type(dtype: BlockedFloat, typeclass: dace.dtypes.typeclass) -> dace.dtypes.typeclass:
+    """The connector type of one tile of ``typeclass`` elements.
+
+    A one-lane tile is a scalar: DaCe inlines a one-element connector as the element itself, which takes no index.
+    """
+    return typeclass if dtype.format.volume == 1 else dace.pointer(typeclass)
+
+
 def tile_store_code(
     dtype: BlockedFloat,
     logical_shape: Sequence[str],
     blocks: list[str],
     load: str,
-    kept_scale: str,
     in_place: bool = False,
     proposed: str | None = None,
 ) -> str:
     """One tile of a whole-array store: load every lane into a local buffer once (``load`` assigns ``fp_value``
     from ``fp_offset``) while taking the tile maximum, fit once, then encode every lane once.
 
-    A refused tile keeps its old payload and its scale ``kept_scale``. The scalar ``_new_scale`` is written on every
-    path, since spcl's dace writes a scalar output back on every path. An ``in_place`` store (``_old_values`` and
-    ``kept_scale`` are what it decodes) writes the payload on every path too and refuses an invalid old scale.
+    A refused tile keeps its old payload ``_old_values`` and scale ``_old_scale``. Both outputs are written on
+    every path: a GPU copies an output only if the store also reads it, and spcl's dace writes a scalar output back
+    on every path. An ``in_place`` store decodes its old payload, so it also refuses an invalid old scale.
     """
     compute = dtype.compute_ctype
     tile = dtype.format.tile
     volume = dtype.format.volume
     _, _, valid = lane_geometry(tile, logical_shape, blocks)
     declarations = lane_declarations(len(blocks), tile)
-    refused = f"!std::isfinite({kept_scale}) || !({kept_scale} > 0)" if in_place else "false"
+    refused = "!std::isfinite(_old_scale) || !(_old_scale > 0)" if in_place else "false"
     payload = lane_payload_code(dtype, "fp_tile[fp_offset]", valid, "fp_scale")
-    commit = (
-        [f"_payload[fp_offset] = fp_fit == 0 ? {payload} : _old_values[fp_offset];"]
-        if in_place
-        else ["if (fp_fit == 0) {", f"_payload[fp_offset] = {payload};", "}"]
-    )
     return "\n".join(
         [
             f"{compute} fp_tile[{volume}];",
@@ -260,10 +268,10 @@ def tile_store_code(
             *tile_fit_lines(dtype, "fp_max", proposed, refused),
             f"for (std::size_t fp_offset = 0; fp_offset < {volume}; ++fp_offset) {{",
             *declarations,
-            f"_lane_status[fp_offset] = {lane_status_code('fp_tile[fp_offset]', valid, 'fp_fit')};",
-            *commit,
+            f"{lane(dtype, '_lane_status')} = {lane_status_code('fp_tile[fp_offset]', valid, 'fp_fit')};",
+            f"{lane(dtype, '_payload')} = fp_fit == 0 ? {payload} : {lane(dtype, '_old_values')};",
             "}",
-            f"_new_scale = fp_fit == 0 ? fp_scale : {kept_scale};",
+            "_new_scale = fp_fit == 0 ? fp_scale : _old_scale;",
         ]
     )
 
@@ -273,16 +281,14 @@ def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[
     _, logical, _ = lane_geometry(dtype.format.tile, logical_shape, blocks)
     flat = native_flat_index(logical_shape, list(logical))
     load = f"fp_value = static_cast<{dtype.compute_ctype}>(_input[{flat}]);"
-    return tile_store_code(dtype, logical_shape, blocks, load, "_prior_scale")
+    return tile_store_code(dtype, logical_shape, blocks, load)
 
 
 def rescale_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str], proposed: bool) -> str:
     """One tile of a checked rescale: decode once, refit (or take the proposed scale), encode once."""
     compute = dtype.compute_ctype
-    load = f"fp_value = fp_arena::blocked::decode<{compute}>(_old_values[fp_offset], _old_scale);"
-    return tile_store_code(
-        dtype, logical_shape, blocks, load, "_old_scale", True, "_proposed_scale" if proposed else None
-    )
+    load = f"fp_value = fp_arena::blocked::decode<{compute}>({lane(dtype, '_old_values')}, _old_scale);"
+    return tile_store_code(dtype, logical_shape, blocks, load, True, "_proposed_scale" if proposed else None)
 
 
 def build_decode_map(
@@ -330,11 +336,15 @@ def build_encode_map(
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
         label,
-        {"_input": dace.pointer(dtype.compute_typeclass), "_prior_scale": dtype.scale_typeclass},
         {
-            "_payload": dace.pointer(dace.int8),
+            "_input": dace.pointer(dtype.compute_typeclass),
+            "_old_values": lane_type(dtype, dace.int8),
+            "_old_scale": dtype.scale_typeclass,
+        },
+        {
+            "_payload": lane_type(dtype, dace.int8),
             "_new_scale": dtype.scale_typeclass,
-            "_lane_status": dace.pointer(dace.int32),
+            "_lane_status": lane_type(dtype, dace.int32),
         },
         encode_code(dtype, logical_shape, parameters),
         language=dace.Language.CPP,
@@ -344,8 +354,9 @@ def build_encode_map(
     state.add_edge(state.add_read(source), None, entry, "IN_fp_input", array_memlet(sdfg, source))
     state.add_edge(entry, "OUT_fp_input", codec, "_input", array_memlet(sdfg, source))
     blocks = ", ".join(parameters)
+    add_map_read(sdfg, state, entry, values, f"{values}[{blocks}, {tile_suffix}]", codec, "_old_values")
+    add_map_read(sdfg, state, entry, scales, f"{scales}[{blocks}]", codec, "_old_scale")
     add_map_write(sdfg, state, exit_node, values, f"{values}[{blocks}, {tile_suffix}]", codec, "_payload")
-    add_map_read(sdfg, state, entry, scales, f"{scales}[{blocks}]", codec, "_prior_scale")
     add_map_write(sdfg, state, exit_node, scales, f"{scales}[{blocks}]", codec, "_new_scale")
     add_map_write(sdfg, state, exit_node, status, f"{status}[{blocks}, {tile_suffix}]", codec, "_lane_status")
 
@@ -369,16 +380,16 @@ def build_rescale_map(
     scale_expression = f"{scales}[{', '.join(blocks)}]"
     status_expression = f"{status}[{', '.join(blocks)}, {suffix}]"
     entry, exit_node = state.add_map(f"{label}_map", ranges)
-    inputs: dict[str, Any] = {"_old_values": dace.pointer(dace.int8), "_old_scale": dtype.scale_typeclass}
+    inputs: dict[str, Any] = {"_old_values": lane_type(dtype, dace.int8), "_old_scale": dtype.scale_typeclass}
     if proposed is not None:
         inputs["_proposed_scale"] = dtype.scale_typeclass
     codec = state.add_tasklet(
         label,
         inputs,
         {
-            "_payload": dace.pointer(dace.int8),
+            "_payload": lane_type(dtype, dace.int8),
             "_new_scale": dtype.scale_typeclass,
-            "_lane_status": dace.pointer(dace.int32),
+            "_lane_status": lane_type(dtype, dace.int32),
         },
         rescale_code(dtype, logical_shape, blocks, proposed is not None),
         language=dace.Language.CPP,
@@ -536,7 +547,10 @@ class BlockedDecode(nodes.LibraryNode):
 
 @library.node
 class BlockedEncode(nodes.LibraryNode):
-    """Encode a whole native array: ``_in`` -> ``_values``, ``_scales`` and the int32 ``_status`` (values shape)."""
+    """Encode a whole native array: ``_in`` -> ``_values``, ``_scales`` and the int32 ``_status`` (values shape).
+
+    ``_values`` and ``_scales`` are also inputs: a refused tile keeps them.
+    """
 
     implementations = {"pure": ExpandBlockedEncodePure}
     default_implementation = "pure"
@@ -544,7 +558,7 @@ class BlockedEncode(nodes.LibraryNode):
     dtype = properties.TypeClassProperty(default=None, allow_none=True, desc="The blocked_float format")
 
     def __init__(self, name: str, dtype: BlockedFloat | None = None, **kwargs: Any) -> None:
-        super().__init__(name, inputs={"_in"}, outputs={"_values", "_scales", "_status"}, **kwargs)
+        super().__init__(name, inputs={"_in", "_values", "_scales"}, outputs={"_values", "_scales", "_status"}, **kwargs)
         self.dtype = dtype
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState) -> None:
@@ -629,11 +643,20 @@ def add_blocked_encode(
     status: str,
     label: str = "blocked_encode",
 ) -> BlockedEncode:
-    """Add ``values, scales, status = encode(source)`` as a :class:`BlockedEncode` over whole arrays."""
+    """Add ``values, scales, status = encode(source)`` as a :class:`BlockedEncode` over whole arrays.
+
+    A transient ``values`` or ``scales`` that nothing wrote before starts as zeros, so a refused tile of it decodes
+    to nothing: a zero scale is invalid.
+    """
     sdfg = state.sdfg
     node = BlockedEncode(label, dtype)
     state.add_node(node)
     state.add_edge(state.add_read(source), None, node, "_in", array_memlet(sdfg, source))
+    for connector, name in (("_values", values), ("_scales", scales)):
+        kept = state.add_read(name)
+        # Zeroes the array where it is allocated: only DaCe's first access of a transient allocates it
+        kept.setzero = sdfg.arrays[name].transient
+        state.add_edge(kept, None, node, connector, array_memlet(sdfg, name))
     for connector, name in (("_values", values), ("_scales", scales), ("_status", status)):
         state.add_edge(node, connector, state.add_write(name), None, array_memlet(sdfg, name))
     return node

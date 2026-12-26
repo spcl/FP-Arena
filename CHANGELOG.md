@@ -18,6 +18,10 @@ Fused blocked storage now compresses with a fresh scale for every stored tile.
   `gpu=True`, a tile of more than 1024 elements.
 - `BlockedEncode` and `BlockedRescale` read and encode each element once. A refused tile now gives every element the
   failure code. A non-finite value fails only its own element.
+- `BlockedEncode` has two new inputs, `_values` and `_scales`, so that a refused tile keeps them on a GPU too.
+  `add_blocked_encode` wires them. If you build the node yourself, connect both arrays as inputs. A transient payload or
+  scale array that nothing wrote before now starts as zeros.
+- A tile of `(1, 1, 1)` now compiles in the fused store.
 - `examples/blocked_heat3d.py` has no `fused+rescale` program any more, since `fused` refits.
 
 ## 0.5.0 (2026-12-26)

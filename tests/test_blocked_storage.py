@@ -928,6 +928,64 @@ def test_gpu_heat3d_tile_store_matches_cpu_bit_for_bit() -> None:
     np.testing.assert_array_equal(runs[1]["A"], reference_decode(expected_a))
 
 
+# Tile 1 of A holds a value whose product with 1e307 is infinite: the store refuses that tile of W alone
+REFUSED_A = np.array([1.0, -0.5, 100.0, 1.0, 0.25, 0.75])
+REFUSED_B = np.arange(1.0, 7.0)
+
+
+def run_refused_store(gpu: bool) -> dict[str, np.ndarray]:
+    """``W = 1e307 * V`` with one tile the fit refuses: every array of the run, the payload and scales of W too."""
+    records = {"V": binding(), "W": binding("W", "T", "B")}
+    sdfg = dace.SDFG(f"blocked_refused_store_{'gpu' if gpu else 'cpu'}")
+    sdfg.add_symbol("N", dace.int64)
+    for record in records.values():
+        sdfg.add_array(record.values, [record.block_grid[0], 2], dace.float64, transient=True)
+        sdfg.add_array(record.scales, [record.block_grid[0]], dace.float64, transient=True)
+    state = sdfg.add_state()
+    add_cell_map(state, "scaled", state.add_read("V"), state.add_write("W"), "_out = _in * 1e307")
+    result = fp_arena.lower_blocked_storage(sdfg, records, gpu=gpu)
+    if gpu:
+        result.sdfg.apply_gpu_transformations()
+    arrays: dict[str, np.ndarray] = {
+        result.arrays[source].status: np.zeros((3, 2), np.int32) for source in result.arrays
+    }
+    result.sdfg.arrays["W"].transient = result.sdfg.arrays["T"].transient = False
+    arrays.update(A=REFUSED_A.copy(), B=REFUSED_B.copy(), W=np.zeros((3, 2), np.int8), T=np.zeros(3))
+    result.sdfg(N=6, **arrays)
+    return arrays
+
+
+def test_refused_tile_of_the_fused_store_keeps_its_payload_and_scale() -> None:
+    arrays = run_refused_store(gpu=False)
+    old = reference_encode(REFUSED_B, fp_arena.blocked_float(tile=(2, 1, 1)).format)
+    values, scales = old.values.copy(), old.scales.copy()
+    stored = reference_encode(REFUSED_A[[0, 1, 4, 5]] * 1e307, old.format)
+    values[[0, 2]], scales[[0, 2]] = stored.values, stored.scales
+    np.testing.assert_array_equal(arrays["W"], values)
+    np.testing.assert_array_equal(arrays["T"], scales)
+    np.testing.assert_array_equal(arrays["W_blocked_status"], [[0, 0], [2, 0], [0, 0]])
+    np.testing.assert_array_equal(arrays["B"], reference_decode(BlockedArrays(values, scales, (6,), old.format)))
+
+
+@pytest.mark.gpu
+@pytest.mark.extended
+def test_gpu_refused_tile_of_the_fused_store_matches_cpu() -> None:
+    cpu, gpu = run_refused_store(gpu=False), run_refused_store(gpu=True)
+    for name, expected in cpu.items():
+        np.testing.assert_array_equal(gpu[name], expected, err_msg=name)
+
+
+# Reproducer (never remove): the input encoder of a one-lane tile did not compile, its connectors inline as elements.
+def test_fused_store_with_one_lane_tiles() -> None:
+    sdfg, records = stencil_sdfg(tile_extent=1)
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    a = np.array([1.0, 3.0, 5.0, 7.0])
+    _, actual_b, statuses = run_lowered(result, a, -a, tile_extent=1)
+    fp_arena.check_blocked_status({result.arrays[source].status: status for source, status in statuses.items()})
+    # One cell per tile is exact: its scale is its own magnitude over 127
+    np.testing.assert_array_equal(actual_b, [-1.0, 3.0, 5.0, -7.0])
+
+
 def test_whole_array_refit_and_fixed_scale_failure() -> None:
     sdfg, records = stencil_sdfg()
     lowered = fp_arena.lower_blocked_storage(sdfg, records)
