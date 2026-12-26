@@ -11,7 +11,7 @@ from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.dataflow import MapFusion
 
 import fp_arena
@@ -2264,17 +2264,19 @@ def test_pin_propagates_through_copies_at_map_boundaries() -> None:
     np.testing.assert_array_equal(B, (A.astype(np.float32) ** 2).astype(np.float64))
 
 
-def test_cast_of_a_row_copied_inside_a_map_is_elementwise() -> None:
-    """Reproducer (never remove): the copy A[i, 0:4] -> row got one scalar cast, so B held garbage."""
+@pytest.mark.parametrize("param", ["i", "_i0"])
+def test_cast_of_a_row_copied_inside_a_map_is_elementwise(param: str) -> None:
+    """Reproducer (never remove): the copy A[i, 0:4] -> row got one scalar cast, so B held garbage. Its
+    elementwise map over ``_i0`` then captured an outer ``_i0``."""
     sdfg = dace.SDFG("row_copy_in_map")
     sdfg.add_array("A", [3, 4], dace.float64)
     sdfg.add_array("B", [3, 4], dace.float64)
     sdfg.add_transient("row", [4], dace.float64)
     state = sdfg.add_state()
-    entry, exit_ = state.add_map("m", {"i": "0:3"})
+    entry, exit_ = state.add_map("m", {param: "0:3"})
     row = state.add_access("row")
-    state.add_memlet_path(state.add_read("A"), entry, row, memlet=dace.Memlet("A[i, 0:4]"))
-    state.add_memlet_path(row, exit_, state.add_write("B"), memlet=dace.Memlet("B[i, 0:4]"))
+    state.add_memlet_path(state.add_read("A"), entry, row, memlet=dace.Memlet(f"A[{param}, 0:4]"))
+    state.add_memlet_path(row, exit_, state.add_write("B"), memlet=dace.Memlet(f"B[{param}, 0:4]"))
     change_and_propagate_fp_types(
         sdfg, {"A": dace.float64, "row": dace.float32, "B": dace.float64}
     )
@@ -2334,3 +2336,143 @@ def test_double_to_half_cast_rounds_once_on_gpu() -> None:
     C = np.zeros(512)
     sdfg(A=np.full(512, _TWICE_ROUNDED / 2), C=C)
     np.testing.assert_array_equal(C, 2 * np.float64(np.float16(_TWICE_ROUNDED)))
+
+
+def _increment(state: dace.SDFGState) -> None:
+    """``A[0] += 1`` in ``state``."""
+    t = state.add_tasklet("t", {"x"}, {"y"}, "y = x + 1.0")
+    state.add_edge(state.add_read("A"), None, t, "x", dace.Memlet("A[0]"))
+    state.add_edge(t, "y", state.add_write("A"), None, dace.Memlet("A[0]"))
+
+
+def _increment_sdfg(name: str) -> tuple[dace.SDFG, dace.SDFGState]:
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_symbol("i", dace.int32)
+    body = sdfg.add_state("body", is_start_block=True)
+    _increment(body)
+    return sdfg, body
+
+
+@pytest.mark.parametrize("exit_edge", [True, False])
+def test_interface_copies_run_once_around_a_loop(exit_edge: bool) -> None:
+    """Reproducer (never remove): a loop back to the start state copied the argument in again, and a
+    program that ends because no condition holds never copied it out."""
+    sdfg, body = _increment_sdfg("loop_from_the_start")
+    latch = sdfg.add_state("latch")
+    sdfg.add_edge(body, latch, dace.InterstateEdge(assignments={"i": "i + 1"}))
+    sdfg.add_edge(latch, body, dace.InterstateEdge("i < 3"))
+    if exit_edge:
+        sdfg.add_edge(latch, sdfg.add_state("end"), dace.InterstateEdge("i >= 3"))
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    # One edge into the exit state is added, and only where the conditions do not cover every case
+    assert sdfg.out_degree(latch) == 2
+    A = np.zeros(1)
+    sdfg(A=A, i=0)
+    assert A[0] == 3.0
+
+
+def test_interface_symbols_are_lowered_once_before_a_loop() -> None:
+    """Reproducer (never remove): a loop back to the start state reset the lowered symbol to its argument."""
+    sdfg = dace.SDFG("symbol_loop")
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("x", dace.float64)
+    sdfg.add_symbol("i", dace.int32)
+    body, end = sdfg.add_state("body", is_start_block=True), sdfg.add_state("end")
+    sdfg.add_edge(body, body, dace.InterstateEdge("i < 3", {"x": "x + 1.0", "i": "i + 1"}))
+    sdfg.add_edge(body, end, dace.InterstateEdge("i >= 3"))
+    t = end.add_tasklet("t", {}, {"y"}, "y = x")
+    end.add_edge(t, "y", end.add_write("B"), None, dace.Memlet("B[0]"))
+    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
+    B = np.zeros(1)
+    sdfg(B=B, x=1.0, i=0)
+    assert B[0] == 4.0
+
+
+@pytest.mark.parametrize("k", [0, 1])
+def test_outputs_are_copied_out_before_a_return(k: int) -> None:
+    """Reproducer (never remove): a program left through a ReturnBlock never wrote its outputs back."""
+    sdfg, body = _increment_sdfg("early_return")
+    sdfg.add_symbol("k", dace.int32)
+    choice = ConditionalBlock("choice")
+    sdfg.add_node(choice)
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    branch.add_node(ReturnBlock("leave"), is_start_block=True)
+    choice.add_branch(CodeBlock("k > 0"), branch)
+    sdfg.add_edge(body, choice, dace.InterstateEdge())
+    last = sdfg.add_state("last")
+    _increment(last)
+    sdfg.add_edge(choice, last, dace.InterstateEdge())
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    A = np.zeros(1)
+    sdfg(A=A, k=k, i=0)
+    assert A[0] == 2.0 - k
+
+
+def test_states_of_an_unstructured_loop_are_lowered() -> None:
+    """Reproducer (never remove): the topological order skipped a block whose back-edge source was unvisited,
+    so its tasklets computed at the storage type."""
+    sdfg = dace.SDFG("unstructured_loop")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("i", dace.int32)
+    init, body, latch, end = (sdfg.add_state(name) for name in ("init", "body", "latch", "end"))
+    t = body.add_tasklet("t", {"x"}, {"y"}, "y = x * x")
+    body.add_edge(body.add_read("A"), None, t, "x", dace.Memlet("A[0]"))
+    body.add_edge(t, "y", body.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.add_edge(init, body, dace.InterstateEdge())
+    sdfg.add_edge(body, latch, dace.InterstateEdge(assignments={"i": "i + 1"}))
+    sdfg.add_edge(latch, body, dace.InterstateEdge("i < 3"))
+    sdfg.add_edge(latch, end, dace.InterstateEdge("i >= 3"))
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32}, storage_only=True)
+    B = np.zeros(1)
+    sdfg(A=np.array([1 + 1e-4]), B=B, i=0)
+    assert B[0] == float(np.float32(1 + 1e-4)) ** 2
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_half_symbol_rounds_once(nested: bool) -> None:
+    """Reproducer (never remove): ``float16(<double>)`` on an interstate edge, or in the symbol mapping of a
+    nested SDFG, went through float."""
+    value = repr(_TWICE_ROUNDED)
+    if nested:
+        sdfg = _nested_symbol_sdfg(value)
+    else:
+        sdfg = dace.SDFG("half_symbol")
+        sdfg.add_array("B", [1], dace.float64)
+        first, second = sdfg.add_state(), sdfg.add_state()
+        sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"c": value}))
+        t = second.add_tasklet("t", {}, {"y"}, "y = c")
+        second.add_edge(t, "y", second.add_write("B"), None, dace.Memlet("B[0]"))
+    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float16)
+    B = np.zeros(1)
+    sdfg(B=B, **({"A": np.ones(1), "alpha": 1.0} if nested else {}))
+    assert B[0] == np.float16(_TWICE_ROUNDED)
+
+
+@pytest.mark.parametrize("store", ["conditional", "augmented", "pointer"])
+def test_half_store_of_a_tasklet_that_keeps_its_connector_rounds_once(store: str) -> None:
+    """Reproducer (never remove): a conditional write and a write through a pointer get no cast tasklet, and
+    their assignment converted double -> float -> half."""
+    sdfg = dace.SDFG(f"half_store_{store}")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state()
+    if store == "conditional":
+        state.add_mapped_tasklet(
+            "t",
+            {"i": "0:4"},
+            {"a": dace.Memlet("A[i]")},
+            "if a > 0.0:\n    b = 2.0 * a",
+            {"b": dace.Memlet("B[i]", dynamic=True)},
+            external_edges=True,
+        )
+    else:
+        code = "b[0] = 0.0\nb[0] += 2.0 * a[0]" if store == "augmented" else "b[0] = 2.0 * a[0]"
+        t = state.add_tasklet("t", {"a"}, {"b"}, code)
+        state.add_edge(state.add_read("A"), None, t, "a", dace.Memlet("A[0:4]"))
+        state.add_edge(t, "b", state.add_write("B"), None, dace.Memlet("B[0:4]"))
+    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "B": dace.float16})
+    B = np.zeros(4)
+    sdfg(A=np.array([_TWICE_ROUNDED / 2, -1.0, -1.0, -1.0]), B=B)
+    np.testing.assert_array_equal(B, [np.float16(_TWICE_ROUNDED), 0, 0, 0])

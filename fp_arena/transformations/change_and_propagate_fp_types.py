@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator
 from collections.abc import Set as AbstractSet
@@ -11,7 +12,7 @@ from typing import Any, ClassVar
 import dace
 import dace.library
 import numpy as np
-from dace import subsets
+from dace import subsets, symbolic
 from dace.libraries.comm import nodes as comm
 from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
@@ -19,7 +20,6 @@ from dace.sdfg import nodes, type_inference
 from dace.sdfg import utils as sdfg_utils
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
-    AbstractControlFlowRegion,
     ConditionalBlock,
     LoopRegion,
     SDFGState,
@@ -29,6 +29,7 @@ from networkx.utils import UnionFind
 from tqdm.auto import tqdm
 
 from fp_arena import flavour
+from fp_arena.blocked_symbolic import round_to_half
 from fp_arena.dtypes import (
     StorageFloat,
     StorageOnly,
@@ -39,6 +40,7 @@ from fp_arena.dtypes import (
     mpfr,
 )
 from fp_arena.environments import FPArenaSR
+from fp_arena.transformations.boundary_states import add_entry_state, add_exit_states
 
 # Default promotion rules for the standard float/SR types.
 DEFAULT_PROMOTION_RULES: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass] = {
@@ -94,7 +96,6 @@ def _is_fp(tc: dace.dtypes.typeclass | None) -> bool:
     )
 
 
-# Returns the promoted type of *t1* and *t2* according to *rules*.
 def _promote(
     t1: dace.dtypes.typeclass | None,
     t2: dace.dtypes.typeclass | None,
@@ -137,20 +138,6 @@ def _types_equal(
     if a is None or b is None:
         return a is b
     return bool(a == b)
-
-
-# Returns states using topological_sort, visiting nested regions recursively
-def _states_in_order(cfg: AbstractControlFlowRegion) -> Iterator[SDFGState]:
-    if isinstance(cfg, ConditionalBlock):
-        # Its branches are not graph nodes (no edges): visit them in branch order.
-        for _, branch in cfg.branches:
-            yield from _states_in_order(branch)
-        return
-    for block in sdfg_utils.dfs_topological_sort(cfg):
-        if isinstance(block, SDFGState):
-            yield block
-        elif isinstance(block, AbstractControlFlowRegion):
-            yield from _states_in_order(block)
 
 
 # All SDFGs in the hierarchy, root first. Rejects a nested SDFG object shared by
@@ -301,7 +288,7 @@ def _build_dataflow(
 
     for sd in sdfgs:
         sid = id(sd)
-        for state in _states_in_order(sd):
+        for state in sd.states():
             for node in state.nodes():
                 if isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
                     for out in _data_of(state.out_edges(node)):
@@ -391,7 +378,6 @@ def _infer_types(
     return inferred
 
 
-# Prints a report of each array's original and final (inferred) precision
 def _print_type_report(
     original_types: dict[str, dace.dtypes.typeclass],
     inferred: dict[str, dace.dtypes.typeclass],
@@ -428,12 +414,11 @@ def _connector_type(
     return dtype if scalar else dace.dtypes.pointer(dtype)
 
 
-# Writes inferred types onto tasklet/map/library-node connectors.
 def _apply_connector_types(
     sdfg: dace.SDFG,
     inferred: dict[str, dace.dtypes.typeclass],
 ) -> None:
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(
                 node,
@@ -601,7 +586,7 @@ def _accumulate_at_compute_type(
     retyped: set[str],
     original: dict[str, dace.dtypes.typeclass],
 ) -> None:
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         for e in list(state.edges()):
             dst = e.dst
             if e.data.wcr is None or not isinstance(dst, nodes.AccessNode):
@@ -649,7 +634,7 @@ def _accumulate_wcr(
 
 # Rejects what would still compute on a retyped container in place.
 def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         for node in state.nodes():
             if not isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
                 continue
@@ -800,7 +785,7 @@ def _homogenize_tasklet_dtypes(
     storage_types: AbstractSet[str] = frozenset(),
 ) -> None:
     compute_types = compute_types or {}
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         for node in list(state.nodes()):
             if not isinstance(node, nodes.Tasklet):
                 continue
@@ -845,10 +830,10 @@ def _homogenize_tasklet_dtypes(
                     splice_cast(state, sdfg, e, join, read)
 
 
-# The index of one element of *subset*, with map parameter ``_ik`` running along
-# the k-th dimension in *kept*.
-def _element_index(subset: subsets.Range, kept: list[int]) -> str:
-    params = {dim: f"_i{k}" for k, dim in enumerate(kept)}
+# The index of one element of *subset*, with the k-th of *names* running along the
+# k-th dimension in *kept*.
+def _element_index(subset: subsets.Range, kept: list[int], names: list[str]) -> str:
+    params = dict(zip(kept, names))
     return ", ".join(
         f"({begin}) + ({step})*{params[dim]}" if dim in params else f"{begin}"
         for dim, (begin, _, step) in enumerate(subset)
@@ -923,20 +908,21 @@ def cast_copy(
         state.add_edge(cast, "_out", edge.dst, edge.dst_conn, write(dst_subset))
         return
 
-    entry, exit_ = state.add_map(
-        f"{prefix}_map_{src_name}_to_{dst_name}",
-        {f"_i{k}": f"0:{size}" for k, size in enumerate(sizes or [1])},
-    )
+    # An enclosing map's parameter in a subset must not be captured
+    taken = {str(name) for subset in (src_subset, dst_subset) for name in subset.free_symbols}
+    free = (name for name in (f"_i{k}" for k in itertools.count()) if name not in taken)
+    ranges = {name: f"0:{size}" for size, name in zip(sizes or [1], free)}
+    params = list(ranges)
+    entry, exit_ = state.add_map(f"{prefix}_map_{src_name}_to_{dst_name}", ranges)
     entry.add_in_connector(f"IN_{src_name}")
     entry.add_out_connector(f"OUT_{src_name}")
     exit_.add_in_connector(f"IN_{dst_name}")
     exit_.add_out_connector(f"OUT_{dst_name}")
-    element = dace.Memlet(data=src_name, subset=_element_index(src_subset, src_dims))
+    element = dace.Memlet(data=src_name, subset=_element_index(src_subset, src_dims, params))
     state.add_edge(edge.src, edge.src_conn, entry, f"IN_{src_name}", read)
     state.add_edge(entry, f"OUT_{src_name}", cast, "_in", element)
-    state.add_edge(
-        cast, "_out", exit_, f"IN_{dst_name}", write(_element_index(dst_subset, dst_dims))
-    )
+    stored = write(_element_index(dst_subset, dst_dims, params))
+    state.add_edge(cast, "_out", exit_, f"IN_{dst_name}", stored)
     state.add_edge(exit_, f"OUT_{dst_name}", edge.dst, edge.dst_conn, write(dst_subset))
 
 
@@ -1085,6 +1071,54 @@ class _HalfPowCaster(ast.NodeTransformer):
         """``operand``, cast to float32 if it is a half."""
         dtype = type_inference.infer_expr_type(ast.unparse(operand), self._symbols)
         return _dace_cast(operand, "float32") if dtype == dace.float16 else operand
+
+
+# Rounds what a tasklet stores in a half once: an assignment converts through float.
+class _HalfStoreRounder(ast.NodeTransformer):
+    def __init__(self, halves: set[str], symbols: dict[str, dace.dtypes.typeclass]) -> None:
+        self._halves = halves
+        self._symbols = symbols
+
+    def visit_Assign(self, node: ast.Assign) -> ast.AST:
+        target = node.targets[0]
+        stored = target.value if isinstance(target, ast.Subscript) else target
+        if isinstance(stored, ast.Name) and stored.id in self._halves:
+            dtype = type_inference.infer_expr_type(ast.unparse(node.value), self._symbols)
+            if isinstance(dtype, dace.dtypes.pointer):
+                dtype = dtype.base_type
+            if dtype not in (dace.float16, dace.float32):
+                node.value = _round_to_half(node.value)
+        return node
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        value = ast.parse(ast.unparse(node.target), mode="eval").body
+        assign = ast.Assign([node.target], ast.BinOp(value, node.op, node.value))
+        rounded = self.visit_Assign(ast.copy_location(assign, node))
+        return rounded if _calls_round_to_half(rounded) else node
+
+
+def _round_to_half(value: ast.expr) -> ast.Call:
+    return ast.Call(ast.Name(round_to_half.__name__, ast.Load()), [value], [])
+
+
+def _calls_round_to_half(tree: ast.AST) -> bool:
+    return any(isinstance(n, ast.Name) and n.id == round_to_half.__name__ for n in ast.walk(tree))
+
+
+def _round_half_stores(sdfg: dace.SDFG) -> None:
+    for node in _python_tasklets([sdfg]):
+        halves = {
+            name
+            for name, dtype in node.out_connectors.items()
+            if (dtype.base_type if isinstance(dtype, dace.dtypes.pointer) else dtype) == dace.float16
+        }
+        if not halves:
+            continue
+        # Locals stay untyped: rounding a value that is a half already changes nothing
+        connectors = {**node.in_connectors, **node.out_connectors}
+        _transform_body(node, _HalfStoreRounder(halves, connectors))
+        if _calls_round_to_half(ast.parse(node.code.as_string)):
+            node.environments = {*node.environments, nodes.full_class_path(FPArenaSR)}
 
 
 def _cast_half_operands(sdfg: dace.SDFG) -> None:
@@ -1244,20 +1278,23 @@ def _lower_interface_symbols(sdfg: dace.SDFG, dtype: dace.dtypes.typeclass) -> s
         else:
             sdfg.add_symbol(new, dtype)
         sdfg.add_symbol(name, original[name])
-    sdfg.add_state_before(
-        sdfg.start_block,
-        label="lower_interface_symbols",
-        is_start_block=True,
-        assignments={new: name for name, new in repl.items()},
-    )
+    add_entry_state(sdfg, "lower_interface_symbols", {new: name for name, new in repl.items()})
     return set(repl.values())
+
+
+# *expr* converted to *dtype* in one rounding.
+def _converted(expr: str, dtype: dace.dtypes.typeclass) -> str:
+    value = f"{round_to_half.__name__}({expr})" if dtype == dace.float16 else expr
+    return f"{dtype.to_string()}({value})"
 
 
 # Casts every float assignment of another type to the symbol's declared type:
 # constant propagation (e.g. in a later simplify) replaces the symbol by its
-# expression and drops the declared type.
+# expression and drops the declared type. A half is rounded once, so the header of
+# round_to_half goes to every code node: any of them may end up with the expression.
 def _cast_symbol_definitions(sdfgs: list[dace.SDFG]) -> None:
     native = (dace.float16, dace.float32, dace.float64)
+    rounds = False
     for sd in sdfgs:
         for e in sd.all_interstate_edges():
             if not e.data.assignments:
@@ -1268,8 +1305,24 @@ def _cast_symbol_definitions(sdfgs: list[dace.SDFG]) -> None:
                 declared = sd.symbols.get(name)
                 if declared not in native or _types_equal(inferred.get(name), declared):
                     continue
-                assignments[name] = f"{declared.to_string()}({expr})"
+                assignments[name] = _converted(expr, declared)
+                rounds |= declared == dace.float16
             e.data.assignments = assignments
+        for state in sd.states():
+            for node in state.nodes():
+                if not isinstance(node, nodes.NestedSDFG):
+                    continue
+                for name, outer in node.symbol_mapping.items():
+                    if node.sdfg.symbols.get(name) != dace.float16:
+                        continue
+                    if type_inference.infer_expr_type(str(outer), sd.symbols) != dace.float16:
+                        node.symbol_mapping[name] = symbolic.pystr_to_symbolic(_converted(str(outer), dace.float16))
+                        rounds = True
+    for sd in sdfgs if rounds else ():
+        for state in sd.states():
+            for node in state.nodes():
+                if isinstance(node, nodes.CodeNode):
+                    node.environments = {*node.environments, nodes.full_class_path(FPArenaSR)}
 
 
 #: Pseudo-class standing for "a float literal" in the dataflow graph.
@@ -1420,20 +1473,18 @@ def wrap_interface(
         sdfg.add_datadesc(name=orig_name, datadesc=orig_desc)
 
     outputs = [name for name in repl_dict if name in sdfg_outputs]
-    for sink in sdfg.sink_nodes() if outputs else ():
-        copy_out_state = sdfg.add_state_after(state=sink, label=f"copy_out_{sink.label}")
+    for copy_out_state in add_exit_states(sdfg, "copy_out") if outputs else ():
         _add_fusion_barrier(copy_out_state)
         for name in outputs:
             _add_interface_copy(copy_out_state, sdfg, repl_dict[name], name)
 
     # Copy in every renamed array -- even pure outputs may be overwritten only partially.
-    copy_in_state = sdfg.add_state_before(state=sdfg.start_block, label="copy_in")
+    copy_in_state = add_entry_state(sdfg, "copy_in")
     _add_fusion_barrier(copy_in_state)
     for orig_name, casted_name in repl_dict.items():
         _add_interface_copy(copy_in_state, sdfg, orig_name, casted_name)
 
 
-# Main entry point to change and propagate fp types through an SDFG.
 def change_and_propagate_fp_types(
     sdfg: dace.SDFG,
     initial_types: dict[str, dace.dtypes.typeclass],
@@ -1464,8 +1515,6 @@ def change_and_propagate_fp_types(
     makes the literals weak: each takes the type of its operation, or ``<type>`` when the operation
     has no float operand.
     """
-
-    # Use default promotion rules if none are provided.
     rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
 
     if isinstance(constant_type, (StorageFloat, StorageOnly)):
@@ -1623,7 +1672,6 @@ def change_and_propagate_fp_types(
                     report_final[f"{prefix}sym:{name}"] = inferred[_sym(sd, name)]
         _print_type_report(report_orig, report_final)
 
-    # Apply inferred dtypes to the symbols, arrays and connectors of every level.
     for sd in sdfgs:
         for name, stype in list(sd.symbols.items()):
             if _is_fp(stype):
@@ -1661,6 +1709,7 @@ def change_and_propagate_fp_types(
         )
         _insert_edge_casts(sd)
         _cast_half_operands(sd)
+        _round_half_stores(sd)
 
     changed_interface = {
         name

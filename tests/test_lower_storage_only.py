@@ -1,12 +1,13 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """Placement, numerics and rejections of the storage-only lowering."""
 
+import copy
 from typing import Any, cast
 
 import dace
 import numpy as np
 import pytest
-from dace.libraries.comm.nodes import Alltoall
+from dace.libraries.comm.nodes import Alltoall, Recv, Send
 from dace.libraries.standard import CopyLibraryNode, Reduce
 from dace.sdfg import nodes
 
@@ -538,3 +539,92 @@ def test_compute_type_of_a_strong_container_is_rejected() -> None:
     sdfg.add_array("A", [4], F16)
     with pytest.raises(ValueError, match="not a storage-only array"):
         lower_storage_only(sdfg, {}, {"A": F64})
+
+
+# ---------------------------------------------------------------------------
+# Reproducers
+# ---------------------------------------------------------------------------
+
+#: float32 storage rounds its square, float64 does not.
+INEXACT = np.float32(1 + 1e-4)
+
+
+def test_untyped_connectors_compute_at_the_original_type() -> None:
+    """Reproducer (never remove): connectors without a type fell back to the storage type."""
+    sdfg = dace.SDFG("untyped_connectors")
+    sdfg.add_array("A", [4], F64)
+    sdfg.add_array("N", [4], dace.int32)
+    sdfg.add_array("B", [4], F64)
+    sdfg.add_state().add_mapped_tasklet(
+        "t",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]"), "n": dace.Memlet("N[i]")},
+        "b = a * a * n",
+        {"b": dace.Memlet("B[i]")},
+        external_edges=True,
+    )
+    lower_storage_only(sdfg, {"A": F32})
+    b = np.zeros(4)
+    sdfg(A=np.full(4, INEXACT), N=np.full(4, 3, np.int32), B=b)
+    np.testing.assert_array_equal(b, float(INEXACT) ** 2 * 3)
+
+
+def test_untyped_whole_subset_access_is_rejected() -> None:
+    """Reproducer (never remove): an untyped connector over a whole subset computed at the storage type."""
+    sdfg = dace.SDFG("untyped_subset")
+    sdfg.add_array("A", [4], F64)
+    sdfg.add_array("B", [4], F64)
+    state = sdfg.add_state("s")
+    tasklet = state.add_tasklet("t", {"a"}, {"b"}, "b[0] = a[0] * a[1]")
+    state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[0:4]"))
+    state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[0:4]"))
+    with pytest.raises(NotImplementedError, match="whole subset"):
+        lower_storage_only(sdfg, {"A": F32})
+
+
+def test_control_flow_reads_compute_at_the_original_type() -> None:
+    """Reproducer (never remove): an interstate edge read the container at its storage type."""
+    sdfg = dace.SDFG("control_flow_read")
+    sdfg.add_array("A", [1], F64)
+    sdfg.add_array("B", [1], F64)
+    first, second = sdfg.add_state(), sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"sq": "A[0] * A[0]"}))
+    tasklet = second.add_tasklet("t", {}, {"b": F64}, "b = sq")
+    second.add_edge(tasklet, "b", second.add_write("B"), None, dace.Memlet("B[0]"))
+    lower_storage_only(sdfg, {"A": F32})
+    b = np.zeros(1)
+    sdfg(A=np.array([INEXACT]), B=b)
+    assert b[0] == float(INEXACT) ** 2
+
+
+def test_message_with_one_lowered_end_is_rejected() -> None:
+    """Reproducer (never remove): a half buffer was sent into a double one, which received garbage."""
+    sdfg = dace.SDFG("one_lowered_end")
+    for name in ("peer", "tag"):
+        sdfg.add_scalar(name, dace.int32)
+    send_state = sdfg.add_state()
+    recv_state = sdfg.add_state_after(send_state)
+    for state, node, peer in ((send_state, Send("send"), "_dest"), (recv_state, Recv("recv"), "_src")):
+        state.add_node(node)
+        state.add_edge(state.add_read("peer"), None, node, peer, dace.Memlet("peer[0]"))
+        state.add_edge(state.add_read("tag"), None, node, "_tag", dace.Memlet("tag[0]"))
+    for name in ("A", "B"):
+        sdfg.add_array(name, [4], F64)
+    send, recv = send_state.sink_nodes()[0], recv_state.sink_nodes()[0]
+    send_state.add_edge(send_state.add_read("A"), None, send, "_buffer", dace.Memlet("A[0:4]"))
+    recv_state.add_edge(recv, "_buffer", recv_state.add_write("B"), None, dace.Memlet("B[0:4]"))
+    with pytest.raises(ValueError, match="MPI message disagree"):
+        lower_storage_only(copy.deepcopy(sdfg), {"A": F16})
+    lower_storage_only(sdfg, {"A": F16, "B": F16})
+
+
+def test_store_beside_a_strong_half_input_rounds_once() -> None:
+    """Reproducer (never remove): a strong half input hid the double -> half store, which rounded twice."""
+    sdfg, state, _ = mapped_tasklet_sdfg(
+        "half_input_store", {"h": F16}, {"b": F64}, "b = h * (1.0 + 2.0**-11 + 2.0**-40)"
+    )
+    lower_storage_only(sdfg, {"B": F16})
+    assert only_cast(state).in_connectors["_in"] == F64
+    b = np.zeros(4, np.float16)
+    sdfg(H=np.ones(4, np.float16), B=b)
+    np.testing.assert_array_equal(b, np.float16(1 + 2**-11 + 2**-40))

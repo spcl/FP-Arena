@@ -8,7 +8,8 @@ a downcast (compute -> storage) before each store.
 
 Each conversion is a scalar cast tasklet on the edge of the tasklet that reads or
 writes the container, so a cast inside a map runs per element. A copy to or from a
-container of another type is cast directly, elementwise.
+container of another type is cast directly, elementwise. A read in control flow
+converts to the type the container had.
 """
 
 from __future__ import annotations
@@ -20,12 +21,21 @@ from dace import subsets
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
 from dace.sdfg.state import SDFGState
+from networkx.utils import UnionFind
 
 from fp_arena.dtypes import StorageOnly
 from fp_arena.transformations.change_and_propagate_fp_types import (
     DEFAULT_PROMOTION_RULES,
+    QKey,
+    _cast_control_flow_reads,
+    _class_types,
+    _connector_type,
+    _is_fp,
+    _promote,
+    _unify_message_buffers,
     cast_copy,
     copy_ends,
+    find_storage_only,
     moves_one_fp_type,
     splice_cast,
 )
@@ -35,33 +45,28 @@ TypeMap = dict[str, dace.dtypes.typeclass]
 #: A memlet edge of an SDFG state (DaCe is untyped).
 Edge = Any
 
-# Whether *dtype* names a scalar type (DaCe's default connector type is void).
-def is_scalar_type(dtype: dace.dtypes.typeclass | None) -> bool:
-    return (
-        dtype is not None
-        and dtype.type is not None
-        and not isinstance(dtype, dace.dtypes.pointer)
-    )
 
-
-# The join of two optional typeclasses: the wider one wins.
-def join(
-    first: dace.dtypes.typeclass | None,
-    second: dace.dtypes.typeclass | None,
-) -> dace.dtypes.typeclass | None:
-    if not is_scalar_type(first):
-        return second if is_scalar_type(second) else None
-    if not is_scalar_type(second) or first == second:
-        return first
-    rule = DEFAULT_PROMOTION_RULES.get(frozenset({first, second}))
-    if rule is not None:
-        return rule
-    try:
-        return dace.dtypes.result_type_of(first, second)
-    except (TypeError, ValueError) as error:
-        raise ValueError(
-            f"lower_storage_only: no promotion rule for types {first} and {second}"
-        ) from error
+# Gives the untyped and storage-only connectors of every tasklet that uses a
+# storage-only container the type their container had, so that it counts.
+def type_connectors(sdfg: dace.SDFG, storage: TypeMap, original: TypeMap) -> None:
+    for state in sdfg.states():
+        for node in state.nodes():
+            if not isinstance(node, nodes.Tasklet):
+                continue
+            edges = [e for e in state.all_edges(node) if e.data.data is not None]
+            if not any(e.data.data in storage for e in edges):
+                continue
+            for e in edges:
+                output = e.src is node
+                conn = e.src_conn if output else e.dst_conn
+                connectors = node.out_connectors if output else node.in_connectors
+                if conn in connectors and (
+                    connectors[conn].type is None or find_storage_only(connectors[conn])
+                ):
+                    name = e.data.data
+                    connectors[conn] = _connector_type(
+                        node, sdfg.arrays[name], e.data, original[name], output
+                    )
 
 
 # The storage types reaching a tasklet's input (or output) connectors.
@@ -86,8 +91,8 @@ def storage_connectors(
 
 
 # The type a tasklet computes at on the side of *conn*: the join of the strong
-# connectors on that side, else on the other side, else the connector's own
-# type; never narrower than the widest storage type on the tasklet.
+# floating-point connectors on that side, else on the other side, else the
+# connector's own type; never narrower than the widest storage type on the tasklet.
 def tasklet_compute_type(
     state: SDFGState,
     tasklet: nodes.Tasklet,
@@ -103,14 +108,15 @@ def tasklet_compute_type(
     target: dace.dtypes.typeclass | None = None
     for connectors, stored in sides:
         for name, dtype in connectors.items():
-            if name not in stored:
-                target = join(target, dtype)
+            if name not in stored and _is_fp(dtype):
+                target = _promote(target, dtype, DEFAULT_PROMOTION_RULES)
         if target is not None:
             break
-    if target is None:
-        target = join(None, sides[0][0].get(conn))
+    own = sides[0][0].get(conn)
+    if target is None and _is_fp(own):
+        target = own
     for dtype in (*inputs.values(), *outputs.values()):
-        target = join(target, dtype)
+        target = _promote(target, dtype, DEFAULT_PROMOTION_RULES)
     return target
 
 
@@ -123,15 +129,21 @@ def lower_access(
     read: bool,
     storage: TypeMap,
     compute: TypeMap,
+    original: TypeMap,
 ) -> None:
     name, node = edge.data.data, edge.dst if read else edge.src
     conn = edge.dst_conn if read else edge.src_conn
     if conn is None:
         return
     target = compute.get(name) or tasklet_compute_type(state, node, conn, read, storage)
+    if not read and target == storage[name] and _is_fp(node.out_connectors[conn]):
+        # The store itself still converts from the connector's type
+        target = node.out_connectors[conn]
+    volume = 1 if edge.data.subset is None else edge.data.num_elements()
+    if volume != 1 and original[name] != storage[name]:
+        target = original[name]
     if target is None or target == storage[name]:
         return
-    volume = 1 if edge.data.subset is None else edge.data.num_elements()
     if volume != 1:
         raise NotImplementedError(
             f"lower_storage_only: {node.label!r} accesses storage-only container "
@@ -193,7 +205,7 @@ def reject_unsupported(
 
 # Lowers one state: rejects unsupported accesses, then casts each one.
 def lower_state(
-    state: SDFGState, sdfg: dace.SDFG, storage: TypeMap, compute: TypeMap
+    state: SDFGState, sdfg: dace.SDFG, storage: TypeMap, compute: TypeMap, original: TypeMap
 ) -> None:
     for edge in list(state.edges()):
         if edge.data.data is None:
@@ -206,9 +218,9 @@ def lower_state(
                 cast_copy(state, sdfg, edge, ends)
         elif edge.data.data in storage:
             if isinstance(edge.dst, nodes.Tasklet):
-                lower_access(state, sdfg, edge, True, storage, compute)
+                lower_access(state, sdfg, edge, True, storage, compute, original)
             elif isinstance(edge.src, nodes.Tasklet):
-                lower_access(state, sdfg, edge, False, storage, compute)
+                lower_access(state, sdfg, edge, False, storage, compute, original)
 
 
 # Gives each View of a storage-only container the container's storage type; a
@@ -300,7 +312,22 @@ def lower_storage_only(
             )
 
     resolve_views(sdfg, storage)
+    original = {
+        name: desc.dtype.base if isinstance(desc.dtype, StorageOnly) else desc.dtype
+        for name, desc in sdfg.arrays.items()
+    }
+    type_connectors(sdfg, storage, original)
+    # A storage-only descriptor names no compute type: control flow that reads it is refused
+    decoded = {name: compute.get(name, sdfg.arrays[name].dtype) for name in storage}
+    _cast_control_flow_reads(
+        sdfg, {name for name, dtype in decoded.items() if dtype != storage[name]}, decoded
+    )
+    # Before retyping: messages are grouped by their original type
+    sdfgs = list(sdfg.all_sdfgs_recursive())
+    messages: UnionFind[QKey] = UnionFind()
+    _unify_message_buffers(sdfgs, messages)
     for name, dtype in storage.items():
         sdfg.arrays[name].dtype = dtype
     for state in sdfg.states():
-        lower_state(state, sdfg, storage, compute)
+        lower_state(state, sdfg, storage, compute, original)
+    _class_types(sdfgs, messages)
