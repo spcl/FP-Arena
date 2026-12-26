@@ -1,38 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Copied from https://github.com/spcl/dace/blob/extended/tests/corpus/cloudsc/offload_cloudsc_to_gpu.py"""
+"""Adapted from https://github.com/spcl/dace/blob/extended/tests/corpus/cloudsc/offload_cloudsc_to_gpu.py
 
-"""CloudSC GPU offload: schedule assignment + host/device mirroring with dual-resident constants.
+CloudSC GPU offload, in five phases:
 
-CloudSC-specific, so it lives with the corpus rather than in ``dace/transformation/passes``. Ported
-from the velocity-tendencies ``OffloadVelocityToGPU`` (SC26-Layout-AD E7) and adapted to CloudSC's
-block structure. Five phases, in order:
-
-1. **Assign schedules.** CloudSC's outermost map is the per-block loop (``DO IBL = 1, NBLOCKS``),
-   which must NOT become a kernel -- it orchestrates one kernel launch per block. So instead of
-   "top-level map -> ``GPU_Device``" this pass offloads the outermost map *strictly inside* a block
-   map. Block maps get ``Sequential``; every map below an offloaded map gets ``Sequential`` too.
-2. **Classify constant data** (:func:`constant_offload_data`): non-transient arrays that are read-only,
-   or written exactly once host-side and only read thereafter.
-3. **Mirror kernel-side non-transients to ``gpu_<name>``** on ``GPU_Global``, with a copy-in head
-   state and a copy-out terminal state. Constants are **dual-resident**: copied in once, never copied
-   out, and the host original stays live and valid.
-4. **Promote transients** to ``GPU_Global`` (scalars to ``Register``) and propagate that storage
-   through NestedSDFG connector bindings. A transient read on a host interstate edge (a branch guard
-   or edge assignment) is the exception: it is kept host and given a ``gpu_<name>`` mirror instead
-   (:func:`mirror_host_needed_transients`), since a device buffer can't be read on the host edge.
-5. **Parallelize level kernels over the columns** (:func:`parallelize_level_kernels`). A kernel over
-   the levels alone fits into one block, so it would run all columns on a single SM.
-
-``Sequential``, not ``Default``, for the block map: ``dace.sdfg.infer_types`` resolves a
-``Default``-schedule map from the storage of its incident memlets (``SCOPEDEFAULT_SCHEDULE``,
-``GPU_Global -> GPU_Device``). After phase 3 the block map's edges carry ``gpu_*`` GPU_Global data, so
-``Default`` would silently promote the block loop onto the device.
-
-Wired into :mod:`tests.corpus.cloudsc.pipelines` as an OPT-IN terminal phase (``offload=True``, for
-EVERY variant, so all three offloaded recipes can be benchmarked and the fastest kept). Off by
-default: ``canon_gpu`` stops before offload so the
-graph stays CPU-runnable and every phase is numeric-checked on the host. The offload phase itself is
-checked by ``validate()`` + CUDA code generation instead.
+1. Schedule the outermost maps on the GPU and everything below them ``Sequential``.
+2. Find the constant arrays (:func:`constant_offload_data`): their host copy stays valid.
+3. Mirror every non-transient a kernel uses to ``gpu_<name>``, copied in at the start and, unless constant, out at the
+   end.
+4. Promote transients to ``GPU_Global``, also inside nested SDFGs. A transient that host code accesses stays on the
+   host and gets a mirror (:func:`mirror_host_needed_transients`).
+5. Turn kernels over the levels into kernels over the columns (:func:`parallelize_level_kernels`): a kernel over the
+   levels fits into one block and would run all columns on one SM.
 """
 
 import copy
@@ -59,13 +37,6 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
 #: ``state.scope_dict()``: each node's enclosing map entry, ``None`` at the top level.
 ScopeDict = dict[nodes.Node, nodes.EntryNode | None]
 
-#: Symbols whose appearance in a map's range marks it as the host-side per-block orchestrator. The
-#: CloudSC Fortran driver loops ``DO IBL = 1, NBLOCKS``; the GPU SCC k-caching driver loops
-#: ``DO JKGLO = 1, NGPTOT, NPROMA`` instead, so that frontend passes ``('ngptot', )``. A name signal is
-#: needed because after canonicalization the block map is not distinguishable from a horizontal map by
-#: shape alone.
-BLOCK_MAP_SYMBOLS: tuple[str, ...] = ("nblocks",)
-
 CPU_STORAGES = (
     dtypes.StorageType.Default,
     dtypes.StorageType.CPU_Heap,
@@ -73,33 +44,17 @@ CPU_STORAGES = (
 )
 
 
-def offload_cloudsc_to_gpu(
-    sdfg: dace.SDFG,
-    block_map_symbols: Iterable[str] = BLOCK_MAP_SYMBOLS,
-    exclude_from_offload: Iterable[str] = (),
-) -> None:
-    """Make ``sdfg`` GPU-compilable with the block loop kept on the host.
-
-    :param sdfg: The CloudSC SDFG, canonicalized/parallelized (maps already formed).
-    :param block_map_symbols: Range symbols marking the per-block orchestrator map (see
-                              :data:`BLOCK_MAP_SYMBOLS`).
-    :param exclude_from_offload: Non-transient array names that must stay host-only regardless of
-                                 where they are accessed.
-    """
-    block_symbols = frozenset(block_map_symbols)
+def offload_cloudsc_to_gpu(sdfg: dace.SDFG) -> None:
+    """Make the canonicalized CloudSC ``sdfg`` GPU-compilable."""
     pin_default_gpu_stream()
-    # A length-1 input (e.g. ptsphy) read on BOTH host (per-block scalar inits) and device must become
-    # a Scalar -> Register: passed into kernels by value and readable on the host, so it never needs a
-    # host/device split. ``preserve_abi`` is required to reach the non-transient inputs at all -- left
-    # clear, the pass skips non-transients entirely and ptsphy stays an Array. It stages rather than
-    # rewrites them, so the SDFG signature is byte-identical afterwards: the caller still passes a
-    # 1-element buffer for every program output (ngpblks), which gets its copy-out state.
+    # A length-1 input (ptsphy) read on both sides becomes a Register scalar, which kernels take by value.
+    # preserve_abi reaches the non-transient inputs and keeps the signature.
     ConvertLengthOneArraysToScalars(preserve_abi=True, recursive=True).apply_pass(
         sdfg, {}
     )
     symbolize_readonly_range_scalars(sdfg)
-    assign_schedules(sdfg, block_symbols)
-    mirror_nontransients_to_gpu(sdfg, frozenset(exclude_from_offload))
+    assign_schedules(sdfg)
+    mirror_nontransients_to_gpu(sdfg)
     mirror_host_needed_transients(sdfg)
     promote_transients_to_gpu(sdfg)
     propagate_gpu_storage_into_nested_sdfgs(sdfg)
@@ -204,30 +159,14 @@ def fill_one_column_per_thread(
 
 
 def pin_default_gpu_stream() -> None:
-    """Force every launch and async transfer onto the default (null) stream.
-
-    ``compiler.cuda.max_concurrent_streams = -1`` makes the CUDA target fill the ``gpu_streams``
-    array with ``nullptr`` instead of creating streams
-    (``dace/codegen/targets/experimental_cuda.py``, the ``== -1`` branch of the stream-allocation
-    choice), so ``gpu_streams[0]`` IS the default stream and every ``cudaLaunchKernel`` /
-    ``cudaMemcpyAsync`` the graph emits runs on it. Set here rather than left to the caller's
-    environment so the offloaded graph has one stream regime wherever it is built.
-    """
+    """Put every launch and async transfer on the default stream, wherever the graph is built."""
     Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
 
 
 def readonly_range_scalars(graph: dace.SDFG) -> set[str]:
-    """Integer Scalars that a map range reads ONLY through a dynamic-range connector, never written.
+    """Integer Scalars that nothing writes and only map ranges read, through a dynamic-range connector.
 
-    CloudSC's horizontal bounds ``kidia``/``kfdia`` arrive from the Fortran frontend as scalar
-    program arguments, and every klon map reads them as a dynamic map range. That shape is what
-    :func:`symbolize_readonly_range_scalars` rewrites; see there for why it has to go.
-
-    Admitted only when the value is provably loop-invariant: no non-empty write edge anywhere (the
-    empty in-edges the canon pipeline leaves behind are ordering, not data -- they carry no subset),
-    and every non-empty read edge lands on a MapEntry's same-named dynamic-range connector. A single
-    ordinary reader disqualifies the name, because turning it into a symbol would leave that reader
-    without a container.
+    One ordinary reader disqualifies a name: as a symbol it would leave that reader without a container.
     """
     candidates = {
         name
@@ -264,26 +203,9 @@ def readonly_range_scalars(graph: dace.SDFG) -> set[str]:
 def symbolize_readonly_range_scalars(sdfg: dace.SDFG) -> int:
     """Turn read-only dynamic map ranges into SDFG symbols. Returns how many were converted.
 
-    WHY: a ``GPU_Device`` map whose range is a dynamic connector does not code-generate. The CUDA
-    target emits one local per dynamic input at the launch site
-    (``dace/codegen/targets/experimental_cuda.py``, the ``dyn_inputs`` loop that writes
-    ``memlet_definition`` into ``callsite_stream``), and CloudSC's connectors are named after the
-    very containers they read, so the declaration shadows its own initializer -- ``int kidia =
-    kidia[0];``. Worse, a range symbol that reaches only the GRID expression and no kernel argument
-    is dropped from the wrapper signature altogether, so the emitted ``.cu`` references an undefined
-    ``kidia``. Measured on the canonicalized CloudSC graph: 100 ``identifier "kidia" is undefined``
-    errors plus the whole host-side shadowing set, all of which disappear once the range is a symbol.
-
-    Both are code-generator defects, not graph defects -- the graph is valid and the CPU target
-    builds it. They live in ``dace/codegen``, outside what this pass may change, so the workaround
-    is to deny the codegen the shape it mishandles: a symbolic range is passed into the kernel by
-    the ordinary symbol path (exactly how ``klev``/``klon`` already arrive) and emits no launch-site
-    locals at all.
-
-    The rewrite is only sound for a name :func:`readonly_range_scalars` admits. Its access nodes are
-    then left with nothing but empty (ordering) in-edges and no readers; a sink that orders nothing
-    downstream is dropped with them. The descriptor becomes a symbol of the same name and dtype, so
-    the caller still passes ``kidia=`` -- a symbol keyword rather than a scalar buffer.
+    The CUDA code generator mishandles a kernel range read through a connector named after its container: the launch
+    site declares ``int kidia = kidia[0];``, and a symbol used only in the grid expression is missing from the wrapper's
+    signature. A symbol is passed like ``klev`` and has neither problem. The caller still passes ``kidia=``.
     """
     converted = 0
     for graph in sdfg.all_sdfgs_recursive():
@@ -315,60 +237,22 @@ def symbolize_readonly_range_scalars(sdfg: dace.SDFG) -> int:
 # Phase 1: schedules
 
 
-def is_block_map(entry: nodes.MapEntry, block_symbols: frozenset[str]) -> bool:
-    """A block map iterates over the block count, and stays on the host whatever its body holds.
+def assign_schedules(sdfg: dace.SDFG, in_kernel: bool = False) -> None:
+    """Offload the outermost maps and library nodes, and make everything below them sequential.
 
-    The body shape must not enter this decision: the canon pipelines flatten the block map's body to
-    bare tasklets, so a "body holds a map or NestedSDFG" test reads the per-block orchestrator as a
-    leaf compute map and offloads the whole loop as one grid.
-    """
-    return bool({str(s) for s in entry.map.range.free_symbols} & block_symbols)
-
-
-def enclosed_by_kernel(
-    node: nodes.Node, sdict: ScopeDict, block_symbols: frozenset[str]
-) -> bool:
-    """True iff some enclosing map of ``node`` was offloaded, i.e. is a non-block map."""
-    parent = sdict[node]
-    while parent is not None:
-        if isinstance(parent, nodes.MapEntry) and not is_block_map(
-            parent, block_symbols
-        ):
-            return True
-        parent = sdict[parent]
-    return False
-
-
-def assign_schedules(
-    sdfg: dace.SDFG, block_symbols: frozenset[str], in_kernel: bool = False
-) -> None:
-    """Offload the outermost non-block map; keep block maps and everything under a kernel sequential.
-
-    ``in_kernel`` carries the "already inside a device scope" flag across NestedSDFG boundaries, where
-    the per-state scope dict restarts -- a map at the top of an NSDFG that sits inside a kernel is
-    device-level, not a fresh kernel.
+    ``in_kernel`` carries the enclosing kernel into nested SDFGs, where the scope dict restarts.
     """
     for state in sdfg.states():
         sdict = state.scope_dict()
         for node in state.nodes():
-            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
-                nested = in_kernel or enclosed_by_kernel(node, sdict, block_symbols)
-                host = nested or (
-                    isinstance(node, nodes.MapEntry)
-                    and is_block_map(node, block_symbols)
-                )
-                schedule = (
-                    dtypes.ScheduleType.Sequential
-                    if host
-                    else dtypes.ScheduleType.GPU_Device
-                )
-                if isinstance(node, nodes.MapEntry):
-                    node.map.schedule = schedule
-                else:
-                    node.schedule = schedule
+            below = in_kernel or sdict[node] is not None
+            schedule = dtypes.ScheduleType.Sequential if below else dtypes.ScheduleType.GPU_Device
+            if isinstance(node, nodes.MapEntry):
+                node.map.schedule = schedule
+            elif isinstance(node, nodes.LibraryNode):
+                node.schedule = schedule
             elif isinstance(node, nodes.NestedSDFG):
-                below = in_kernel or enclosed_by_kernel(node, sdict, block_symbols)
-                assign_schedules(node.sdfg, block_symbols, below)
+                assign_schedules(node.sdfg, below)
 
 
 # Phase 2: constant classification
@@ -377,28 +261,12 @@ def assign_schedules(
 def constant_offload_data(
     sdfg: dace.SDFG, candidates: set[str]
 ) -> dict[str, SDFGState | None]:
-    """Which of ``candidates`` are constant, and where they are produced.
+    """Which of ``candidates`` are constant, and the state that produces each (``None`` if read-only).
 
-    Constant = the host copy is complete before the first device read and never invalidated
-    afterwards, so the mirror can be copied in once and both copies stay valid (dual residency, no
-    copy-out). Two admitted shapes:
-
-    * **read-only** -- no write access node anywhere; maps to ``None``.
-    * **write-once** -- exactly one writing access node, host-side, in a state that runs at most once,
-      whose write *fully* covers the array under the write-set UNDER-approximation, with every read
-      in a state reachable from it. Maps to that state.
-
-    Under-approximation is the safe direction here: a partial or unprovable write leaves the name out
-    of the result, and it is then mirrored with the normal copy-in/copy-out round trip.
-
-    ``sdfg`` must already carry its schedules (:func:`assign_schedules`): a write is device-side only
-    through the map it runs under, so on an unscheduled graph every write reads as a host write.
-
-    Reuses :class:`~dace.transformation.passes.analysis.analysis.FindAccessNodes` (read/write access
-    nodes per state), :class:`~dace.transformation.passes.analysis.analysis.StateReachability`
-    (write-before-read ordering) and
-    :class:`~dace.sdfg.analysis.writeset_underapproximation.UnderapproximateWrites` (full-coverage
-    proof).
+    Constant: the host copy is complete before the first device read and never invalidated, so one copy-in suffices.
+    That holds for an array nobody writes, and for one written once, by the host, in a state that runs at most once,
+    fully covered under the write-set under-approximation and read only in states reachable from it. Anything unproven
+    makes the normal round trip. Needs the schedules (:func:`assign_schedules`) to tell host from device writes.
     """
     access = FindAccessNodes().apply_pass(sdfg, {})[sdfg.cfg_id]
     reachable = StateReachability().apply_pass(sdfg, {})[sdfg.cfg_id]
@@ -441,14 +309,8 @@ def constant_offload_data(
 def fully_written(
     state: SDFGState, node: nodes.AccessNode, desc: data.Data, approximation: dict[MultiConnectorEdge[Memlet], Memlet]
 ) -> bool:
-    """True iff the incoming edges provably write the whole of ``desc``.
-
-    Two proofs, both under-approximating (an unprovable write just leaves the array out of the
-    constant set and it round-trips):
-
-    * one edge whose approximated subset covers the array on its own;
-    * the edges together enumerate every element -- see :func:`elementwise_writes_cover`.
-    """
+    """True iff the incoming edges provably write the whole of ``desc``: one edge covers it, or
+    single-element writes enumerate it (:func:`elementwise_writes_cover`)."""
     full = subsets.Range.from_array(desc)
     written = []
     for edge in state.in_edges(node):
@@ -466,12 +328,8 @@ def elementwise_writes_cover(
 ) -> bool:
     """True iff ``written`` is a set of constant single-element writes hitting every element.
 
-    ``SubsetUnion.covers`` asks whether ONE member covers the argument, so N per-element writes --
-    what an unrolled assignment loop leaves behind -- never prove they cover the array between them.
-    Enumerating them does, exactly: collect the constant index tuples, and if the distinct in-bounds
-    ones number the whole array they partition it. Restricted to single-element writes on purpose;
-    the count is bounded by the number of edges, so nothing is enumerated that the graph does not
-    already spell out. Anything else (symbolic index, multi-element subset, symbolic shape) refuses.
+    ``SubsetUnion.covers`` asks whether one member covers the argument, so it cannot prove this for the writes an
+    unrolled loop leaves behind.
     """
     maybe_shape = [as_constant(dim) for dim in desc.shape]
     shape = [dim for dim in maybe_shape if dim is not None]
@@ -510,14 +368,10 @@ def as_constant(expression: Any) -> int | None:
 # Phase 3: mirror kernel-side non-transients
 
 
-def mirror_nontransients_to_gpu(sdfg: dace.SDFG, excluded: frozenset[str]) -> None:
-    """Give every kernel-side non-transient Array a ``gpu_<name>`` sibling on ``GPU_Global``.
-
-    Non-constants round-trip: copy-in in a new head state, copy-out in a new terminal state.
-    Constants are dual-resident: copy-in only, placed right after their producer (or in the head state
-    when read-only), and the host original is left untouched.
-    """
-    mirrored = arrays_needing_gpu_mirror(sdfg) - excluded
+def mirror_nontransients_to_gpu(sdfg: dace.SDFG) -> None:
+    """Give every non-transient Array a kernel uses a ``gpu_<name>`` sibling on ``GPU_Global``: copied in in a
+    new head state (a produced constant after its producer) and, unless constant, out in a new terminal state."""
+    mirrored = arrays_needing_gpu_mirror(sdfg)
     if not mirrored:
         return
     constants = constant_offload_data(sdfg, mirrored)
@@ -538,21 +392,12 @@ def mirror_nontransients_to_gpu(sdfg: dace.SDFG, excluded: frozenset[str]) -> No
 
     for name in sorted(mirrored):
         desc = sdfg.arrays[name]
-        gpu_name = "gpu_" + name
-        assert gpu_name not in sdfg.arrays, (
-            f"{gpu_name!r} already exists; offload ran twice?"
-        )
-        gpu_desc = copy.deepcopy(desc)
-        gpu_desc.transient = True
-        gpu_desc.storage = dtypes.StorageType.GPU_Global
-        gpu_desc.lifetime = dtypes.AllocationLifetime.SDFG
-        sdfg.add_datadesc(gpu_name, gpu_desc)
-
+        gpu_name = add_gpu_mirror(sdfg, name)
         producer = constants.get(name)
         copy_in = head if producer is None else after_producer[producer]
         add_full_copy(copy_in, name, desc, gpu_name)
         if name not in constants:
-            add_full_copy(tail, gpu_name, gpu_desc, name)
+            add_full_copy(tail, gpu_name, sdfg.arrays[gpu_name], name)
 
     retargeted = set()
     for state in sdfg.states():
@@ -579,8 +424,21 @@ def mirror_nontransients_to_gpu(sdfg: dace.SDFG, excluded: frozenset[str]) -> No
                 edge.data.data = "gpu_" + edge.data.data
 
 
+def add_gpu_mirror(graph: dace.SDFG, name: str) -> str:
+    """Add the ``GPU_Global`` sibling of ``name`` and return its name."""
+    gpu_name = f"gpu_{name}"
+    if gpu_name in graph.arrays:
+        raise ValueError(f"{gpu_name!r} already exists in {graph.name!r}: is it offloaded already?")
+    desc = copy.deepcopy(graph.arrays[name])
+    desc.transient = True
+    desc.storage = dtypes.StorageType.GPU_Global
+    desc.lifetime = dtypes.AllocationLifetime.SDFG
+    graph.add_datadesc(gpu_name, desc)
+    return gpu_name
+
+
 def add_full_copy(state: SDFGState, src: str, src_desc: data.Data, dst: str) -> None:
-    """A whole-array AccessNode -> AccessNode copy. Fresh Memlet per edge."""
+    """A whole-array AccessNode -> AccessNode copy."""
     state.add_edge(
         state.add_read(src),
         None,
@@ -591,9 +449,7 @@ def add_full_copy(state: SDFGState, src: str, src_desc: data.Data, dst: str) -> 
 
 
 def arrays_needing_gpu_mirror(sdfg: dace.SDFG) -> set[str]:
-    """Non-transient CPU-storage Arrays that are actually read/written inside a kernel. Host-only
-    arrays are left alone -- including those that merely *feed* a NestedSDFG but are used only on the
-    host inside it (which the ``is_kernel_side`` boundary test would wrongly flag)."""
+    """Non-transient CPU-storage Arrays that a kernel reads or writes."""
     candidates = {
         name
         for name, desc in sdfg.arrays.items()
@@ -601,7 +457,7 @@ def arrays_needing_gpu_mirror(sdfg: dace.SDFG) -> set[str]:
         and not desc.transient
         and desc.storage in CPU_STORAGES
     }
-    return candidates & device_touched_names(sdfg) if candidates else set()
+    return candidates & device_touched_per_sdfg(sdfg)[id(sdfg)]
 
 
 def is_device_boundary(node: nodes.Node) -> bool:
@@ -613,28 +469,25 @@ def is_device_boundary(node: nodes.Node) -> bool:
     return False
 
 
+def in_device_scope(node: nodes.Node, sdict: ScopeDict) -> bool:
+    """Whether a ``GPU_Device`` map of the node's own state encloses it."""
+    parent = sdict[node]
+    while parent is not None:
+        if isinstance(parent, nodes.MapEntry) and is_device_boundary(parent):
+            return True
+        parent = sdict[parent]
+    return False
+
+
 def touches_device(
     node: nodes.Node, state: SDFGState, sdict: ScopeDict, in_kernel: bool = False
 ) -> bool:
-    """True iff ``node`` executes on the device: already inside a kernel (``in_kernel``, carried across
-    NestedSDFG boundaries), inside a ``GPU_Device`` scope, or staged at top level directly against a
-    ``GPU_Device`` map/library boundary.
+    """Whether ``node`` runs on the device or is an access node next to a ``GPU_Device`` map or library node.
 
-    ``in_kernel`` is essential and easy to miss: ``scope_dict`` restarts per NestedSDFG, and
-    :func:`assign_schedules` marks maps *below* a kernel ``Sequential``. So a node inside an NSDFG that
-    sits inside a kernel has no ``GPU_Device`` scope above it *within its own state* and would look
-    host-side to a local-only test.
+    ``in_kernel`` carries the enclosing kernel into nested SDFGs, where the scope dict restarts.
     """
-    if in_kernel:
+    if in_kernel or in_device_scope(node, sdict):
         return True
-    parent = sdict[node]
-    while parent is not None:
-        if (
-            isinstance(parent, nodes.MapEntry)
-            and parent.map.schedule == dtypes.ScheduleType.GPU_Device
-        ):
-            return True
-        parent = sdict[parent]
     if not isinstance(node, nodes.AccessNode):
         return False
     return any(is_device_boundary(e.src) for e in state.in_edges(node)) or any(
@@ -645,18 +498,10 @@ def touches_device(
 def device_touched_per_sdfg(
     graph: dace.SDFG, in_kernel: bool = False, out: dict[int, set[str]] | None = None
 ) -> dict[int, set[str]]:
-    """Map ``id(sdfg) -> local data names that reach a ``GPU_Device`` computation``, for ``graph`` and
-    every SDFG below it.
+    """Map ``id(sdfg)`` to the data names a ``GPU_Device`` computation uses, for ``graph`` and every SDFG below it.
 
-    Computed top-down in one walk so the "already inside a kernel" flag reaches nested SDFGs -- a
-    per-graph query cannot recover it (see :func:`touches_device`). A name is device-touched when it is
-    accessed on the device or bound to a NestedSDFG connector that is itself device-touched. Precise
-    where :func:`is_kernel_side` over-approximates: an array that only feeds a NestedSDFG but is used
-    solely on the host inside it is not device-touched, so it is neither mirrored nor promoted.
-
-    Edges are scanned as well as nodes: an array can reach a kernel purely through a memlet path
-    (``pin -> block_map -> device_map -> tasklet``) without any AccessNode of its own inside a device
-    scope, and a node-only scan would call it host-only.
+    One top-down walk, so nested SDFGs know the kernel around them. Edges count as well as nodes: an array can reach a
+    kernel through a memlet path without an access node of its own next to it.
     """
     if out is None:
         out = {}
@@ -689,21 +534,10 @@ def device_touched_per_sdfg(
     return out
 
 
-def device_touched_names(graph: dace.SDFG) -> set[str]:
-    """Device-touched local names of ``graph`` itself, treating it as a top-level (host) SDFG."""
-    return device_touched_per_sdfg(graph)[id(graph)]
-
-
 def device_written_per_sdfg(
     graph: dace.SDFG, in_kernel: bool = False, out: dict[int, set[str]] | None = None
 ) -> dict[int, set[str]]:
-    """Names WRITTEN by device code, per SDFG, following NestedSDFG connector bindings.
-
-    The write-side twin of :func:`device_touched_per_sdfg`, and whole-SDFG for the same reason: a
-    per-graph tasklet scan cannot see a write performed inside a NestedSDFG, which is how a
-    device-written array slips past the "two masters" guard in :func:`mirror_host_needed_transients`
-    and gets a host mirror whose master is never filled.
-    """
+    """Names written by device code, per SDFG, following NestedSDFG connector bindings."""
     if out is None:
         out = {}
     written: set[str] = set()
@@ -713,8 +547,11 @@ def device_written_per_sdfg(
             if isinstance(node, nodes.AccessNode):
                 if state.in_degree(node) == 0:
                     continue
-                if touches_device(node, state, sdict, in_kernel) or any(
-                    is_device_boundary(edge.src) for edge in state.in_edges(node)
+                # Not touches_device: that also holds when the host writes and only a kernel reads.
+                if (
+                    in_kernel
+                    or in_device_scope(node, sdict)
+                    or any(is_device_boundary(edge.src) for edge in state.in_edges(node))
                 ):
                     written.add(node.data)
             elif isinstance(node, nodes.NestedSDFG):
@@ -736,8 +573,7 @@ def device_written_per_sdfg(
 def sdfgs_inside_kernels(
     graph: dace.SDFG, in_kernel: bool = False, out: set[int] | None = None
 ) -> set[int]:
-    """``id(sdfg)`` for every SDFG below ``graph`` that executes inside a ``GPU_Device`` kernel. Its
-    top-level nodes are device nodes even though ``scope_dict`` shows no enclosing scope."""
+    """``id(sdfg)`` of every SDFG below ``graph`` that runs inside a ``GPU_Device`` kernel."""
     if out is None:
         out = set()
     if in_kernel:
@@ -753,22 +589,15 @@ def sdfgs_inside_kernels(
 
 
 def device_facing(node: nodes.Node, state: SDFGState, sdict: ScopeDict) -> bool:
-    """True iff ``node`` runs device code, or is a NestedSDFG whose interior may. The NestedSDFG case is
-    deliberately conservative -- its inner storage is settled by
-    :func:`propagate_gpu_storage_into_nested_sdfgs`, not here."""
+    """Whether ``node`` runs device code, or is a NestedSDFG whose interior may: its inner storage is settled by
+    :func:`propagate_gpu_storage_into_nested_sdfgs`."""
     if isinstance(node, nodes.NestedSDFG) or is_device_boundary(node):
         return True
     return touches_device(node, state, sdict)
 
 
 def is_kernel_side(node: nodes.AccessNode, state: SDFGState, sdict: ScopeDict) -> bool:
-    """True iff this access is produced or consumed on the device, resolved along the memlet PATH so a
-    map's pass-through connector cannot hide the real endpoint.
-
-    Sitting inside a scope is NOT the test. The canon pipelines put bare host tasklets straight into the
-    Sequential block map's body, so an any-scope test retargets those host reads onto the device mirror
-    and reintroduces the very GPU_Global-read-on-host it was meant to prevent.
-    """
+    """Whether the device produces or consumes this access, following the memlet path through map connectors."""
     if touches_device(node, state, sdict):
         return True
     if any(
@@ -788,8 +617,7 @@ def edge_is_kernel_side(
     sdict: ScopeDict,
     retargeted: set[int]
 ) -> bool:
-    """Kernel-side iff an endpoint was retargeted, or the memlet path this edge lies on ends in device
-    code. Edges between two host-side nodes keep the original name."""
+    """Whether an endpoint was retargeted or the edge's memlet path ends in device code."""
     if id(edge.src) in retargeted or id(edge.dst) in retargeted:
         return True
     path = state.memlet_path(edge)
@@ -802,8 +630,7 @@ def edge_is_kernel_side(
 
 
 def interstate_read_arrays(graph: dace.SDFG) -> set[str]:
-    """Transient Array names read on any interstate edge within ``graph``. Interstate edges evaluate
-    on the host, so these must keep a host-readable copy -- they cannot be promoted to ``GPU_Global``."""
+    """Transient Array names an interstate edge within ``graph`` reads, which happens on the host."""
     names: set[str] = set()
     arrays = set(graph.arrays)
     for edge in graph.all_interstate_edges():
@@ -814,21 +641,10 @@ def interstate_read_arrays(graph: dace.SDFG) -> set[str]:
     return names
 
 
-def tasklet_accessed_arrays(
-    graph: dace.SDFG, in_kernel: bool, device_side: bool, writing: bool
-) -> set[str]:
-    """Transient Array names a Tasklet on the requested side of the host/device split accesses.
+def host_tasklet_arrays(graph: dace.SDFG, in_kernel: bool) -> set[str]:
+    """Transient Array names that host tasklets of ``graph`` read or write, also through map connectors.
 
-    A host-side access of either direction pins the master to the host. Only ``writing=True,
-    device_side=True`` carries the extra meaning of disqualifying an array from mirroring -- two
-    masters cannot both be authoritative, which a device read does not create.
-
-    The tasklet is the far end of the memlet PATH, not the AccessNode's neighbour: a tasklet inside a
-    map scope reaches the array through the map's pass-through connector, so an adjacency test misses
-    it entirely.
-
-    ``in_kernel`` comes from :func:`sdfgs_inside_kernels`; inside a kernel every tasklet is device
-    code no matter what the per-state scope dict says (it restarts at each NestedSDFG).
+    ``in_kernel`` comes from :func:`sdfgs_inside_kernels`: inside a kernel every tasklet is device code.
     """
     names: set[str] = set()
     for state in graph.states():
@@ -839,52 +655,29 @@ def tasklet_accessed_arrays(
             desc = graph.arrays.get(node.data)
             if not (isinstance(desc, data.Array) and desc.transient):
                 continue
-            for edge in state.in_edges(node) if writing else state.out_edges(node):
+            for edge in state.all_edges(node):
                 # An empty memlet orders the tasklet after the array; it accesses nothing.
                 if edge.data.is_empty():
                     continue
                 path = state.memlet_path(edge)
-                tasklet = path[0].src if writing else path[-1].dst
-                if not isinstance(tasklet, nodes.Tasklet):
-                    continue
-                if (in_kernel or touches_device(tasklet, state, sdict)) is device_side:
+                tasklet = path[0].src if edge.dst is node else path[-1].dst
+                if isinstance(tasklet, nodes.Tasklet) and not touches_device(tasklet, state, sdict, in_kernel):
                     names.add(node.data)
                     break
     return names
 
 
 def host_pinned_arrays(graph: dace.SDFG, in_kernel: bool) -> set[str]:
-    """Transient Arrays in ``graph`` that must keep a host-resident master, because host code accesses
-    them: on an interstate edge, or from a bare tasklet reading or writing. The master cannot move to
-    ``GPU_Global``; device users get a ``gpu_<name>`` mirror instead."""
-    return (
-        interstate_read_arrays(graph)
-        | tasklet_accessed_arrays(graph, in_kernel, False, writing=True)
-        | tasklet_accessed_arrays(graph, in_kernel, False, writing=False)
-    )
+    """Transient Arrays that must stay on the host because an interstate edge or a host tasklet accesses them."""
+    return interstate_read_arrays(graph) | host_tasklet_arrays(graph, in_kernel)
 
 
 def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
-    """Dual-resident a transient that host code touches AND a kernel uses.
+    """Give a transient that host code touches and a kernel reads a ``gpu_<name>`` mirror.
 
-    Two ways a transient gets pinned to the host, both instances of one rule -- a host-side access
-    means the master must stay host-readable:
-
-    * **read on a host interstate edge**: ``imelt`` (``imelt[i] = -99`` then a ``jn = imelt[0]``
-      guard) and ``zvqx`` (``zvqx[k] > 0`` guards). The edge would read device memory.
-    * **written by a bare host tasklet**: ``iphase`` in the canon pipelines, whose ``(5, )`` phase
-      classification is LICM-hoisted to a host init and then read only inside the kernel. The write
-      would store to device memory.
-
-    The fix mirrors :func:`mirror_nontransients_to_gpu` without a copy-out -- keep the host array
-    (writers, guards and host readers stay on it), add a ``gpu_<name>`` ``GPU_Global`` sibling, copy
-    host -> device right after EVERY writer state, and retarget the kernel-side reads to the mirror.
-    Copy-after-every-writer is correct in the cyclic per-block loop: on any path the copy that follows
-    the last write fills the mirror.
-
-    An array the device also *writes* is skipped: the mirror would be a second master and the host
-    copy would silently go stale. Those stay unmirrored and fail validation loudly rather than
-    miscompiling. Returns the number of transients mirrored.
+    The host array keeps its writers and host readers, and every state that writes it is followed by a copy to the
+    mirror, which the kernels read. An array the device also writes is skipped: the host copy would go stale.
+    Returns the number of transients mirrored.
     """
     count = 0
     per_graph = device_touched_per_sdfg(sdfg)
@@ -900,15 +693,7 @@ def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
             continue
         copy_states: set[SDFGState] = set()
         for name in sorted(mirrored):
-            desc = graph.arrays[name]
-            gpu_name = "gpu_" + name
-            if gpu_name in graph.arrays:
-                continue
-            gpu_desc = copy.deepcopy(desc)
-            gpu_desc.transient = True
-            gpu_desc.storage = dtypes.StorageType.GPU_Global
-            gpu_desc.lifetime = dtypes.AllocationLifetime.SDFG
-            graph.add_datadesc(gpu_name, gpu_desc)
+            gpu_name = add_gpu_mirror(graph, name)
             writer_states = [
                 state
                 for state in graph.states()
@@ -921,7 +706,7 @@ def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
             ]
             for wstate in writer_states:
                 cstate = wstate.parent_graph.add_state_after(wstate, f"gpu_copy_{name}")
-                add_full_copy(cstate, name, desc, gpu_name)
+                add_full_copy(cstate, name, graph.arrays[name], gpu_name)
                 copy_states.add(cstate)
         for name in sorted(mirrored):
             retarget_kernel_side_reads(graph, name, "gpu_" + name, copy_states)
@@ -932,15 +717,9 @@ def mirror_host_needed_transients(sdfg: dace.SDFG) -> int:
 def retarget_kernel_side_reads(
     graph: dace.SDFG, name: str, gpu_name: str, skip: set[SDFGState]
 ) -> None:
-    """Point kernel-side accesses of ``name`` at ``gpu_name`` (mirrors the retarget in
-    :func:`mirror_nontransients_to_gpu`). Host writers and host interstate/tasklet readers are left on
-    ``name``; the host -> device copy states in ``skip`` are untouched so the copy source stays host.
+    """Point kernel-side accesses of ``name`` at ``gpu_name``, except in the copy states ``skip``.
 
-    Classified per EDGE, not per node: a top-level AccessNode can fan out to both a device kernel and a
-    host tasklet from the same scope, and a node-granularity test would drag the host edge's read onto
-    the device mirror along with the legitimately kernel-side one. A node with mixed edges is therefore
-    SPLIT -- a second ``gpu_name`` AccessNode takes only the device-facing edges, the original keeps the
-    rest -- instead of renamed whole.
+    An access node with both host and device edges is split: a new ``gpu_name`` node takes the device edges.
     """
     retargeted: set[int] = set()
     for state in graph.states():
@@ -950,10 +729,7 @@ def retarget_kernel_side_reads(
         for node in list(state.nodes()):
             if not (isinstance(node, nodes.AccessNode) and node.data == name):
                 continue
-            # Empty memlets are happens-before ordering, not data: they carry no subset, so they
-            # neither vote on the device/host split nor move. Naming one would make it non-empty, and
-            # the copy-insertion pass -- which skips empty memlets -- would then materialize it into a
-            # real copy with subsets derived from the shapes.
+            # Empty memlets only order nodes. A data name would turn one into a copy.
             in_edges = [e for e in state.in_edges(node) if not e.data.is_empty()]
             out_edges = [e for e in state.out_edges(node) if not e.data.is_empty()]
             in_device = [
@@ -972,6 +748,9 @@ def retarget_kernel_side_reads(
                 continue
             mirror = state.add_access(gpu_name)
             retargeted.add(id(mirror))
+            if not all(in_device):
+                # The kernel runs before the copy state that follows this state's host write.
+                state.add_nedge(node, mirror, Memlet.from_array(gpu_name, graph.arrays[gpu_name]))
             for edge, device in zip(in_edges, in_device):
                 if not device:
                     continue
@@ -1000,18 +779,9 @@ def retarget_kernel_side_reads(
 def promote_transients_to_gpu(sdfg: dace.SDFG) -> None:
     """Transient Arrays -> ``GPU_Global``; Scalars -> ``Register`` at ``State`` lifetime.
 
-    Non-transient scalars are included because an NSDFG's inner descriptor shadows its outer binding,
-    and a CPU_Heap inner scalar fed to a kernel trips DaCe's ``IllegalCopy`` dispatch. Leaving them
-    host instead is measurably worse, not merely different: on the canonicalized CloudSC graph it
-    turns 2 host compile errors into 742 (``invalid types 'int[int]'``, ``int`` vs ``const int*``),
-    because the callee side expects the by-value form the Register storage produces.
-
-    ``State`` rather than the default ``Scope`` lifetime: a Register scalar is a C++ local, and at
-    Scope lifetime the declaration lands inside the braces of the dataflow component that writes it.
-    CloudSC's LICM preheaders put the write (``neg_ydcst_rlvtt = -ydcst_rlvtt``) and the kernel
-    launch that consumes it in two components of the SAME state, so the launch referenced a name
-    whose block had already closed -- ``'neg_ydcst_rlvtt' was not declared in this scope``. State
-    lifetime hoists the declaration to the state's own block, which spans both components.
+    Non-transient scalars too: a CPU_Heap scalar of a nested SDFG cannot be passed into a kernel. ``State`` lifetime,
+    because at ``Scope`` lifetime the C++ declaration lands in the block of the component that writes the scalar, out of
+    reach of a kernel launch in another component of the state.
     """
     per_graph = device_touched_per_sdfg(sdfg)
     inside = sdfgs_inside_kernels(sdfg)
@@ -1022,8 +792,6 @@ def promote_transients_to_gpu(sdfg: dace.SDFG) -> None:
             if desc.storage not in CPU_STORAGES:
                 continue
             if isinstance(desc, data.Array) and desc.transient:
-                # Only device-used transients go on the GPU. A host-only transient stays host (else
-                # its host readers fault); a host-pinned one is kept host + mirrored instead.
                 if name not in device or name in host_needed:
                     continue
                 desc.storage = dtypes.StorageType.GPU_Global
@@ -1035,10 +803,8 @@ def promote_transients_to_gpu(sdfg: dace.SDFG) -> None:
 def propagate_gpu_storage_into_nested_sdfgs(
     sdfg: dace.SDFG, inside: set[int] | None = None
 ) -> None:
-    """Give an NSDFG's inner descriptor the ``GPU_Global`` storage of its outer binding, except where
-    a host interstate edge reads that name -- interstate edges evaluate on the host, and the validator
-    rejects device data there. An NSDFG inside a kernel (a loop moved into its map) evaluates its
-    interstate edges on the device, so there the rule does not apply."""
+    """Give an NSDFG's inner descriptor the ``GPU_Global`` storage of its outer binding, unless one of its
+    interstate edges reads the name on the host. Inside a kernel those edges run on the device."""
     if inside is None:
         inside = sdfgs_inside_kernels(sdfg)
     for state in sdfg.states():

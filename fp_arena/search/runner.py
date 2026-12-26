@@ -250,21 +250,8 @@ def _pin_tag(pin_map: PrecisionMap) -> str:
     return tag
 
 
-def _distinguish(sdfg: dace.SDFG, tag: str) -> None:
-    """
-    Give the SDFG its own build folder for this build.
-    """
-    safe = "".join(ch if ch.isalnum() else "_" for ch in tag)
-    unique = uuid.uuid4().hex[:8]
-    sdfg.name = f"{sdfg.name}_{safe}_{unique}"
-
-
-def compile_reference(
-    experiment: ExperimentConfig, reference: str | dict[str, str]
-) -> CompiledSDFG:
-    """Build and compile the high-precision reference SDFG once."""
-    sdfg = fresh_sdfg(experiment)
-    apply_reference(sdfg, reference, experiment.promotion_rules)
+def finish_build(experiment: ExperimentConfig, sdfg: dace.SDFG, tag: str) -> None:
+    """Move ``sdfg`` to the experiment's target and give it its own build folder."""
     apply_target(
         sdfg,
         experiment.target,
@@ -273,7 +260,17 @@ def compile_reference(
         gpu_vectorize_config=experiment.gpu_vectorize_config,
         gpu_offload=experiment.gpu_offload,
     )
-    _distinguish(sdfg, "reference")
+    safe = "".join(ch if ch.isalnum() else "_" for ch in tag)
+    sdfg.name = f"{sdfg.name}_{safe}_{uuid.uuid4().hex[:8]}"
+
+
+def compile_reference(
+    experiment: ExperimentConfig, reference: str | dict[str, str]
+) -> CompiledSDFG:
+    """Build and compile the high-precision reference SDFG once."""
+    sdfg = fresh_sdfg(experiment)
+    apply_reference(sdfg, reference, experiment.promotion_rules)
+    finish_build(experiment, sdfg, "reference")
     return sdfg.compile()
 
 
@@ -286,15 +283,7 @@ def build_candidate_sdfg(experiment: ExperimentConfig, pin_map: PrecisionMap) ->
     """
     sdfg = fresh_sdfg(experiment)
     apply_precision(sdfg, pin_map, experiment.promotion_rules, experiment.storage_only)
-    apply_target(
-        sdfg,
-        experiment.target,
-        gpu_block_size=experiment.gpu_block_size,
-        gpu_vectorize=experiment.gpu_vectorize,
-        gpu_vectorize_config=experiment.gpu_vectorize_config,
-        gpu_offload=experiment.gpu_offload,
-    )
-    _distinguish(sdfg, _pin_tag(pin_map))
+    finish_build(experiment, sdfg, _pin_tag(pin_map))
     return sdfg
 
 
@@ -417,17 +406,7 @@ def run_perturbation(
     points = tqdm(cfg.precisions, desc="perturbation", unit="pt")
     for pin_map in points:
         points.set_postfix_str(_fmt_pin(pin_map))
-        sdfg = fresh_sdfg(exp)
-        apply_precision(sdfg, pin_map, exp.promotion_rules, exp.storage_only)
-        apply_target(
-            sdfg,
-            exp.target,
-            gpu_block_size=exp.gpu_block_size,
-            gpu_vectorize=exp.gpu_vectorize,
-            gpu_vectorize_config=exp.gpu_vectorize_config,
-            gpu_offload=exp.gpu_offload,
-        )
-        _distinguish(sdfg, _pin_tag(pin_map))
+        sdfg = build_candidate_sdfg(exp, pin_map)
         csdfg = sdfg.compile()
 
         reads, _ = sdfg.read_and_write_sets()

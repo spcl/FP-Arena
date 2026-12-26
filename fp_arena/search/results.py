@@ -186,7 +186,8 @@ class ConstraintResult(Record):
 class SearchCandidate(Record):
     """One feasible config the selection *search* measured."""
 
-    #: The lowered pins (knobs left at their highest rung are omitted).
+    #: The pins that rebuild its program, ``{}`` for the unmodified one. Left out are only
+    #: inputs kept at their own precision that the program does not write.
     precision: PrecisionMap
     objective_ms: float
     #: Speedup over the all-highest root.
@@ -198,9 +199,9 @@ class SearchCandidate(Record):
 
 
 class SearchFailure(Record):
-    """One config the search could not evaluate because it failed to build."""
+    """One config the search could not evaluate because it failed to build or the precision pass refused."""
 
-    #: The lowered pins of the config that failed.
+    #: The pins of the config that failed.
     precision: PrecisionMap
     #: The exception's type and message.
     error: str
@@ -210,7 +211,7 @@ class SearchEvaluation(Record):
     """
     One config the search settled, in the order it was settled.
 
-    ``outcome`` is one of`: ``feasible`` or ``infeasible``
+    ``outcome`` is one of: ``feasible`` or ``infeasible``
     after grading (its own program or, if ``cached``, an earlier config's
     program of the same canonical key); ``pruned``, when it lowers an infeasible
     config at least as far; ``covered``, when a feasible config lowers it at
@@ -222,7 +223,8 @@ class SearchEvaluation(Record):
     log of a search that is killed before it finishes is kept.
     """
 
-    #: The lowered pins (knobs left at their highest rung are omitted).
+    #: The pins that rebuild its program, ``{}`` for the unmodified one. Left out are only
+    #: inputs kept at their own precision that the program does not write.
     precision: PrecisionMap
     #: The precision the propagation left each unpinned array at (empty if not keyed).
     inferred: PrecisionMap

@@ -62,12 +62,11 @@ class Problem:
 
 def add_steps(
     sdfg: dace.SDFG, problem: Problem, prefix: str, cell: Callable[[str, tuple[str, str, str]], str]
-) -> list[Any]:
+) -> None:
     """Append ``steps`` pairs of half steps (A -> B, then B -> A) as states.
 
     The arrays are ``prefix + "A"`` and ``prefix + "B"``; ``cell`` spells one element access of an array.
     """
-    states = []
     previous = None
     for step in range(problem.steps):
         for source, destination in ((f"{prefix}A", f"{prefix}B"), (f"{prefix}B", f"{prefix}A")):
@@ -75,7 +74,6 @@ def add_steps(
             if previous is not None:
                 sdfg.add_edge(previous, state, dace.InterstateEdge())
             previous = state
-            states.append(state)
             entry, exit_node = state.add_map(f"heat_{destination}_{step}", {"z": "1:N-1", "y": "1:N-1", "x": "1:N-1"})
             tasklet = state.add_tasklet(
                 f"arithmetic_{destination}_{step}", {name: dace.float64 for name in NAMES}, {"_out": dace.float64}, STENCIL
@@ -89,7 +87,6 @@ def add_steps(
                 tasklet, exit_node, state.add_write(destination), src_conn="_out",
                 memlet=dace.Memlet(cell(destination, ("z", "y", "x"))),
             )
-    return states
 
 
 def native_sdfg(problem: Problem, name: str) -> dace.SDFG:
@@ -112,7 +109,7 @@ def whole_sdfg(problem: Problem) -> dace.SDFG:
         sdfg.add_array(f"S{array}", grid, dace.float64)
         sdfg.add_array(f"St{array}", [*grid, *tile], dace.int32)
     first = sdfg.start_block
-    last = [block for block in sdfg.sink_nodes()][0]
+    last = sdfg.sink_nodes()[0]
     decode = sdfg.add_state_before(first, "decode", is_start_block=True)
     encode = sdfg.add_state_after(last, "encode")
     for array in ("A", "B"):
@@ -171,21 +168,22 @@ def compile_program(sdfg: dace.SDFG, gpu: bool) -> Any:
 
 def codec_sdfgs(problem: Problem, gpu: bool) -> tuple[Any, Any]:
     """Compiled whole-array encode (A -> V, S, St) and decode (V, S -> A) programs, for inputs and errors."""
-    encoder, _ = blocked_pair_sdfg(problem, "blocked_heat3d_encode")
+    encoder = blocked_pair_sdfg(problem, "blocked_heat3d_encode")
     encoder.add_array("St", [*problem.grid, *problem.logical_tile], dace.int32)
     fp_arena.add_blocked_encode(encoder.start_state, problem.dtype, "A", "V", "S", "St")
-    decoder, _ = blocked_pair_sdfg(problem, "blocked_heat3d_decode")
+    decoder = blocked_pair_sdfg(problem, "blocked_heat3d_decode")
     fp_arena.add_blocked_decode(decoder.start_state, problem.dtype, "V", "S", "A")
     return compile_program(encoder, gpu), compile_program(decoder, gpu)
 
 
-def blocked_pair_sdfg(problem: Problem, name: str) -> tuple[dace.SDFG, Any]:
+def blocked_pair_sdfg(problem: Problem, name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     tile = list(problem.logical_tile)
     sdfg.add_array("A", [problem.n] * 3, dace.float64)
     sdfg.add_array("V", [*problem.grid, *tile], dace.int8)
     sdfg.add_array("S", list(problem.grid), dace.float64)
-    return sdfg, sdfg.add_state()
+    sdfg.add_state()
+    return sdfg
 
 
 def concrete_shape(shape: Any, n: int) -> tuple[int, ...]:
