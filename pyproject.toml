@@ -24,7 +24,7 @@ classifiers = [
 ]
 keywords = ["dace", "floating-point", "stochastic-rounding", "reduced-precision", "prototyping"]
 
-# DaCe comes through one of two extras, never both (each installs the `dace` package): `extended` (dace-extended, the
+# DaCe comes through one of two extras, never both (each installs the `dace` package): `dace-extended` (the
 # whole of FP-Arena) or `dace` (spcl's dace; everything except GPU vectorization, which is a no-op without extended's
 # vectorization passes). With your own DaCe checkout, install FP-Arena without an extra.
 dependencies = [
@@ -37,9 +37,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Pick one DaCe: spcl's (main) or dace-extended (extended); the package installs none by itself.
+# Pick one DaCe: spcl's or dace-extended. The package installs none by itself.
 dace = ["dace>=2.0.0b2"]
-dace-extended = ["dace-extended>=1.1.7"]
+dace-extended = ["dace-extended>=1.2.0"]
 testing = [
     "pytest",
     "ml_dtypes>=0.7.0",
