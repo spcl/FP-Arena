@@ -6,6 +6,7 @@ from typing import Any, cast
 import dace
 import numpy as np
 import pytest
+from dace.libraries.comm.nodes import Alltoall
 from dace.libraries.standard import CopyLibraryNode, Reduce
 from dace.sdfg import nodes
 
@@ -384,6 +385,30 @@ def test_strong_storage_strong_roundtrip_rounds_once() -> None:
     assert y[0] == np.float64(np.float16(value))
 
 
+def test_copy_into_an_offset_inside_a_map_keeps_the_offset() -> None:
+    """Reproducer (never remove): the cast of the copy A[i] -> x[2] dropped the [2] and wrote x[0]."""
+    sdfg = dace.SDFG("offset_in_map")
+    sdfg.add_array("A", [4], F16)
+    sdfg.add_array("B", [4], F64)
+    sdfg.add_transient("x", [3], F64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:4"})
+    entry.add_in_connector("IN_A")
+    entry.add_out_connector("OUT_A")
+    x = state.add_access("x")
+    tasklet = state.add_tasklet("t", {"a": F64}, {"b": F64}, "b = a")
+    state.add_edge(state.add_read("A"), None, entry, "IN_A", dace.Memlet("A[0:4]"))
+    state.add_edge(entry, "OUT_A", x, None, dace.Memlet("A[i] -> x[2]"))
+    state.add_edge(x, None, tasklet, "a", dace.Memlet("x[2]"))
+    state.add_memlet_path(
+        tasklet, exit_, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]")
+    )
+    lower_storage_only(sdfg, {"A": F16})
+    a, b = np.arange(1, 5, dtype=np.float16), np.zeros(4)
+    sdfg(A=a, B=b)
+    np.testing.assert_array_equal(b, a.astype(np.float64))
+
+
 def test_view_of_a_storage_only_container_is_cast_like_its_container() -> None:
     sdfg = dace.SDFG("view_stored")
     sdfg.add_array("A", [4], F16)
@@ -413,6 +438,21 @@ def test_library_node_on_a_storage_only_container_is_rejected() -> None:
     state.add_node(reduce)
     state.add_edge(state.add_read("A"), None, reduce, "in_0", dace.Memlet("A[0:4]"))
     state.add_edge(reduce, "out", state.add_write("B"), None, dace.Memlet("B[0]"))
+    with pytest.raises(NotImplementedError, match="library node"):
+        lower_storage_only(sdfg, {"A": F16})
+
+
+def test_message_between_a_storage_only_and_a_strong_buffer_is_rejected() -> None:
+    """Reproducer (never remove): the types were compared before A took float16, so an exchange of
+    float16 with float64 elements was accepted."""
+    sdfg = dace.SDFG("mixed_message")
+    sdfg.add_array("A", [4], F64)
+    sdfg.add_array("B", [4], F64)
+    state = sdfg.add_state("s")
+    exchange = Alltoall("exchange")
+    state.add_node(exchange)
+    state.add_edge(state.add_read("A"), None, exchange, "_inbuffer", dace.Memlet("A[0:4]"))
+    state.add_edge(exchange, "_outbuffer", state.add_write("B"), None, dace.Memlet("B[0:4]"))
     with pytest.raises(NotImplementedError, match="library node"):
         lower_storage_only(sdfg, {"A": F16})
 

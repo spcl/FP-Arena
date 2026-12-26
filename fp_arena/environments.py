@@ -41,6 +41,11 @@ class FPArenaSR:
             "fp_arena/float32sr.h",
             "fp_arena/float64sr.h",
         ],
+        "hip": [
+            "fp_arena/float16sr.h",
+            "fp_arena/float32sr.h",
+            "fp_arena/float64sr.h",
+        ],
     }
     state_fields: ClassVar[list[str]] = []
     init_code: ClassVar[str] = ""
