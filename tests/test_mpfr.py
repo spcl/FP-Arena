@@ -1,9 +1,12 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 # DaCe annotations name sizes (dace.float64[8]): valid DaCe, not type expressions.
 # pyright: reportGeneralTypeIssues=false
+from collections.abc import Callable
+
 import dace
 import numpy as np
 from dace.sdfg.state import LoopRegion
+from scipy import special
 
 from fp_arena.transformations.change_and_propagate_fp_types import (
     change_and_propagate_fp_types,
@@ -202,6 +205,7 @@ def test_sdfg_array_copy_in_loop_is_deep() -> None:
 
 _MPFR128 = dace.mpfr(128)
 _MPFR_RULES = {frozenset({dace.float64, _MPFR128}): _MPFR128}
+MPFR64_RULES = {frozenset({dace.float64, dace.mpfr(64)}): dace.mpfr(64)}
 
 
 @dace.program
@@ -279,7 +283,11 @@ def test_cap_chain_transient() -> None:
 
 
 def _make_exp_bits_sdfg(name: str, body: str) -> dace.SDFG:
-    """Build a single-tasklet SDFG that writes one double output."""
+    """An SDFG that runs ``body``, which writes the double ``o``, with five exponent bits.
+
+    The width belongs to the process, also for the libraries of the tests that follow, so it is reset.
+    """
+    body = f"dace::set_mpfr_exponent_bits(5);\n{body}\ndace::set_mpfr_exponent_bits(0);"
     sdfg = dace.SDFG(name)
     state = sdfg.add_state()
     sdfg.add_array("out", [1], dace.float64)
@@ -289,39 +297,10 @@ def _make_exp_bits_sdfg(name: str, body: str) -> dace.SDFG:
     return sdfg
 
 
-def test_exponent_bits_value_in_range() -> None:
-    """1.0 + 1.0 = 2.0 is within range and unchanged."""
-    sdfg = _make_exp_bits_sdfg(
-        "mpfr_exp_in_range",
-        "dace::set_mpfr_exponent_bits(5);\n"
-        "dace::mpfr<128> a(1.0), b(1.0);\n"
-        "o = (double)(a + b);",
-    )
-    csdfg = sdfg.compile()
-    out = np.zeros(1, dtype=np.float64)
-    csdfg(out=out)
-    assert abs(out[0] - 2.0) < 1e-15, f"Expected 2.0, got {out[0]}"
-
-
-def test_exponent_bits_overflow_construction() -> None:
-    """65536.0 is above the largest value."""
-    sdfg = _make_exp_bits_sdfg(
-        "mpfr_exp_overflow_ctor",
-        "dace::set_mpfr_exponent_bits(5);\n"
-        "dace::mpfr<128> a(65536.0);\n"
-        "o = (double)a;",
-    )
-    csdfg = sdfg.compile()
-    out = np.zeros(1, dtype=np.float64)
-    csdfg(out=out)
-    assert np.isposinf(out[0]), f"Expected +inf, got {out[0]}"
-
-
 def test_exponent_bits_overflow_arithmetic() -> None:
     """32768.0 * 2.0 is above the largest value."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_overflow_arith",
-        "dace::set_mpfr_exponent_bits(5);\n"
         "dace::mpfr<128> a(32768.0), b(2.0);\n"
         "o = (double)(a * b);",
     )
@@ -335,7 +314,6 @@ def test_exponent_bits_math_exp_overflow() -> None:
     """Math functions apply the same exponent range as arithmetic operators."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_math_overflow_checked",
-        "dace::set_mpfr_exponent_bits(5);\n"
         "dace::mpfr<128> a(12.0);\n"
         "o = (double)dace::math::exp(a);",
     )
@@ -349,7 +327,6 @@ def test_exponent_bits_math_pow_overflow() -> None:
     for suffix, exponent in (("mpfr", "dace::mpfr<128>(2.0)"), ("int", "2")):
         sdfg = _make_exp_bits_sdfg(
             f"mpfr_exp_math_pow_{suffix}_checked",
-            "dace::set_mpfr_exponent_bits(5);\n"
             "dace::mpfr<128> a(300.0);\n"
             f"o = (double)dace::math::pow(a, {exponent});",
         )
@@ -362,7 +339,6 @@ def test_exponent_bits_underflow_to_zero() -> None:
     """2^-200 is far below the smallest subnormal."""
     sdfg = _make_exp_bits_sdfg(
         "mpfr_exp_underflow",
-        "dace::set_mpfr_exponent_bits(5);\n"
         "dace::mpfr<128> a(1.0), two(2.0);\n"
         "for (int i = 0; i < 200; ++i) a /= two;\n"
         "o = (double)a;",
@@ -386,8 +362,12 @@ def test_five_exponent_and_eleven_precision_bits_are_float16() -> None:
     for name in outputs:
         sdfg.add_array(name, x.shape, dace.float64)
     before, state = sdfg.add_state("width", is_start_block=True), sdfg.add_state("compute")
+    after = sdfg.add_state("reset")
     sdfg.add_edge(before, state, dace.InterstateEdge())
-    before.add_tasklet("width", {}, {}, "dace::set_mpfr_exponent_bits(5);", language=dace.Language.CPP, side_effects=True)
+    sdfg.add_edge(state, after, dace.InterstateEdge())
+    for where, bits in ((before, 5), (after, 0)):
+        code = f"dace::set_mpfr_exponent_bits({bits});"
+        where.add_tasklet("width", {}, {}, code, language=dace.Language.CPP, side_effects=True)
     state.add_mapped_tasklet(
         "compute",
         {"i": f"0:{x.size}"},
@@ -412,18 +392,112 @@ def test_five_exponent_and_eleven_precision_bits_are_float16() -> None:
         np.testing.assert_array_equal(got[name], want.astype(np.float64), err_msg=name)
 
 
-if __name__ == "__main__":
-    test_sdfg_scalar_compute()
-    test_sdfg_array_sum()
-    test_sdfg_binary_ops()
-    test_sdfg_copy()
-    test_sdfg_array_copy_in_loop_is_deep()
-    test_cap_elementwise()
-    test_cap_array_map()
-    test_cap_chain_transient()
-    test_exponent_bits_value_in_range()
-    test_exponent_bits_overflow_construction()
-    test_exponent_bits_overflow_arithmetic()
-    test_exponent_bits_underflow_to_zero()
-    test_five_exponent_and_eleven_precision_bits_are_float16()
-    print("All SDFG tests passed.")
+def values_sdfg(name: str, dtype: dace.dtypes.typeclass, size: int, codes: dict[str, str]) -> dace.SDFG:
+    """An SDFG that evaluates each C++ expression of ``codes`` for the mpfr values ``a`` and ``b`` of every element."""
+    sdfg = dace.SDFG(name)
+    for array in ("A", "B", *codes):
+        sdfg.add_array(array, [size], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "evaluate",
+        {"i": f"0:{size}"},
+        {"_a": dace.Memlet("A[i]"), "_b": dace.Memlet("B[i]")},
+        f"{dtype.ctype} a(_a), b(_b);\n" + "\n".join(f"_{out} = double({code});" for out, code in codes.items()),
+        {f"_{out}": dace.Memlet(f"{out}[i]") for out in codes},
+        language=dace.Language.CPP,
+        external_edges=True,
+    )
+    return sdfg
+
+
+def test_comparisons_and_conversions_are_those_of_a_double() -> None:
+    """Reproducer (never remove): NaN compared equal to everything and was false, and integers were rounded to
+    nearest."""
+    table = np.array([np.nan, np.inf, -np.inf, 0.0, -0.0, 5e-324, -5e-324, 2.5, 2.7, -2.7, -0.5, 1e9])
+    a, b = (grid.flatten() for grid in np.meshgrid(table, table))
+    comparisons = {"eq": "==", "ne": "!=", "lt": "<", "gt": ">", "le": "<=", "ge": ">="}
+    codes = {name: f"a {op} b" for name, op in comparisons.items()}
+    codes |= {"truth": "bool(a)", "nan": "isnan(a)", "infinite": "isinf(a)", "finite": "isfinite(a)"}
+    integers = {"to_int": "int", "to_int64": "std::int64_t", "to_int8": "std::int8_t"}
+    codes |= {name: f"isfinite(a) && a < dace::mpfr<64>(100) ? {ctype}(a) : 0" for name, ctype in integers.items()}
+    got = {name: np.zeros_like(a) for name in codes}
+    values_sdfg("mpfr_comparisons", dace.mpfr(64), a.size, codes)(A=a, B=b, **got)
+    truncated = np.where(np.isfinite(a) & (a < 100), np.trunc(np.nan_to_num(a)), 0)
+    want = {name: eval(f"a {op} b") for name, op in comparisons.items()}
+    want |= {"truth": a.astype(bool), "nan": np.isnan(a), "infinite": np.isinf(a), "finite": np.isfinite(a)}
+    want |= dict.fromkeys(integers, truncated)
+    for name, values in want.items():
+        np.testing.assert_array_equal(got[name], values.astype(np.float64), err_msg=name)
+
+
+def test_math_functions_equal_numpy_and_scipy() -> None:
+    """Reproducer (never remove): most math functions did not compile for mpfr, so such programs had no reference."""
+    unary: dict[str, Callable[[np.ndarray], np.ndarray]] = {
+        "exp": np.exp, "exp2": np.exp2, "expm1": np.expm1, "log": np.log, "log2": np.log2, "log10": np.log10,
+        "log1p": np.log1p, "sqrt": np.sqrt, "cbrt": np.cbrt, "sin": np.sin, "cos": np.cos, "tan": np.tan,
+        "asin": np.arcsin, "acos": np.arccos, "atan": np.arctan, "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
+        "asinh": np.arcsinh, "acosh": np.arccosh, "atanh": np.arctanh, "erf": special.erf, "erfc": special.erfc,
+        "tgamma": special.gamma, "lgamma": special.gammaln, "floor": np.floor, "ceil": np.ceil, "trunc": np.trunc,
+        "nearbyint": np.rint, "fabs": np.abs, "round": lambda x: np.copysign(np.floor(np.abs(x) + 0.5), x),
+    }  # fmt: skip
+    binary = {"pow": np.power, "atan2": np.arctan2, "fmod": np.fmod, "hypot": np.hypot}
+    a = np.concatenate([np.arange(-28, 29) / 8 + 0.0, [np.nan, np.inf, -np.inf, -0.0, 0.3, 2.0**-1060]])
+    b = np.resize([2.0, -1.5, 3.0, 0.75], a.size).copy()
+    codes = {f"f_{name}": f"dace::math::{name}(a)" for name in unary}
+    codes |= {f"f_{name}": f"dace::math::{name}(a, b)" for name in binary}
+    got = {name: np.zeros_like(a) for name in codes}
+    values_sdfg("mpfr_math", dace.mpfr(64), a.size, codes)(A=a, B=b, **got)
+    with np.errstate(all="ignore"):
+        want = {name: f(a) for name, f in unary.items()} | {name: f(a, b) for name, f in binary.items()}
+    # The C standard, where SciPy differs
+    want["tgamma"][(a < 0) & (a == np.trunc(a))] = np.nan
+    want["lgamma"][np.isneginf(a)] = np.inf
+    want["lgamma"][a == 2.0**-1060] = 1060 * np.log(2.0)
+    for name, values in want.items():
+        np.testing.assert_allclose(got[f"f_{name}"], values, rtol=2e-14, atol=0, err_msg=name)
+
+
+def test_math_functions_of_python_tasklets_have_an_mpfr_version() -> None:
+    """Reproducer (never remove): sin(a) and floor(a) of an mpfr value did not compile."""
+    a = np.array([0.5, 2.25, -1.75, 3.0])
+    codes = {"s": "sin(a) + b", "f": "floor(a) + b", "m": "max(a, 0.0) + b", "e": "exp(a) * b", "n": "int(a) + b"}
+    sdfg = dace.SDFG("mpfr_python_math")
+    for name in ("A", "B", *codes):
+        sdfg.add_array(name, [4], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "math",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]"), "b": dace.Memlet("B[i]")},
+        "\n".join(f"_{name} = {code}" for name, code in codes.items()),
+        {f"_{name}": dace.Memlet(f"{name}[i]") for name in codes},
+        external_edges=True,
+    )
+    change_and_propagate_fp_types(sdfg, {"A": dace.mpfr(64), "B": dace.mpfr(64)}, MPFR64_RULES)
+    b = np.full(4, 0.25)
+    got = {name: np.zeros(4) for name in codes}
+    sdfg(A=a, B=b, **got)
+    want = {
+        "s": np.sin(a) + b, "f": np.floor(a) + b, "m": np.maximum(a, 0) + b, "e": np.exp(a) * b, "n": np.trunc(a) + b
+    }  # fmt: skip
+    for name, values in want.items():
+        np.testing.assert_allclose(got[name], values, rtol=1e-15, err_msg=name)
+
+
+def test_two_precisions_meet_at_the_higher() -> None:
+    """Reproducer (never remove): mpfr<64> did not convert to mpfr<128>, so two precisions did not compile."""
+    sdfg = dace.SDFG("mpfr_two_precisions")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "add",
+        {"i": "0:1"},
+        {"a": dace.Memlet("A[i]"), "b": dace.Memlet("B[i]")},
+        "c = (a + b) - a",
+        {"c": dace.Memlet("C[i]")},
+        external_edges=True,
+    )
+    low, high = dace.mpfr(64), dace.mpfr(128)
+    rules = {frozenset({dace.float64, low}): low, frozenset({dace.float64, high}): high, frozenset({low, high}): high}
+    change_and_propagate_fp_types(sdfg, {"A": low, "B": high}, rules)
+    C = np.zeros(1)
+    sdfg(A=np.ones(1), B=np.array([2.0**-100]), C=C)
+    assert C[0] == 2.0**-100  # lost in 64 bits

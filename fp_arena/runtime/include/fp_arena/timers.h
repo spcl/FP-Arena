@@ -11,9 +11,12 @@
 #include <vector>
 
 #if defined(FP_ARENA_TIMER_GPU)
+#if defined(WITH_HIP)  // DaCe's build defines it for every file, also those of the host compiler
+#include <hip/hip_runtime.h>
+#else
 #include <cuda_runtime.h>
 #endif
-
+#endif
 
 namespace fp_arena {
 namespace timer {
@@ -30,7 +33,9 @@ double now_ms() {
 }
 
 void device_sync() {
-#if defined(FP_ARENA_TIMER_GPU)
+#if defined(FP_ARENA_TIMER_GPU) && defined(WITH_HIP)
+    static_cast<void>(hipDeviceSynchronize());
+#elif defined(FP_ARENA_TIMER_GPU)
     cudaDeviceSynchronize();
 #endif
 }

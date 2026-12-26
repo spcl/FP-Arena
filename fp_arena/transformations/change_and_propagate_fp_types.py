@@ -31,6 +31,7 @@ from tqdm.auto import tqdm
 from fp_arena import flavour
 from fp_arena.blocked_symbolic import round_to_half
 from fp_arena.dtypes import (
+    SRFloat,
     StorageFloat,
     StorageOnly,
     Weak,
@@ -1038,7 +1039,8 @@ def _transform_body(node: nodes.Tasklet, transformer: ast.NodeTransformer) -> No
 
 # ``k ? half : double`` is ambiguous in C++ (a half converts to and from every
 # built-in, and ``?:`` cannot be overloaded), so both arms of a conditional with
-# a half arm and an arm of another type are cast to their common type.
+# a half arm and an arm of another type are cast to their common type. The same
+# holds for a stochastic type, which both arms then take.
 class _HalfTernaryCaster(ast.NodeTransformer):
     def __init__(self, symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._symbols = symbols
@@ -1046,6 +1048,12 @@ class _HalfTernaryCaster(ast.NodeTransformer):
     def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
         self.generic_visit(node)
         arms = (node.body, node.orelse)
+        read = [self._symbols[n].base_type for a in arms for n in _expr_names(ast.unparse(a)) if n in self._symbols]
+        stochastic = [dtype for dtype in read if isinstance(dtype, SRFloat)]
+        if stochastic:
+            common = max(stochastic, key=lambda dtype: dtype.bytes).to_string()
+            node.body, node.orelse = (_dace_cast(a, common) for a in arms)
+            return node
         types = [type_inference.infer_expr_type(ast.unparse(a), self._symbols) for a in arms]
         if dace.float16 not in types or types[0] == types[1]:
             return node

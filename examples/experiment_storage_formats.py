@@ -2,7 +2,7 @@
 """
 Overhead and accuracy of storage floats against native types, on the corpus kernels.
 
-Every precision point stores the kernel's input arrays in one format and keeps
+Every precision point stores the kernel's argument arrays in one format and keeps
 all computation in fp64 (``storage_only=True``):
 
 * ``fp64``                    -- the unmodified program (baseline);
@@ -36,7 +36,6 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-import dace
 import experiment_search_cloudsc
 import experiment_search_hdiff
 import experiment_search_heat3d
@@ -50,6 +49,7 @@ from fp_arena.search import (
     PerformanceAnalysisConfig,
     PrecisionMap,
     ResultStore,
+    candidate_fp_arrays,
     run_error,
     run_performance,
 )
@@ -273,9 +273,7 @@ def main() -> None:
         experiment.storage_only = True
         if not args.vectorize:
             experiment.gpu_vectorize = False
-        # The floating-point arguments only (CloudSC also has integer/flag arrays).
-        arrays = experiment.program.arrays
-        sources = sorted(n for n in experiment.inputs if arrays[n].dtype in (dace.float64, dace.float32))
+        sources = candidate_fp_arrays(experiment.program)
         points = [{name: keys[lbl] for name in sources} for lbl in args.formats]
         print(f"== {problem}: storing {len(sources)} arrays {sources}; formats {args.formats}; "
               f"vectorize {experiment.gpu_vectorize}", flush=True)

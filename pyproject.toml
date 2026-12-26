@@ -25,8 +25,8 @@ classifiers = [
 keywords = ["dace", "floating-point", "stochastic-rounding", "reduced-precision", "prototyping"]
 
 # DaCe comes through one of two extras, never both (each installs the `dace` package): `dace-extended` (the
-# whole of FP-Arena) or `dace` (spcl's dace; everything except GPU vectorization, which is a no-op without extended's
-# vectorization passes). With your own DaCe checkout, install FP-Arena without an extra.
+# whole of FP-Arena) or `dace` (spcl's dace; everything except GPU vectorization and the GPU tile store, which raise
+# ExtendedOnlyError). With your own DaCe checkout, install FP-Arena without an extra.
 dependencies = [
     "networkx",
     "numpy",

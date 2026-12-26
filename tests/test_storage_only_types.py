@@ -510,18 +510,27 @@ def test_json_roundtrip() -> None:
     }
     assert StorageOnly.from_json(storage_only(dace.float16).to_json()) == storage_only(dace.float16)
     assert json_to_typeclass(storage_only(dace.float32).to_json()) == storage_only(dace.float32)
-    # An mpfr base serializes into the storage-only envelope, but mpfr itself has no
-    # DaCe serializer entry (pre-existing gap), so only the envelope is checked.
-    assert storage_only(mpfr(128)).to_json() == {
-        "type": "storage_only",
-        "base": {"type": "mpfr", "precision": 128},
-    }
     with pytest.raises(TypeError):
         StorageOnly.from_json({"type": "float16"})
-    for dtype in (dace.float16, float16sr, sfloat_e5m2):
+    for dtype in (dace.float16, float16sr, sfloat_e5m2, mpfr(128)):
         clone = dace.serialize.loads(dace.serialize.dumps(storage_only(dtype)))
         assert clone == storage_only(dtype)
         assert clone is storage_only(dtype)  # the factory is cached
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [mpfr(64), *(storage_only(base) for base in (dace.float16, dace.bfloat16, float32sr, sfloat_e5m2, mpfr(64)))],
+    ids=str,
+)
+def test_an_sdfg_keeps_its_types_through_json(dtype: typeclass) -> None:
+    """Reproducer (never remove): a saved SDFG lost the storage_only wrapper, and one with an mpfr array did not
+    load."""
+    sdfg = dace.SDFG("saved")
+    sdfg.add_array("A", [4], dtype)
+    sdfg.add_scalar("s", dtype, transient=True)
+    loaded = dace.SDFG.from_json(sdfg.to_json())
+    assert loaded.arrays["A"].dtype == loaded.arrays["s"].dtype == dtype
 
 
 def test_eq_hash_and_cached_factory() -> None:

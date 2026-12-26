@@ -74,10 +74,9 @@ jobs:
         rm -f ~/.dace.conf
         python -m pip install --upgrade pip
         case "${{ matrix.dace }}" in
-          dace-git) pip install ./fp-arena "dace @ git+https://github.com/spcl/dace.git@main" ;;
-          *) pip install "./fp-arena[${{ matrix.dace }}]" ;;
+          dace-git) pip install "./fp-arena[testing]" "dace @ git+https://github.com/spcl/dace.git@main" ;;
+          *) pip install "./fp-arena[${{ matrix.dace }},testing]" ;;
         esac
-        pip install pytest ml_dtypes mpi4py
 
     - name: Run FP-Arena tests
       run: |

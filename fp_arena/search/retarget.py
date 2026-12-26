@@ -29,6 +29,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
     _add_fusion_barrier,
     _class_types,
     _collect_sdfgs,
+    _is_fp,
     _unify_nested_boundaries,
     _unify_views,
     change_and_propagate_fp_types,
@@ -37,15 +38,6 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 
 class PrecisionRefusedError(ValueError):
     """The precision pass does not support this precision point."""
-
-
-def _is_fp(tc: dace.dtypes.typeclass) -> bool:
-    """:returns: whether ``tc`` is a registry float (native, SR, or MPFR)."""
-    try:
-        registry.key_of(tc)
-        return True
-    except ValueError:
-        return False
 
 
 def fresh_sdfg(experiment: ExperimentConfig) -> dace.SDFG:

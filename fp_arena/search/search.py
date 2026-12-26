@@ -70,6 +70,7 @@ from fp_arena.search.inputs import (
 from fp_arena.search.instruction_mix import format_mix, instruction_mix
 from fp_arena.search.knobs import (
     _BITS,
+    _bits,
     DEFAULT_LADDER,
     CanonicalKey,
     KnobSelection,
@@ -89,6 +90,7 @@ from fp_arena.search.retarget import PrecisionRefusedError, resolve_vectorize_co
 from fp_arena.search.runner import (
     _accumulate,
     _checked_outputs,
+    format_pins,
     _collect_outputs,
     _finalize,
     _new_acc,
@@ -492,11 +494,6 @@ GRADES_PER_WORKER = 16
 _CONFIG_FAILURES = (PrecisionRefusedError, CompilationError, CodegenError, InvalidSDFGError)
 
 
-def _format_pins(precision: PrecisionMap) -> str:
-    """One config's pins, sorted; ``(root)`` for the unmodified program."""
-    return " ".join(f"{k}={v}" for k, v in sorted(precision.items())) or "(root)"
-
-
 def _format_inferred(inferred: PrecisionMap) -> str:
     """The unpinned arrays' precisions, sorted."""
     return " ".join(f"{k}={v}" for k, v in sorted(inferred.items()))
@@ -509,7 +506,7 @@ def _describe(
 ) -> str:
     """The indented lines under a result line: a config's pins, the
     precisions inferred from them and its program's instruction mix."""
-    lines = [f"    pinned:   {_format_pins(precision)}"]
+    lines = [f"    pinned:   {format_pins(precision)}"]
     if inferred:
         lines.append(f"    inferred: {_format_inferred(inferred)}")
     if mix is not None:
@@ -611,9 +608,9 @@ def run_search(
     def score(config: Config) -> float:
         total = 0.0
         for name in names:
-            saved = _BITS.get(knob_of[name].original, 64) - _BITS.get(config[name], 64)
+            saved = _BITS[knob_of[name].original] - _bits(config[name])
             weight = 1.0 / (1.0 + screening.sensitivity.get(name, 0.0))
-            total += sizes[name] * max(saved, 0) * weight
+            total += sizes[name] * saved * weight
         return total
 
     infeasible: list[tuple[int, ...]] = []
@@ -1344,7 +1341,7 @@ def format_search(result: SearchResult, name: str | None = None) -> str:
         rows = [
             [
                 f"{c.objective_ms:>10.4g} ms  {c.speedup:>5.2f}x",
-                _format_pins(c.precision),
+                format_pins(c.precision),
                 f"| inferred: {_format_inferred(c.inferred)}" if c.inferred else "",
                 f"| mix: {format_mix(c.instruction_mix, count_w)}"
                 if c.instruction_mix is not None
@@ -1361,6 +1358,6 @@ def format_search(result: SearchResult, name: str | None = None) -> str:
         out.append("")
         out.append(f"--- failed to build ({len(result.failures)}), skipped ---")
         for f in result.failures:
-            out.append(f"  {_format_pins(f.precision)}")
+            out.append(f"  {format_pins(f.precision)}")
             out.extend(f"    {line}" for line in f.error.splitlines())
     return "\n".join(out)

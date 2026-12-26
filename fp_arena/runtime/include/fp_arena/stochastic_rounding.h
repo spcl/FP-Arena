@@ -15,9 +15,13 @@
 // drop-in replacements for ``float``/``double``.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
+#include <type_traits>
+
+#include "openmp_reductions.h"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define FP_ARENA_HD __host__ __device__
@@ -25,11 +29,15 @@
 #define FP_ARENA_HD
 #endif
 
+// The device pass of either compiler. HIP does not define __CUDA_ARCH__.
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+#define FP_ARENA_DEVICE_CODE
+#endif
+
 // The error-free transforms below (TwoSum etc.) rely on strict IEEE-754
-// rounding, which is incompatible with ``-ffast-math``. Stochastic rounding
-// therefore requires precise math: ``fp_arena.enable_fp_arena_extensions``
-// removes ``-ffast-math`` / ``--use_fast_math`` from DaCe's compiler flags, so
-// the transforms here are exact and need no ``volatile`` barriers.
+// rounding, which is incompatible with ``-ffast-math``. ``import fp_arena``
+// builds the SDFGs that use these types without it, so the transforms are exact
+// and need no ``volatile`` barriers.
 
 namespace fp_arena {
 namespace detail {
@@ -54,7 +62,7 @@ FP_ARENA_HD inline double f64_abs(double x) {
 }
 
 FP_ARENA_HD inline double fp_fma(double a, double b, double c) {
-#if defined(__CUDA_ARCH__)
+#if defined(FP_ARENA_DEVICE_CODE)
     return fma(a, b, c);
 #else
     return std::fma(a, b, c);
@@ -76,7 +84,7 @@ FP_ARENA_HD inline uint64_t splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
-#if !defined(__CUDA_ARCH__)
+#if !defined(FP_ARENA_DEVICE_CODE)
 inline uint64_t& host_rng_state() {
     // Seeded once per thread from the (per-thread-unique) address of the state
     // itself, so different threads decorrelate without any shared mutable state.
@@ -88,33 +96,37 @@ inline uint64_t& host_rng_state() {
     }
     return state;
 }
-
-// Reseed the calling thread's generator (useful for reproducible tests).
-inline void seed(uint64_t value) {
-    host_rng_state() = value;
-}
 #endif
 
 FP_ARENA_HD inline uint64_t next_random_u64() {
-#if defined(__CUDA_ARCH__)
+#if defined(FP_ARENA_DEVICE_CODE)
     unsigned long long t = clock64();
     unsigned tid = (threadIdx.x + blockIdx.x * blockDim.x) +
                    (threadIdx.y + blockIdx.y * blockDim.y) * 4096u +
                    (threadIdx.z + blockIdx.z * blockDim.z) * 4096u * 4096u;
     return splitmix64(static_cast<uint64_t>(t) ^ (static_cast<uint64_t>(tid) + 1) * 0x9E3779B97F4A7C15ull);
 #else
-    uint64_t& s = host_rng_state();
-    s += 0x9E3779B97F4A7C15ull;
-    uint64_t z = s;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    return z ^ (z >> 31);
+    uint64_t& state = host_rng_state();
+    const uint64_t drawn = splitmix64(state);
+    state += 0x9E3779B97F4A7C15ull;
+    return drawn;
 #endif
 }
 
 // Uniform double in [0, 1) from the top 53 random bits.
 FP_ARENA_HD inline double random_unit_double() {
     return (next_random_u64() >> 11) * (1.0 / 9007199254740992.0);  // 2^-53
+}
+
+FP_ARENA_HD inline double pow2(int e) {
+    return bits_to_f64(static_cast<uint64_t>(e + 1023) << 52);  // normal range only
+}
+
+// ``q`` in [0, 2^32) rounded up with the probability of its fraction, which is exact.
+FP_ARENA_HD inline uint32_t stochastic_round_to_integer(double q) {
+    const uint32_t m = static_cast<uint32_t>(q);
+    const double frac = q - static_cast<double>(m);
+    return m + (frac != 0.0 && random_unit_double() < frac ? 1u : 0u);
 }
 
 //==========================================================================
@@ -126,6 +138,9 @@ FP_ARENA_HD inline double random_unit_double() {
 // truncating carries into the kept mantissa with probability equal to that
 // fractional position -- i.e. exactly the SR probability. This is pure integer
 // arithmetic, so it is immune to ``-ffast-math`` and runs identically on GPU.
+//
+// Below 2^-126 the float grid no longer shrinks with the binade: its spacing
+// stays 2^-149, and the encoding of a subnormal is its multiple of 2^-149.
 //==========================================================================
 FP_ARENA_HD inline float stochastic_round_to_float(double x) {
     const uint64_t kExcessMask = 0x000000001FFFFFFFull;  // low 29 mantissa bits
@@ -136,7 +151,15 @@ FP_ARENA_HD inline float stochastic_round_to_float(double x) {
     if (magnitude > 0x7FF0000000000000ull)
         return static_cast<float>(x);
 
-    // Already representable as a float (also covers +/-0 and +/-inf): no rounding.
+    if (magnitude < 0x3810000000000000ull) {  // below 2^-126
+        const uint32_t sign = static_cast<uint32_t>(bits >> 32) & 0x80000000u;
+        const uint32_t encoding = sign | stochastic_round_to_integer(f64_abs(x) * pow2(149));
+        float rounded;
+        std::memcpy(&rounded, &encoding, sizeof(rounded));
+        return rounded;
+    }
+
+    // Already representable as a float (also covers +/-inf): no rounding.
     if ((bits & kExcessMask) == 0)
         return static_cast<float>(x);
 
@@ -154,10 +177,6 @@ FP_ARENA_HD inline float stochastic_round_to_float(double x) {
 // integer part ``m`` and fraction are exact; ``m`` rounds up with probability
 // equal to the fraction. Integer and bit arithmetic only, host and device.
 //==========================================================================
-FP_ARENA_HD inline double pow2(int e) {
-    return bits_to_f64(static_cast<uint64_t>(e + 1023) << 52);  // normal range only
-}
-
 FP_ARENA_HD inline uint16_t stochastic_round_to_half_bits(double x) {
     uint64_t bits = f64_to_bits(x);
     uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
@@ -170,11 +189,7 @@ FP_ARENA_HD inline uint16_t stochastic_round_to_half_bits(double x) {
     int e = static_cast<int>((f64_to_bits(ax) >> 52) & 0x7FF) - 1023;
     if (e < -14)
         e = -14;
-    double q = ax * pow2(10 - e);  // exact, in [0, 2^11)
-    uint32_t m = static_cast<uint32_t>(q);
-    double frac = q - static_cast<double>(m);  // exact
-    if (frac != 0.0 && random_unit_double() < frac)
-        m += 1;
+    const uint32_t m = stochastic_round_to_integer(ax * pow2(10 - e));  // the product is exact and below 2^11
     // m in [0, 2048]: the binade's encoding plus m - 1024 covers subnormals,
     // normals and the carry into the next binade (or inf) alike.
     return sign | static_cast<uint16_t>(((e + 15) << 10) + static_cast<int>(m) - 1024);
@@ -319,7 +334,98 @@ FP_ARENA_HD inline double div_sr(double a, double b) {
     return stochastic_round_double(q, r / b);
 }
 
+//==========================================================================
+// The operators of every SR type.
+//
+// ``S`` converts to and from double, and hides ``add``, ``sub``, ``mul`` and
+// ``div`` where double is too narrow to round from.
+//==========================================================================
+struct sr_type {};
+
+template <class T>
+inline constexpr bool is_sr = std::is_base_of_v<sr_type, T>;
+
+// The other side of an operator of an SR type of ``Bytes``: any number. Of two SR types the wider one takes the
+// operation.
+template <std::size_t Bytes, class T>
+using if_operand = std::enable_if_t<std::is_convertible_v<T, double> && !(is_sr<T> && sizeof(T) >= Bytes), int>;
+
+template <class S, std::size_t Bytes>
+struct sr_operators : sr_type {
+    static FP_ARENA_HD S add(double l, double r) { return S(l + r); }
+    static FP_ARENA_HD S sub(double l, double r) { return S(l - r); }
+    static FP_ARENA_HD S mul(double l, double r) { return S(l * r); }
+    static FP_ARENA_HD S div(double l, double r) { return S(l / r); }
+
+#define FP_ARENA_SR_BINARY(R, op, value)                                                                              \
+    friend FP_ARENA_HD R operator op(const S& l, const S& r) { return value; }                                        \
+    template <class T, if_operand<Bytes, T> = 0>                                                                      \
+    friend FP_ARENA_HD R operator op(const S& l, const T& r) { return value; }                                        \
+    template <class T, if_operand<Bytes, T> = 0>                                                                      \
+    friend FP_ARENA_HD R operator op(const T& l, const S& r) { return value; }
+
+#define FP_ARENA_SR_ARITHMETIC(op, fn)                                                                                \
+    FP_ARENA_SR_BINARY(S, op, S::fn(static_cast<double>(l), static_cast<double>(r)))                                  \
+    template <class T, std::enable_if_t<std::is_convertible_v<T, double>, int> = 0>                                   \
+    FP_ARENA_HD S& operator op##=(const T& r) {                                                                       \
+        S& self = static_cast<S&>(*this);                                                                             \
+        return self = S::fn(static_cast<double>(self), static_cast<double>(r));                                       \
+    }
+
+    FP_ARENA_SR_ARITHMETIC(+, add)
+    FP_ARENA_SR_ARITHMETIC(-, sub)
+    FP_ARENA_SR_ARITHMETIC(*, mul)
+    FP_ARENA_SR_ARITHMETIC(/, div)
+#undef FP_ARENA_SR_ARITHMETIC
+
+#define FP_ARENA_SR_COMPARISON(op) FP_ARENA_SR_BINARY(bool, op, static_cast<double>(l) op static_cast<double>(r))
+    FP_ARENA_SR_COMPARISON(==)
+    FP_ARENA_SR_COMPARISON(!=)
+    FP_ARENA_SR_COMPARISON(<)
+    FP_ARENA_SR_COMPARISON(<=)
+    FP_ARENA_SR_COMPARISON(>)
+    FP_ARENA_SR_COMPARISON(>=)
+#undef FP_ARENA_SR_COMPARISON
+#undef FP_ARENA_SR_BINARY
+};
+
+// The widest SR type among ``Ts``, ``void`` if there is none.
+template <class... Ts>
+struct widest_sr {
+    using type = void;
+};
+template <class T, class... Ts>
+struct widest_sr<T, Ts...> {
+    using rest = typename widest_sr<Ts...>::type;
+    template <class U>
+    static constexpr std::size_t width = sizeof(std::conditional_t<std::is_void_v<U>, char, U>);
+    using type = std::conditional_t<is_sr<T> && (width<T> > width<rest>), T, rest>;
+};
+
+template <class... Ts>
+using if_any_sr = std::enable_if_t<(is_sr<Ts> || ...), typename widest_sr<Ts...>::type>;
+
 }  // namespace detail
+
+// DaCe's min and max need one type for all operands. These compare the exact values and round the selected one.
+// Min and Max are sympy's names.
+#define FP_ARENA_SR_SELECT(name, Name, replaces)                                                                      \
+    template <class A, class B, class... Ts, class R = detail::if_any_sr<A, B, Ts...>>                                \
+    FP_ARENA_HD R name(const A& a, const B& b, const Ts&... rest) {                                                   \
+        double selected = static_cast<double>(a);                                                                     \
+        const double others[] = {static_cast<double>(b), static_cast<double>(rest)...};                               \
+        for (const double other : others)                                                                             \
+            if (other replaces selected)                                                                              \
+                selected = other;                                                                                     \
+        return R(selected);                                                                                           \
+    }                                                                                                                 \
+    template <class A, class B, class... Ts, class R = detail::if_any_sr<A, B, Ts...>>                                \
+    FP_ARENA_HD R Name(const A& a, const B& b, const Ts&... rest) {                                                   \
+        return fp_arena::name(a, b, rest...);                                                                         \
+    }
+FP_ARENA_SR_SELECT(min, Min, <)
+FP_ARENA_SR_SELECT(max, Max, >)
+#undef FP_ARENA_SR_SELECT
 
 // The value of *x* rounded to binary16 once (round-to-nearest-even), as a float.
 FP_ARENA_HD inline float round_to_half(double x) {
