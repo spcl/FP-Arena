@@ -506,118 +506,53 @@ def register() -> dict[str, SRFloat]:
     for name, tc in STORAGE_FLOAT_PRESETS.items():
         inject(name, tc)
 
-    teach_dace_mpfr()
-    teach_dace_storage()
-    teach_dace_blocked()
+    teach_dace_types()
 
     return FP_ARENA_TYPECLASSES
 
 
-# Whether DaCe's numpy-scalar helpers already handle mpfr.
-mpfr_taught = False
+# Whether DaCe's type inference and Fill literals already know the types.
+taught = False
 
 
-def teach_dace_mpfr() -> None:
+def teach_dace_types() -> None:
     """
-    mpfr has no numpy scalar type, so wrap DaCe's type inference and Fill
-    literals to handle an mpfr operand first; idempotent.
+    Make DaCe infer result types and render Fill literals for the types numpy does not have; idempotent.
+
+    - mpfr outranks every other float, the higher precision wins (the rule of the precision pass).
+    - A storage float is an unsigned integer to numpy: its compute type decides.
+    - A blocked payload is an integer to the compiler: arithmetic on it is refused.
     """
-    global mpfr_taught
-    if mpfr_taught:
+    global taught
+    if taught:
         return
-    mpfr_taught = True
+    taught = True
 
     original_result_type_of = dace_dtypes.result_type_of
-
-    def result_type_of(lhs: typeclass, *rhs: typeclass) -> typeclass:
-        if len(rhs) > 1:
-            return result_type_of(result_type_of(lhs, rhs[0]), *rhs[1:])
-        other = rhs[0] if rhs else None
-        if isinstance(lhs, mpfr) or isinstance(other, mpfr):
-            # Same rule as the precision pass: mpfr outranks any other float,
-            # the higher precision wins.
-            if isinstance(lhs, mpfr) and isinstance(other, mpfr):
-                return lhs if lhs.precision >= other.precision else other
-            return lhs if isinstance(lhs, mpfr) else other
-        return original_result_type_of(lhs, *rhs)
-
-    dace_dtypes.result_type_of = result_type_of
-
     original_numpy_scalar = fill_common.numpy_scalar
 
-    def numpy_scalar(value: Any, dtype: typeclass) -> Any:
-        if isinstance(dtype, mpfr):
-            # The fill value as a double: every Fill literal renders from this,
-            # and dace::mpfr assigns from double. Its 8 bytes never match
-            # sizeof(mpfr_t), so a fill of an mpfr array is never a memset
-            # (which would clobber the limb pointer inside mpfr_t).
-            return numpy.float64(value)
-        return original_numpy_scalar(value, dtype)
-
-    fill_common.numpy_scalar = numpy_scalar
-
-
-# Whether DaCe's type inference and Fill literals already handle storage floats.
-storage_taught = False
-
-
-def teach_dace_storage() -> None:
-    """
-    A storage float is backed by an unsigned integer, so DaCe would infer integer
-    arithmetic for it. Make type inference see its compute type, and Fill render
-    its value as a double that the C++ constructor encodes; idempotent.
-    """
-    global storage_taught
-    if storage_taught:
-        return
-    storage_taught = True
-
-    original_result_type_of = dace_dtypes.result_type_of
-
-    def as_compute(t: typeclass) -> typeclass:
-        return t.compute_typeclass if isinstance(t, StorageFloat) else t
-
     def result_type_of(lhs: typeclass, *rhs: typeclass) -> typeclass:
-        return original_result_type_of(as_compute(lhs), *(as_compute(r) for r in rhs))
-
-    dace_dtypes.result_type_of = result_type_of
-
-    original_numpy_scalar = fill_common.numpy_scalar
-
-    def numpy_scalar(value: Any, dtype: typeclass) -> Any:
-        if isinstance(dtype, StorageFloat):
-            # The quantized value as a double: the literals render from it and
-            # the constructor encodes it; zero stays a memset(0).
-            return numpy.float64(quantize(value, dtype.format))
-        return original_numpy_scalar(value, dtype)
-
-    fill_common.numpy_scalar = numpy_scalar
-
-
-# Whether DaCe's type inference already refuses arithmetic on blocked payloads.
-blocked_taught = False
-
-
-def teach_dace_blocked() -> None:
-    """
-    A blocked payload is an integer only to the compiler: refuse to infer an arithmetic
-    result type for it, so a tasklet computing on the payload fails instead of doing
-    integer arithmetic. Decode it first; idempotent.
-    """
-    global blocked_taught
-    if blocked_taught:
-        return
-    blocked_taught = True
-
-    original_result_type_of = dace_dtypes.result_type_of
-
-    def result_type_of(lhs: typeclass, *rhs: typeclass) -> typeclass:
-        for operand in (lhs, *rhs):
+        operands = [t.compute_typeclass if isinstance(t, StorageFloat) else t for t in (lhs, *rhs)]
+        for operand in operands:
             if isinstance(operand, BlockedFloat):
                 raise TypeError(
                     f"{operand.typename} is blocked storage: it supports only decode, encode and rescale, "
                     "not arithmetic. Decode it to its compute type first"
                 )
-        return original_result_type_of(lhs, *rhs)
+        multiprecision = [t for t in operands if isinstance(t, mpfr)]
+        if multiprecision:
+            return max(multiprecision, key=lambda t: t.precision)
+        return original_result_type_of(*operands)
+
+    def numpy_scalar(value: Any, dtype: typeclass) -> Any:
+        if isinstance(dtype, mpfr):
+            # A double, which mpfr assigns from. Its size never matches mpfr_t, so no fill of an mpfr array
+            # becomes a memset, which would clobber the limb pointer.
+            return numpy.float64(value)
+        if isinstance(dtype, StorageFloat):
+            # The C++ constructor encodes the literal
+            return numpy.float64(quantize(value, dtype.format))
+        return original_numpy_scalar(value, dtype)
 
     dace_dtypes.result_type_of = result_type_of
+    fill_common.numpy_scalar = numpy_scalar
