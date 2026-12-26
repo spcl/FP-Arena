@@ -309,6 +309,7 @@ def test_decode_node_on_gpu_matches_cpu_and_reference() -> None:
     def build(suffix: str) -> tuple[dace.SDFG, dict[str, np.ndarray]]:
         sdfg, state = blocked_sdfg(FORMAT_3D, f"blocked_nodes_decode_{suffix}", (5, 3, 4))
         fp_arena.add_blocked_decode(state, FORMAT_3D, "V", "S", "A")
+        sdfg.remove_data("St")  # a decode has no status
         return sdfg, {"V": stored.values.copy(), "S": stored.scales.copy(), "A": np.zeros((5, 3, 4))}
 
     cpu, gpu = gpu_copy(build)

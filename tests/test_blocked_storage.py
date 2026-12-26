@@ -908,8 +908,6 @@ def test_gpu_heat3d_tile_store_matches_cpu_bit_for_bit() -> None:
         sdfg, records, _ = heat3d_packed_sdfg()
         sdfg.name = f"blocked_heat3d_{'gpu' if gpu else 'cpu'}"
         result = fp_arena.lower_blocked_storage(sdfg, records, gpu=gpu)
-        if gpu:
-            result.sdfg.apply_gpu_transformations()
         arrays: dict[str, np.ndarray] = {
             result.arrays[source].status: np.zeros((3, 3, 3, 2, 2, 2), np.int32) for source in result.arrays
         }
@@ -918,6 +916,8 @@ def test_gpu_heat3d_tile_store_matches_cpu_bit_for_bit() -> None:
                                    ("SA", (3, 3, 3), np.float64), ("SB", (3, 3, 3), np.float64)):
             result.sdfg.arrays[name].transient = False
             arrays[name] = np.zeros(shape, dtype)
+        if gpu:  # after the arrays became arguments, so that they are copied to the device and back
+            result.sdfg.apply_gpu_transformations()
         arrays.update(A=initial_a.copy(), B=initial_b.copy())
         result.sdfg(N=5, **arrays)
         runs.append(arrays)
@@ -944,12 +944,12 @@ def run_refused_store(gpu: bool) -> dict[str, np.ndarray]:
     state = sdfg.add_state()
     add_cell_map(state, "scaled", state.add_read("V"), state.add_write("W"), "_out = _in * 1e307")
     result = fp_arena.lower_blocked_storage(sdfg, records, gpu=gpu)
-    if gpu:
-        result.sdfg.apply_gpu_transformations()
     arrays: dict[str, np.ndarray] = {
         result.arrays[source].status: np.zeros((3, 2), np.int32) for source in result.arrays
     }
     result.sdfg.arrays["W"].transient = result.sdfg.arrays["T"].transient = False
+    if gpu:  # after the arrays became arguments, so that they are copied to the device and back
+        result.sdfg.apply_gpu_transformations()
     arrays.update(A=REFUSED_A.copy(), B=REFUSED_B.copy(), W=np.zeros((3, 2), np.int8), T=np.zeros(3))
     result.sdfg(N=6, **arrays)
     return arrays
