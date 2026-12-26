@@ -537,8 +537,8 @@ def wrap_in_tile_maps(
     """Nest the map ``entry`` in an outer map over its output tiles and a map over the lanes of one tile.
 
     ``entry`` keeps its body and runs once per lane, at the logical cell of the lane clamped into its old range:
-    lanes outside the range recompute (and overwrite with the same value) a cell of the same tile, so no lane
-    reads outside the arrays. An empty range stays empty: no tile runs. Returns the tile scope and the lane map;
+    lanes outside the range recompute a cell of the same tile and drop the result, so no lane reads outside the
+    arrays. An empty range stays empty: no tile runs. Returns the tile scope and the lane map;
     the caller connects the lane-map exit.
     """
     rank = len(parameters)
@@ -677,16 +677,22 @@ def add_tile_load(scope: TileScope, binding: BlockedBinding, buffers: TileBuffer
 
 
 def add_lane_store(
-    sdfg: dace.SDFG, write: AccessPlan, lane_exit: nodes.MapExit, buffers: TileBuffers
+    sdfg: dace.SDFG,
+    write: AccessPlan,
+    scope: TileScope,
+    lane_maps: tuple[nodes.MapEntry, nodes.MapExit],
+    buffers: TileBuffers,
+    loaded: Any,
 ) -> tuple[Any, Any, Any]:
     """Redirect the map's store of ``write`` into the tile buffer, adding its magnitude to the tile maximum.
+    Every lane writes its own cell: the new value, or the ``loaded`` one where the map does not store.
 
     Returns the access nodes of the computed buffer, of the tile maximum and of the array the map stored into,
     which keeps the edges to everything that reads the new values.
     """
     state, binding, exit_node = write.state, write.binding, write.exit_node
-    assert exit_node is not None  # Guaranteed by collect_access_plans.
-    rank = len(binding.logical_shape)
+    assert write.entry is not None and exit_node is not None  # Guaranteed by collect_access_plans.
+    lane_entry, lane_exit = lane_maps
     compute = binding.dtype.compute_typeclass
     outer = next(iter(state.out_edges_by_connector(exit_node, f"OUT_{write.edge.dst_conn[3:]}")))
     state.remove_edge(outer)
@@ -699,15 +705,19 @@ def add_lane_store(
     write.tasklet.out_connectors[write.edge.src_conn] = compute
     store = state.add_tasklet(
         f"{binding.values}_lane_store",
-        {"codec_value": compute},
+        {"codec_value": compute, "codec_loaded": compute},
         {"codec_out": compute, "codec_magnitude": compute},
-        f"codec_out = codec_value;\ncodec_magnitude = {magnitude_code(binding.dtype.compute_ctype, 'codec_value')};",
+        f"codec_out = ({scope.covered}) ? codec_value : codec_loaded;\n"
+        f"codec_magnitude = {magnitude_code(binding.dtype.compute_ctype, 'codec_value')};",
         language=dace.Language.CPP,
     )
     state.add_edge(value_access, None, store, "codec_value", dace.Memlet(data=value))
+    own_cell = scope.lane(buffers.values)
+    state.add_memlet_path(
+        loaded, lane_entry, write.entry, store, memlet=dace.Memlet(own_cell), dst_conn="codec_loaded"
+    )
     computed = state.add_access(buffers.values)
-    lane_cell = f"{buffers.values}[{', '.join(write.coordinates[rank:])}]"
-    state.add_memlet_path(store, exit_node, lane_exit, computed, memlet=dace.Memlet(lane_cell), src_conn="codec_out")
+    state.add_memlet_path(store, exit_node, lane_exit, computed, memlet=dace.Memlet(own_cell), src_conn="codec_out")
     reduced = state.add_access(buffers.maximum)
     state.add_memlet_path(
         store, exit_node, lane_exit, reduced, memlet=maximum_memlet(buffers), src_conn="codec_magnitude"
@@ -842,9 +852,11 @@ def lower_tile_store(sdfg: dace.SDFG, writes: list[AccessPlan], statuses: Mappin
     scope, lane_entry, lane_exit = wrap_in_tile_maps(sdfg, state, entry, parameters, tile, gpu)
     for write in writes:
         buffers = TileBuffers.add(sdfg, write.binding, scope)
-        for loaded in add_tile_load(scope, write.binding, buffers):
-            state.add_edge(loaded, None, lane_entry, None, dace.Memlet())
-        computed, reduced, destination = add_lane_store(sdfg, write, lane_exit, buffers)
+        loaded, partial = add_tile_load(scope, write.binding, buffers)
+        state.add_edge(partial, None, lane_entry, None, dace.Memlet())
+        computed, reduced, destination = add_lane_store(
+            sdfg, write, scope, (lane_entry, lane_exit), buffers, loaded
+        )
         scale, fit = add_tile_fit(scope, write.binding, buffers, reduced)
         status = statuses[write.binding.values]
         add_tile_encode(scope, write.binding, buffers, (computed, scale, fit), destination, status)

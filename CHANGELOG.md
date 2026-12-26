@@ -2,7 +2,7 @@
 
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-26)
 
 Fused blocked storage now compresses with a fresh scale for every stored tile.
 
@@ -13,9 +13,9 @@ Fused blocked storage now compresses with a fresh scale for every stored tile.
 - Removed: `rescale_blocked_map_outputs`. Call `lower_blocked_storage` instead, every store refits. Write the map over
   the logical cells (`V[int_floor(i, 4), i % 4]` for `i` in `0:N`), not over blocks with constant lanes. Output-only
   arguments are now read once at the start: pass finite values, for example zeros.
-- `lower_blocked_storage` now refuses a store outside a map, a store that is not at the map's own parameters plus constant offsets, a map
-  that reads the array it stores at another cell, a storing map that reads and writes a native array, and, with
-  `gpu=True`, a tile of more than 1024 elements.
+- `lower_blocked_storage` now refuses a store outside a map, a store that is not at the map's own parameters plus
+  constant offsets, a map that reads the array it stores at another cell, a storing map that reads and writes a native
+  array, and, with `gpu=True`, a tile of more than 1024 elements.
 - `BlockedEncode` and `BlockedRescale` read and encode each element once. A refused tile now gives every element the
   failure code. A non-finite value fails only its own element.
 - `BlockedEncode` has two new inputs, `_values` and `_scales`, so that a refused tile keeps them on a GPU too.

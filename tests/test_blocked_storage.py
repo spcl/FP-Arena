@@ -861,6 +861,23 @@ def test_fp64_heat3d_partial_tiles_match_the_tile_store_model(policy: str) -> No
             assert len(scale_edge.data.subset) == 3
 
 
+def test_simplify_after_lowering_keeps_the_cells_a_store_leaves_alone() -> None:
+    """Reproducer (never remove): the map claimed to overwrite the whole tile, so simplify dropped the decoded old
+    values and every boundary cell became zero. A GPU transformation simplifies too."""
+    rng = np.random.default_rng(4)
+    a, b = rng.normal(0.0, 10.0, (5, 5, 5)), rng.normal(0.0, 10.0, (5, 5, 5))
+    expected_a, expected_b = heat3d_reference(a, b)
+    sdfg, records, _ = heat3d_packed_sdfg()
+    result = fp_arena.lower_blocked_storage(sdfg, records)
+    result.sdfg.name = "blocked_heat3d_simplified"
+    result.sdfg.simplify()
+    status = {record.status: np.zeros((3, 3, 3, 2, 2, 2), np.int32) for record in result.arrays.values()}
+    result.sdfg(A=a, B=b, N=5, **status)
+    fp_arena.check_blocked_status(status)
+    np.testing.assert_array_equal(a, reference_decode(expected_a))
+    np.testing.assert_array_equal(b, reference_decode(expected_b))
+
+
 def heat3d_gpu_kernel(code: str, label: str) -> str:
     """The source of the ``__global__`` kernel of the tile map ``label``."""
     match = re.search(rf"__global__ void[^\n]*_{label}_tiles_", code)
