@@ -80,6 +80,7 @@ from fp_arena.extensions import (
     required_environments,
     uses_fp_arena_types,
 )
+from fp_arena.half_messages import register as register_half_messages
 from fp_arena.storage import StorageFormat
 from fp_arena.transformations.blocked_storage import (
     BlockedBinding,
@@ -102,6 +103,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 # that use the types automatically (undo with disable_auto_extensions()).
 register()
 register_blocked_calls()
+register_half_messages()
 dace.SDFG.enable_fp_arena_extensions = enable_fp_arena_extensions
 enable_auto_extensions()
 

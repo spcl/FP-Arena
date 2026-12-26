@@ -633,7 +633,7 @@ def test_store_keeps_non_finite_stats_and_rejects_unserialisable_values() -> Non
     assert row.payload.errors["c"].snr == -np.inf
     assert np.isnan(row.payload.errors["c"].rel_max)
     assert row.symbols == {"N": 4} and row.scalars == {"alpha": 0.5}
-    unserialisable: dict[str, Any] = {"alpha": np.float32(0.5)}
+    unserialisable: dict[str, Any] = {"alpha": object()}
     with pytest.raises(ValueError):
         db.add("x", result, scalars=unserialisable)
 
@@ -832,3 +832,120 @@ def test_severity_of_a_non_finite_linear_error_is_infinite() -> None:
     assert _severity({"c": _stats(l2_norm=5e-3)}, limits) == pytest.approx(0.5)
     assert _severity({"c": _stats(l2_norm=np.inf)}, limits) == np.inf
     assert _severity({"c": _stats(l2_norm=np.nan)}, limits) == np.inf
+
+
+@pytest.mark.extended
+def test_offload_mirrors_a_transient_the_host_writes_for_a_kernel() -> None:
+    """Reproducer (never remove): an access node a host tasklet writes and a kernel reads counted as written by the
+    device, so it got no mirror and the kernel read host memory."""
+    # Imported here: spcl's dace lacks the passes it uses
+    from fp_arena.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gpu
+
+    sdfg = dace.SDFG("host_written_transient")
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_transient("phase", [2], dace.float64)
+    state = sdfg.add_state()
+    phase = state.add_access("phase")
+    for i in range(2):
+        init = state.add_tasklet(f"init{i}", {}, {"o"}, f"o = {i}.0")
+        state.add_edge(init, "o", phase, None, dace.Memlet(f"phase[{i}]"))
+    entry, exit_node = state.add_map("kernel", {"i": "0:8"})
+    body = state.add_tasklet("body", {"x"}, {"y"}, "y = x")
+    state.add_memlet_path(phase, entry, body, dst_conn="x", memlet=dace.Memlet("phase[i % 2]"))
+    state.add_memlet_path(body, exit_node, state.add_write("out"), src_conn="y", memlet=dace.Memlet("out[i]"))
+
+    offload_cloudsc_to_gpu(sdfg)
+
+    (read,) = [edge.src for edge in state.in_edges(entry)]
+    assert sdfg.arrays[read.data].storage == dace.StorageType.GPU_Global
+    assert [edge.src for edge in state.in_edges(read)] == [phase]
+
+
+def test_store_takes_numpy_scalars_as_the_run_does() -> None:
+    """Reproducer (never remove): a NumPy integer symbol failed in the store, after the run was measured."""
+    db = ResultStore(":memory:")
+    result = ErrorResult(precision={}, errors={"c": _stats()}, n_samples=1)
+    numpy_symbols: dict[str, Any] = {"N": np.int64(4)}
+    numpy_scalars: dict[str, Any] = {"alpha": np.float32(0.5), "flag": np.bool_(True)}
+    db.add("x", result, symbols=numpy_symbols, scalars=numpy_scalars)
+    (row,) = db.query(experiment="x")
+    assert row.symbols == {"N": 4} and type(row.symbols["N"]) is int
+    assert row.scalars == {"alpha": 0.5, "flag": True} and row.scalars["flag"] is True
+
+
+def copy_experiment(strides: tuple[int, ...], **kw: Any) -> ExperimentConfig:
+    """B = A over 3 x 4 x 5 elements, both laid out by ``strides``."""
+    sdfg = dace.SDFG("copy")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [3, 4, 5], dace.float64, strides=strides)
+    sdfg.add_state().add_mapped_tasklet(
+        "copy",
+        {"i": "0:3", "j": "0:4", "k": "0:5"},
+        {"a": dace.Memlet("A[i, j, k]")},
+        "b = a",
+        {"b": dace.Memlet("B[i, j, k]")},
+        external_edges=True,
+    )
+    return ExperimentConfig(name="copy", program=sdfg, inputs={"A": stats.uniform(0.5, 1.0)}, **kw)
+
+
+def test_noise_keeps_the_memory_layout_of_its_array() -> None:
+    """Reproducer (never remove): the perturbed copy came back in C order, so the program read scrambled data."""
+    noise = Noise(relative=1e-9, relative_dist=stats.uniform(-1.0, 2.0))
+    (result,) = run_perturbation(PerturbationAnalysisConfig(copy_experiment((4, 1, 12)), noise={"A": noise}))
+    assert 0 < result.errors["B"].rel_max < 1.1e-9
+
+
+def test_an_input_generator_may_return_any_memory_order() -> None:
+    """Reproducer (never remove): a transposed input was refused as Fortran-ordered."""
+    experiment = copy_experiment((20, 5, 1))
+    experiment.inputs = {"A": lambda shape, rng: rng.random(shape[::-1]).T}
+    (result,) = run_error(ErrorAnalysisConfig(experiment, precisions=[{}], reference="fp64"))
+    assert result.errors["B"].linf == 0
+
+
+def test_every_run_refuses_noise_on_an_array_it_does_not_read() -> None:
+    """Reproducer (never remove): run_error and run_performance ignored a misspelled name."""
+    noise = {"tpyo": Noise(absolute=1.0, absolute_dist=stats.norm(0.0, 1.0))}
+    with pytest.raises(ValueError, match="'tpyo' is not a read input"):
+        run_error(ErrorAnalysisConfig(_exp(), precisions=[{}], reference="fp64", noise=noise))
+    with pytest.raises(ValueError, match="'tpyo' is not a read input"):
+        make_call_args(_AXPY_SDFG, _exp(), np.random.default_rng(0), noise)
+
+
+def test_screen_refuses_a_budget_for_an_unknown_output() -> None:
+    """Reproducer (never remove): with from_perturbation only, a misspelled output left no limit at all."""
+    noise = {"a": Noise(relative=1e-3, relative_dist=stats.norm(0.0, 1.0))}
+    budget = ErrorBudget(from_perturbation={"l2_norm": 1.0}, arrays=["cx"])
+    with pytest.raises(ValueError, match="cx"):
+        screen(_exp(), budget, noise, [], n_samples=1)
+
+
+def test_a_complex_output_is_refused() -> None:
+    """Reproducer (never remove): only the real part was compared, so an imaginary error counted as zero."""
+    sdfg = dace.SDFG("complex_output")
+    sdfg.add_array("A", [4], dace.complex128)
+    sdfg.add_array("B", [4], dace.complex128)
+    state = sdfg.add_state()
+    state.add_nedge(state.add_read("A"), state.add_write("B"), dace.Memlet("A[0:4]"))
+    with pytest.raises(TypeError, match="'B' is complex"):
+        run_error(ErrorAnalysisConfig(ExperimentConfig(name="z", program=sdfg), precisions=[{}], reference="fp64"))
+
+
+@dace.program
+def _scaled(a: dace.float64[N], c: dace.float64[N], s: dace.float64) -> None:
+    for i in dace.map[0:N]:
+        c[i] = a[i] * s
+
+
+def test_noise_on_a_scalar_argument_reaches_the_program() -> None:
+    """Reproducer (never remove): the search probes every input, and it stopped at a scalar one."""
+    noise = {"s": Noise(relative=1e-3, relative_dist=stats.uniform(1.0, 1e-9))}
+    experiment = ExperimentConfig(
+        name="scaled", program=_scaled.to_sdfg(), symbols={"N": 8}, scalar_args={"s": 2.0}, inputs={}
+    )
+    (result,) = run_perturbation(PerturbationAnalysisConfig(experiment, noise=noise, n_samples=1))
+    args = make_call_args(experiment.program, experiment, np.random.default_rng(0), noise)
+
+    assert result.errors["c"].rel_max == pytest.approx(1e-3)
+    assert args["s"] == pytest.approx(2.002) and np.isscalar(args["s"])

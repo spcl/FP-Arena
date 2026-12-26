@@ -2,6 +2,38 @@
 
 # Changelog
 
+## 0.7.0 (2026-12-27)
+
+- MPI exchanges carry `float16` data, as two bytes per element. DaCe refused the type. A `float16` reduction over MPI is
+  refused by name. DaCe extended 1.2.1 brings both, and FP-Arena then drops its own version.
+- MPFR with an exponent width (`set_mpfr_exponent_bits`) follows IEEE: the largest exponent was one too small,
+  subnormals were lost, math functions skipped them, and only the thread that set the width applied it.
+- The precision pass keeps a sum that a map writes through an access node (it became an overwrite), a conditional
+  write of a sum, and a row copied inside a map. A chosen precision now also passes through copies inside maps, so more
+  of a program is lowered than before.
+- Values and literals are rounded to `float16` once. They went through `float32` before and could be one step off. A cast
+  from `float64` to `bfloat16` or an 8-bit float is refused, since DaCe rounds it twice.
+- The precision search applies `include` and `exclude` before it merges scalars, records a configuration that the
+  precision pass refuses and goes on, and reports every pin that is needed to rebuild a candidate.
+- The CloudSC GPU offload mirrors a temporary that the host writes and a kernel reads. The kernel read host memory.
+- Programs that end with a `return`, or whose first state is a loop, keep their results: the outputs are written back at
+  every exit, and the inputs are read once. This holds for the precision pass and for blocked storage.
+- Blocked storage follows the strides of its source and compiles for extents such as `N*N`. A copy between a blocked and
+  another array is refused where the memlet names the other one, and tiles that are not contiguous are refused.
+- The stochastic types add, subtract, multiply, divide and compare with every number type. They have `min` and `max`
+  with literals, `floor` and `fabs`, conditionals with a literal, and OpenMP reductions. `float32sr` is stochastic below 2^-126 too.
+- MPFR compares NaN as C does, converts to integers by truncation, converts between precisions, and has more math
+  functions. SDFGs with MPFR or `storage_only` arrays keep their types in JSON.
+- Precise math also removes `-Ofast` and `-funsafe-math-optimizations`. A type that only a Python tasklet names gets its
+  header.
+- The search refuses names in a budget, a noise list or a knob selection that match nothing, and complex outputs. Noise
+  keeps the memory layout of an array. The storage-format examples store outputs in the requested format too.
+- On spcl's dace, importing `fp_arena` registers the cast name `float16`.
+
+Removed, since nothing used them: `lower_storage_only` (use `change_and_propagate_fp_types(..., storage_only=True)`), the
+C++ classes `blocked::block` and `blocked::array_view`, `detail::seed`, `storage_float::to_compute`,
+`float16sr::to_double`, `float64sr::from_raw`, and the parameter `target` of `timestep_snr_floor`.
+
 ## 0.6.0 (2026-12-26)
 
 Fused blocked storage now compresses with a fresh scale for every stored tile.

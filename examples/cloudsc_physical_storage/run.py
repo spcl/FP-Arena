@@ -22,11 +22,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-import dace  # noqa: E402
 import experiment_search_cloudsc  # noqa: E402
 import experiment_storage_formats as esf  # noqa: E402
 
-from fp_arena.search import ResultStore  # noqa: E402
+from fp_arena.search import ResultStore, candidate_fp_arrays  # noqa: E402
 
 
 def main() -> None:
@@ -44,8 +43,7 @@ def main() -> None:
     experiment = experiment_search_cloudsc.build_experiment("cloudsc_physical_storage")
     experiment.storage_only = True
     experiment.gpu_vectorize = False
-    arrays = experiment.program.arrays
-    sources = {n for n in experiment.inputs if arrays[n].dtype in (dace.float64, dace.float32)}
+    sources = set(candidate_fp_arrays(experiment.program))
     if set(pin_map) != sources:
         raise SystemExit(f"formats.json does not match the stored arrays: missing {sorted(sources - set(pin_map))}, "
                          f"unknown {sorted(set(pin_map) - sources)}")

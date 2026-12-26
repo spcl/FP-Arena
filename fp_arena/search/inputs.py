@@ -131,14 +131,15 @@ class Noise:
             )
 
     def apply(self, arr: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+        # In place, so that the result keeps the memory layout of ``arr``
         out = np.array(arr, copy=True)
         if self.relative and self.relative_dist is not None:
             draw = as_distribution(self.relative_dist).sample(out.shape, out.dtype, rng)
-            out = out + self.relative * np.abs(out) * draw
+            out += self.relative * np.abs(out) * draw
         if self.absolute and self.absolute_dist is not None:
             draw = as_distribution(self.absolute_dist).sample(out.shape, out.dtype, rng)
-            out = out + self.absolute * draw
-        return out
+            out += self.absolute * draw
+        return out if out.ndim else out[()]  # a scalar argument stays a scalar
 
 
 def materialize_shape(
@@ -169,11 +170,11 @@ def _in_layout(
     reordered descriptor would be read in the wrong order.
     """
     if arr.ndim < 2:
-        return arr
+        return np.ascontiguousarray(arr)
     strides = materialize_shape(desc.strides, symbols)
     order = sorted(range(arr.ndim), key=lambda d: strides[d], reverse=True)
     if order == list(range(arr.ndim)):
-        return arr
+        return np.ascontiguousarray(arr)
 
     view = np.empty([arr.shape[d] for d in order], arr.dtype).transpose(
         tuple(np.argsort(order).tolist())
@@ -186,6 +187,14 @@ def _in_layout(
         )
     out[...] = arr
     return out
+
+
+def check_noise(sdfg: dace.SDFG, noise: Mapping[str, Noise], reads: set[str]) -> None:
+    """Refuse noise on anything but an array or scalar argument that ``sdfg`` reads."""
+    for name in noise:
+        desc = sdfg.arrays.get(name)
+        if name not in reads or not isinstance(desc, (dace.data.Array, dace.data.Scalar)) or desc.transient:
+            raise ValueError(f"Perturbed array {name!r} is not a read input of SDFG {sdfg.name!r}")
 
 
 def make_call_args(
@@ -201,8 +210,8 @@ def make_call_args(
     Each array is laid out in memory as its descriptor's strides say.
     """
     noise = noise or {}
-    if reads is None:
-        reads, _ = sdfg.read_and_write_sets()
+    read = sdfg.read_and_write_sets()[0] if reads is None else reads
+    check_noise(sdfg, noise, read)
     args: dict[str, Any] = {}
     defaulted: list[str] = []
     for name, desc in sdfg.arrays.items():
@@ -210,7 +219,7 @@ def make_call_args(
             continue
         shape = materialize_shape(desc.shape, experiment.symbols)
         np_dtype = desc.dtype.as_numpy_dtype()
-        if name in reads:
+        if name in read:
             spec = experiment.inputs.get(name)
             if spec is None:
                 defaulted.append(name)
@@ -230,6 +239,9 @@ def make_call_args(
         )
     args.update(experiment.symbols)
     args.update(experiment.scalar_args)
+    for name in noise:
+        if name in experiment.scalar_args:
+            args[name] = noise[name].apply(args[name], rng)
     return args
 
 

@@ -11,7 +11,7 @@ from dace.libraries.standard.nodes import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdfg_utils
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.dataflow import MapFusion
 
 import fp_arena
@@ -1753,9 +1753,9 @@ def test_narrowing_write_survives_gpu_vectorization() -> None:
     sdfg.validate()
 
 
-def _half_ternary_sdfg() -> dace.SDFG:
-    """``y = x if x > 0 else 0.5`` with x retyped to half: a half arm beside a double literal."""
-    sdfg = dace.SDFG("half_ternary")
+def _ternary_sdfg(dtype: dace.typeclass = dace.float16) -> dace.SDFG:
+    """``y = x if x > 0 else 0.5`` with x retyped to ``dtype``, beside a double literal."""
+    sdfg = dace.SDFG(f"ternary_{dtype.to_string()}")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [8], dace.float64)
     sdfg.add_state().add_mapped_tasklet(
@@ -1766,13 +1766,13 @@ def _half_ternary_sdfg() -> dace.SDFG:
         {"y": dace.Memlet("B[i]")},
         external_edges=True,
     )
-    change_and_propagate_fp_types(sdfg, {"A": dace.float16, "B": dace.float16})
+    change_and_propagate_fp_types(sdfg, {"A": dtype, "B": dtype})
     return sdfg
 
 
 def test_half_ternary_arms_are_cast() -> None:
     """``k ? half : double`` is ambiguous in CUDA, so both arms are cast to their common type."""
-    sdfg = _half_ternary_sdfg()
+    sdfg = _ternary_sdfg()
     body = next(
         n
         for s in sdfg.states()
@@ -1783,9 +1783,41 @@ def test_half_ternary_arms_are_cast() -> None:
     assert "dace.float64(0.5)" in body.code.as_string, body.code.as_string
 
 
+@pytest.mark.parametrize("dtype", [dace.float16sr, dace.float32sr, dace.float64sr])
+def test_a_conditional_with_a_stochastic_arm_compiles(dtype: dace.typeclass) -> None:
+    """Reproducer (never remove): the other arm stayed a double, and C++ found the conditional ambiguous."""
+    _ternary_sdfg(dtype).compile()
+
+
+@pytest.mark.parametrize(
+    "code, dtype, inputs, expected",
+    [
+        ("t = n\no = t if _a > 0 else 0.0", dace.float32, [1.0, -1.0], [2, 0]),
+        ("o = int(_a) * 3 if _a > 1.0 else 0", dace.float16sr, [1001.0, 0.0], [3003, 0]),
+    ],
+)
+def test_a_conditional_keeps_arms_that_are_not_stochastic(
+    code: str, dtype: dace.typeclass, inputs: list[float], expected: list[int]
+) -> None:
+    """Reproducer (never remove): a local without a type crashed the pass, and an integer arm was rounded to the
+    stochastic type that it reads."""
+    sdfg = dace.SDFG("conditional_arms")
+    sdfg.add_array("A", [2], dace.float64)
+    sdfg.add_array("O", [2], dace.int64)
+    sdfg.add_symbol("n", dace.int32)
+    memlets = {"_a": dace.Memlet("A[i]")}, code, {"o": dace.Memlet("O[i]")}
+    sdfg.add_state().add_mapped_tasklet("t", {"i": "0:2"}, *memlets, external_edges=True)
+    change_and_propagate_fp_types(sdfg, {"A": dtype})
+    result = np.zeros(2, np.int64)
+
+    sdfg(A=np.array(inputs), O=result, n=2)
+
+    np.testing.assert_array_equal(result, expected)
+
+
 @pytest.mark.gpu
 def test_half_ternary_compiles_on_gpu() -> None:
-    sdfg = _half_ternary_sdfg()
+    sdfg = _ternary_sdfg()
     apply_target(sdfg, "gpu", gpu_block_size=(256, 1, 1))
     sdfg.compile()
 
@@ -1934,64 +1966,6 @@ def _product_sdfg(n: int) -> dace.SDFG:
     return sdfg
 
 
-def test_storage_only_computes_at_the_original_type() -> None:
-    """Inputs stored as fp16, product computed and kept in fp64."""
-    n = 64
-    sdfg = _product_sdfg(n)
-    change_and_propagate_fp_types(
-        sdfg, {"A": dace.float16, "B": dace.float16}, storage_only=True
-    )
-    sdfg.validate()
-
-    assert sdfg.arrays["fp_casted_A_float16"].dtype == dace.float16
-    assert sdfg.arrays["T"].dtype == dace.float64
-    assert sdfg.arrays["C"].dtype == dace.float64
-
-    rng = np.random.default_rng(0)
-    A = rng.uniform(1.0, 2.0, n)
-    B = rng.uniform(1.0, 2.0, n)
-    C = np.zeros(n)
-    sdfg(A=A, B=B, C=C)
-    A16 = A.astype(np.float16)
-    B16 = B.astype(np.float16)
-    np.testing.assert_array_equal(C, A16.astype(np.float64) * B16.astype(np.float64))
-    # An fp16 product would round: the check above tells the two apart.
-    assert not np.array_equal(C, (A16 * B16).astype(np.float64))
-
-
-def test_storage_only_rounds_stores() -> None:
-    """A pinned output is rounded on store; the transient feeding it stays fp64."""
-    n = 64
-    sdfg = _product_sdfg(n)
-    change_and_propagate_fp_types(sdfg, {"C": dace.float16}, storage_only=True)
-    sdfg.validate()
-    assert sdfg.arrays["T"].dtype == dace.float64
-
-    rng = np.random.default_rng(1)
-    A = rng.uniform(1.0, 2.0, n)
-    B = rng.uniform(1.0, 2.0, n)
-    C = np.zeros(n)
-    sdfg(A=A, B=B, C=C)
-    np.testing.assert_array_equal(C, (A * B).astype(np.float16).astype(np.float64))
-
-
-def test_storage_only_rejects_library_node_on_retyped_data() -> None:
-    """A Reduce would read the fp16 array in place and sum at fp16."""
-    sdfg = dace.SDFG("storage_only_reduce")
-    sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_scalar("S", dace.float64, transient=True)
-    s = sdfg.add_state("s")
-    reduce_node = s.add_reduce("lambda a, b: a + b", axes=[0], identity=0)
-    # spcl's dace adds no connectors to a Reduce; DaCe extended does.
-    reduce_node.add_in_connector("_in")
-    reduce_node.add_out_connector("_out")
-    s.add_edge(s.add_read("A"), None, reduce_node, "_in", dace.Memlet("A[0:4]"))
-    s.add_edge(reduce_node, "_out", s.add_write("S"), None, dace.Memlet("S"))
-
-    with pytest.raises(NotImplementedError, match="storage_only"):
-        change_and_propagate_fp_types(sdfg, {"A": dace.float16}, storage_only=True)
-
-
 def test_float16sr_widens_with_double() -> None:
     """float16sr joined with fp64 gives float64sr."""
     n = 8
@@ -2094,73 +2068,6 @@ def test_mixed_storage_inputs_compute_in_fp64() -> None:
     assert not np.array_equal(args["D"], fp32_product + args["C"] * 2.0)
 
 
-if __name__ == "__main__":
-    test_transient_intermediate_propagates()
-    test_all_nontransient_interface_preserved()
-    test_mixed_precision_promotes()
-    test_map_passthrough()
-    test_conditional_write_connector_stays_a_pointer()
-    test_conditional_write_survives_retyping()
-    test_reduce_node()
-    test_initial_type_pinned()
-    test_long_chain_convergence()
-    test_unconnected_array_unchanged()
-    test_interface_copy_in_also_for_outputs()
-    test_interface_copies_survive_simplify()
-    test_requires_two_fixpoint_passes()
-    test_three_level_lattice()
-    test_cyclic_dependency_terminates()
-    test_end_to_end_float32_runs()
-    test_default_rules_used_and_not_merged()
-    test_end_to_end_demoted_written_array_runs()
-    test_boundary_cast_inserted_for_fusion()
-    test_constant_type_default_leaves_literals_untouched()
-    test_constant_type_casts_float_literals()
-    test_constant_type_leaves_int_literals()
-    test_constant_type_only_touches_python_tasklets()
-    test_constant_type_end_to_end_float32_precision()
-    test_narrower_constant_type_leaves_what_literals_flow_into()
-    test_literal_only_transient_takes_constant_type()
-    test_literal_only_transient_stays_double_without_constant_type()
-    test_literal_symbols_stay_double_without_constant_type()
-    test_symbols_end_to_end_float32()
-    test_double_symbol_widens_the_tasklet_reading_it()
-    test_nested_symbol_follows_its_mapping()
-    test_interface_symbol_lowered_through_a_copy()
-    test_interface_symbol_stays_double_without_constant_type()
-    test_scalar_input_takes_constant_type()
-    test_explicit_pin_beats_constant_type_for_scalars()
-    test_written_and_unread_scalars_are_not_constants()
-    test_heat3d_no_fp64_in_generated_code()
-    test_end_to_end_demoted_written_array_runs()
-    test_direct_copy_cast_inserted()
-    test_direct_copy_cast_degenerate_dims()
-    test_nested_uniform_pin_no_boundary_casts()
-    test_nested_pin_propagates_through_boundary()
-    test_nested_inout_connector()
-    test_nested_mixed_precision_promotes()
-    test_nested_two_levels()
-    test_nested_constant_type_reaches_inner_tasklets()
-    test_shared_nested_sdfg_rejected()
-    test_narrowing_write_becomes_an_explicit_cast()
-    test_widening_write_also_becomes_an_explicit_cast()
-    test_mixed_operands_are_cast_to_the_join()
-    test_narrowing_write_survives_gpu_vectorization()
-    test_half_ternary_arms_are_cast()
-    test_half_ternary_compiles_on_gpu()
-    test_frontend_views_follow_viewed_array()
-    test_write_through_view_into_pinned_array()
-    test_reinterpreting_view_rejected()
-    test_reference_rejected()
-    test_storage_only_computes_at_the_original_type()
-    test_storage_only_rounds_stores()
-    test_storage_only_rejects_library_node_on_retyped_data()
-    test_float16sr_widens_with_double()
-    test_float16sr_end_to_end()
-    test_mixed_storage_inputs_compute_in_fp64()
-    print("All tests passed.")
-
-
 def _halo_exchange_sdfg() -> dace.SDFG:
     """Pack A into a send buffer, Isend it, Irecv into a receive buffer, unpack into B (ICON's halo pattern)."""
     sdfg = dace.SDFG("halo_exchange")
@@ -2215,3 +2122,264 @@ def test_receive_buffer_takes_the_type_of_the_matching_send() -> None:
     assert sdfg.arrays["send_buf"].dtype == dace.float32
     assert sdfg.arrays["recv_buf"].dtype == dace.float32
 
+
+# 1 + 2^-11 + 2^-40: float rounding drops the last bit and leaves a tie, so going through float gives 1.0.
+_TWICE_ROUNDED = 1 + 2**-11 + 2**-40
+
+
+def _mapped_scalar_copies(name: str, body: str, sum_into_s: bool) -> dace.SDFG:
+    """A -> MapEntry -> t -> tasklet -> u -> MapExit -> B, or -> S[0] with a Sum."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4], dace.float64)
+    out = "S" if sum_into_s else "B"
+    sdfg.add_array(out, [1 if sum_into_s else 4], dace.float64)
+    for scalar in ("t", "u"):
+        sdfg.add_scalar(scalar, dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:4"})
+    t, u = state.add_access("t"), state.add_access("u")
+    tasklet = state.add_tasklet("t", {"a"}, {"b"}, body)
+    state.add_memlet_path(state.add_read("A"), entry, t, memlet=dace.Memlet("A[i]"))
+    state.add_edge(t, None, tasklet, "a", dace.Memlet("t[0]"))
+    state.add_edge(tasklet, "b", u, None, dace.Memlet("u[0]"))
+    write = dace.Memlet("S[0]", wcr="lambda x, y: x + y") if sum_into_s else dace.Memlet("B[i]")
+    state.add_memlet_path(u, exit_, state.add_write(out), memlet=write)
+    return sdfg
+
+
+def test_cast_at_a_map_exit_keeps_the_write_conflict_resolution() -> None:
+    """Reproducer (never remove): the cast between scalar u and S dropped the Sum, so S held one element."""
+    sdfg = _mapped_scalar_copies("map_exit_wcr", "b = a", sum_into_s=True)
+    change_and_propagate_fp_types(sdfg, {"u": dace.float32, "S": dace.float64})
+    sdfg.validate()
+    S = np.zeros(1)
+    sdfg(A=np.arange(1.0, 5.0), S=S)
+    assert S[0] == 10.0
+
+
+def test_pin_propagates_through_copies_at_map_boundaries() -> None:
+    """Reproducer (never remove): t (fed by a MapEntry) and B (fed by u -> MapExit) counted as sources
+    and stayed float64."""
+    sdfg = _mapped_scalar_copies("map_boundary_copies", "b = a * a", sum_into_s=False)
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    sdfg.validate()
+    for name in ("t", "u", "fp_casted_B_float32"):
+        assert sdfg.arrays[name].dtype == dace.float32, name
+    assert sdfg.arrays["B"].dtype == dace.float64, "the interface keeps its type"
+    A, B = np.array([1.1, 2.0, 3.0, 4.0]), np.zeros(4)
+    sdfg(A=A, B=B)
+    np.testing.assert_array_equal(B, (A.astype(np.float32) ** 2).astype(np.float64))
+
+
+@pytest.mark.parametrize("param", ["i", "_i0"])
+def test_cast_of_a_row_copied_inside_a_map_is_elementwise(param: str) -> None:
+    """Reproducer (never remove): the copy A[i, 0:4] -> row got one scalar cast, so B held garbage. Its
+    elementwise map over ``_i0`` then captured an outer ``_i0``."""
+    sdfg = dace.SDFG("row_copy_in_map")
+    sdfg.add_array("A", [3, 4], dace.float64)
+    sdfg.add_array("B", [3, 4], dace.float64)
+    sdfg.add_transient("row", [4], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {param: "0:3"})
+    row = state.add_access("row")
+    state.add_memlet_path(state.add_read("A"), entry, row, memlet=dace.Memlet(f"A[{param}, 0:4]"))
+    state.add_memlet_path(row, exit_, state.add_write("B"), memlet=dace.Memlet(f"B[{param}, 0:4]"))
+    change_and_propagate_fp_types(
+        sdfg, {"A": dace.float64, "row": dace.float32, "B": dace.float64}
+    )
+    sdfg.validate()
+    A, B = np.arange(12.0).reshape(3, 4) * 1.1, np.zeros((3, 4))
+    sdfg(A=A, B=B)
+    np.testing.assert_array_equal(B, A.astype(np.float32).astype(np.float64))
+
+
+def test_conditional_accumulation_adds_only_the_values_written() -> None:
+    """Reproducer (never remove): the cast after a dynamic Sum write also ran when the condition was
+    false and added an uninitialized or stale value."""
+    sdfg = dace.SDFG("conditional_sum")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("S", [1], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "t",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]")},
+        "if a > 2.0:\n    b = a",
+        {"b": dace.Memlet("S[0]", wcr="lambda x, y: x + y", dynamic=True)},
+        external_edges=True,
+    )
+    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "S": dace.float32})
+    S = np.zeros(1)
+    sdfg(A=np.array([5.0, 1.0, 1.0, 6.0]), S=S)
+    assert S[0] == 11.0
+
+
+def test_double_to_half_cast_rounds_once() -> None:
+    """Reproducer (never remove): ``dace.float16(_in)`` rounded double -> float -> half and stored 1.0."""
+    sdfg = _doubling_maps(["A", "B"])
+    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "B": dace.float16})
+    B = np.zeros(8)
+    sdfg(A=np.full(8, _TWICE_ROUNDED / 2), B=B)
+    np.testing.assert_array_equal(B, np.float64(np.float16(_TWICE_ROUNDED)))
+
+
+def test_half_literal_rounds_once() -> None:
+    """Reproducer (never remove): the literal in ``dace.float16(<literal>)`` was rounded to float first."""
+    sdfg = _literal_flow_sdfg(f"y = {_TWICE_ROUNDED!r}", with_input=False)
+    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float16)
+    literals = [
+        n.code.as_string
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.Tasklet) and "1.0009765625)" in n.code.as_string
+    ]
+    assert literals, "the literal has to sit on the half grid already"
+
+
+@pytest.mark.gpu
+def test_double_to_half_cast_rounds_once_on_gpu() -> None:
+    """Reproducer (never remove): ``dace::half`` does not exist in CUDA code, so the cast did not compile."""
+    sdfg = _doubling_maps(["A", "B", "C"], n=512)
+    change_and_propagate_fp_types(sdfg, {"B": dace.float16})
+    apply_target(sdfg, "gpu", gpu_block_size=(256, 1, 1))
+    C = np.zeros(512)
+    sdfg(A=np.full(512, _TWICE_ROUNDED / 2), C=C)
+    np.testing.assert_array_equal(C, 2 * np.float64(np.float16(_TWICE_ROUNDED)))
+
+
+def _increment(state: dace.SDFGState) -> None:
+    """``A[0] += 1`` in ``state``."""
+    t = state.add_tasklet("t", {"x"}, {"y"}, "y = x + 1.0")
+    state.add_edge(state.add_read("A"), None, t, "x", dace.Memlet("A[0]"))
+    state.add_edge(t, "y", state.add_write("A"), None, dace.Memlet("A[0]"))
+
+
+def _increment_sdfg(name: str) -> tuple[dace.SDFG, dace.SDFGState]:
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_symbol("i", dace.int32)
+    body = sdfg.add_state("body", is_start_block=True)
+    _increment(body)
+    return sdfg, body
+
+
+@pytest.mark.parametrize("exit_edge", [True, False])
+def test_interface_copies_run_once_around_a_loop(exit_edge: bool) -> None:
+    """Reproducer (never remove): a loop back to the start state copied the argument in again, and a
+    program that ends because no condition holds never copied it out."""
+    sdfg, body = _increment_sdfg("loop_from_the_start")
+    latch = sdfg.add_state("latch")
+    sdfg.add_edge(body, latch, dace.InterstateEdge(assignments={"i": "i + 1"}))
+    sdfg.add_edge(latch, body, dace.InterstateEdge("i < 3"))
+    if exit_edge:
+        sdfg.add_edge(latch, sdfg.add_state("end"), dace.InterstateEdge("i >= 3"))
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    # One edge into the exit state is added, and only where the conditions do not cover every case
+    assert sdfg.out_degree(latch) == 2
+    A = np.zeros(1)
+    sdfg(A=A, i=0)
+    assert A[0] == 3.0
+
+
+def test_interface_symbols_are_lowered_once_before_a_loop() -> None:
+    """Reproducer (never remove): a loop back to the start state reset the lowered symbol to its argument."""
+    sdfg = dace.SDFG("symbol_loop")
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("x", dace.float64)
+    sdfg.add_symbol("i", dace.int32)
+    body, end = sdfg.add_state("body", is_start_block=True), sdfg.add_state("end")
+    sdfg.add_edge(body, body, dace.InterstateEdge("i < 3", {"x": "x + 1.0", "i": "i + 1"}))
+    sdfg.add_edge(body, end, dace.InterstateEdge("i >= 3"))
+    t = end.add_tasklet("t", {}, {"y"}, "y = x")
+    end.add_edge(t, "y", end.add_write("B"), None, dace.Memlet("B[0]"))
+    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
+    B = np.zeros(1)
+    sdfg(B=B, x=1.0, i=0)
+    assert B[0] == 4.0
+
+
+@pytest.mark.parametrize("k", [0, 1])
+def test_outputs_are_copied_out_before_a_return(k: int) -> None:
+    """Reproducer (never remove): a program left through a ReturnBlock never wrote its outputs back."""
+    sdfg, body = _increment_sdfg("early_return")
+    sdfg.add_symbol("k", dace.int32)
+    choice = ConditionalBlock("choice")
+    sdfg.add_node(choice)
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    branch.add_node(ReturnBlock("leave"), is_start_block=True)
+    choice.add_branch(CodeBlock("k > 0"), branch)
+    sdfg.add_edge(body, choice, dace.InterstateEdge())
+    last = sdfg.add_state("last")
+    _increment(last)
+    sdfg.add_edge(choice, last, dace.InterstateEdge())
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32})
+    A = np.zeros(1)
+    sdfg(A=A, k=k, i=0)
+    assert A[0] == 2.0 - k
+
+
+def test_states_of_an_unstructured_loop_are_lowered() -> None:
+    """Reproducer (never remove): the topological order skipped a block whose back-edge source was unvisited,
+    so its tasklets computed at the storage type."""
+    sdfg = dace.SDFG("unstructured_loop")
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_symbol("i", dace.int32)
+    init, body, latch, end = (sdfg.add_state(name) for name in ("init", "body", "latch", "end"))
+    t = body.add_tasklet("t", {"x"}, {"y"}, "y = x * x")
+    body.add_edge(body.add_read("A"), None, t, "x", dace.Memlet("A[0]"))
+    body.add_edge(t, "y", body.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.add_edge(init, body, dace.InterstateEdge())
+    sdfg.add_edge(body, latch, dace.InterstateEdge(assignments={"i": "i + 1"}))
+    sdfg.add_edge(latch, body, dace.InterstateEdge("i < 3"))
+    sdfg.add_edge(latch, end, dace.InterstateEdge("i >= 3"))
+    change_and_propagate_fp_types(sdfg, {"A": dace.float32}, storage_only=True)
+    B = np.zeros(1)
+    sdfg(A=np.array([1 + 1e-4]), B=B, i=0)
+    assert B[0] == float(np.float32(1 + 1e-4)) ** 2
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_half_symbol_rounds_once(nested: bool) -> None:
+    """Reproducer (never remove): ``float16(<double>)`` on an interstate edge, or in the symbol mapping of a
+    nested SDFG, went through float."""
+    value = repr(_TWICE_ROUNDED)
+    if nested:
+        sdfg = _nested_symbol_sdfg(value)
+    else:
+        sdfg = dace.SDFG("half_symbol")
+        sdfg.add_array("B", [1], dace.float64)
+        first, second = sdfg.add_state(), sdfg.add_state()
+        sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"c": value}))
+        t = second.add_tasklet("t", {}, {"y"}, "y = c")
+        second.add_edge(t, "y", second.add_write("B"), None, dace.Memlet("B[0]"))
+    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float16)
+    B = np.zeros(1)
+    sdfg(B=B, **({"A": np.ones(1), "alpha": 1.0} if nested else {}))
+    assert B[0] == np.float16(_TWICE_ROUNDED)
+
+
+@pytest.mark.parametrize("store", ["conditional", "augmented", "pointer"])
+def test_half_store_of_a_tasklet_that_keeps_its_connector_rounds_once(store: str) -> None:
+    """Reproducer (never remove): a conditional write and a write through a pointer get no cast tasklet, and
+    their assignment converted double -> float -> half."""
+    sdfg = dace.SDFG(f"half_store_{store}")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state()
+    if store == "conditional":
+        state.add_mapped_tasklet(
+            "t",
+            {"i": "0:4"},
+            {"a": dace.Memlet("A[i]")},
+            "if a > 0.0:\n    b = 2.0 * a",
+            {"b": dace.Memlet("B[i]", dynamic=True)},
+            external_edges=True,
+        )
+    else:
+        code = "b[0] = 0.0\nb[0] += 2.0 * a[0]" if store == "augmented" else "b[0] = 2.0 * a[0]"
+        t = state.add_tasklet("t", {"a"}, {"b"}, code)
+        state.add_edge(state.add_read("A"), None, t, "a", dace.Memlet("A[0:4]"))
+        state.add_edge(t, "b", state.add_write("B"), None, dace.Memlet("B[0:4]"))
+    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "B": dace.float16})
+    B = np.zeros(4)
+    sdfg(A=np.array([_TWICE_ROUNDED / 2, -1.0, -1.0, -1.0]), B=B)
+    np.testing.assert_array_equal(B, [np.float16(_TWICE_ROUNDED), 0, 0, 0])

@@ -24,8 +24,6 @@ CLOUDSC_SPECIES: dict[str, int] = {
 REFERENCE_KLEV: int = 137
 REFERENCE_KLON: int = 100
 
-_DATA_DIR = Path(__file__).resolve().parent
-
 #: YDTHF constant names in ``input.h5``; every other bare name is YDCST.
 _YDTHF_NAMES: frozenset[str] = frozenset(
     {
@@ -52,11 +50,11 @@ _YDTHF_NAMES: frozenset[str] = frozenset(
 )
 
 
-@lru_cache(maxsize=2)
-def _load(kind: str) -> dict[str, np.ndarray]:
-    """``corpus/cloudsc/{kind}.h5`` as ``{lowercase name: array}``, booleans widened to int32."""
+@lru_cache(maxsize=1)
+def _load() -> dict[str, np.ndarray]:
+    """``corpus/cloudsc/input.h5`` as ``{lowercase name: array}``, booleans widened to int32."""
     state: dict[str, np.ndarray] = {}
-    with h5py.File(_DATA_DIR / f"{kind}.h5", "r") as handle:
+    with h5py.File(Path(__file__).resolve().parent / "input.h5", "r") as handle:
         for name, dataset in handle.items():
             values = np.asarray(dataset[...])
             if values.dtype == np.bool_:
@@ -69,7 +67,7 @@ def _load(kind: str) -> dict[str, np.ndarray]:
 def _constants() -> dict[str, float | int]:
     """Every length-1 dataset of ``input.h5`` under its kernel argument name."""
     constants: dict[str, float | int] = {}
-    for name, values in _load("input").items():
+    for name, values in _load().items():
         if values.size != 1 or name in ("klev", "klon", "kfldx"):
             continue
         if not (name.startswith(("yrecldp_", "yrephli_")) or name == "ptsphy"):
@@ -160,7 +158,7 @@ class _ReplicatedGenerator:
 
 def reference_input_distributions(sdfg: Any, klon: int) -> dict[str, Any]:
     """A ``(shape, rng) -> ndarray`` generator for every non-transient array of ``sdfg``."""
-    state = _load("input")
+    state = _load()
     distributions: dict[str, Any] = {}
     for name, desc in sdfg.arrays.items():
         if desc.transient or not isinstance(desc, dace.data.Array):
@@ -170,8 +168,3 @@ def reference_input_distributions(sdfg: Any, klon: int) -> dict[str, Any]:
             _ZerosGenerator() if source is None else _ReplicatedGenerator(source, klon)
         )
     return distributions
-
-
-def reference_outputs() -> dict[str, np.ndarray]:
-    """The dwarf's expected outputs (``reference.h5``) at ``klon = 100``."""
-    return dict(_load("reference"))

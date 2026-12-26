@@ -19,6 +19,7 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 
 from fp_arena import flavour
+from fp_arena.blocked import POLICIES, BlockedFormat
 from fp_arena.blocked_nodes import (
     add_blocked_decode,
     add_blocked_encode,
@@ -35,17 +36,16 @@ from fp_arena.blocked_nodes import (
     symbolic_dimensions_match,
     symbolic_expressions_match,
     tile_fit_lines,
+    tiles_are_contiguous,
     unify_floor,
 )
 from fp_arena.dtypes import BlockedFloat, blocked_float
+from fp_arena.transformations.boundary_states import add_entry_state, add_exit_states, add_state_ahead
 from fp_arena.transformations.change_and_propagate_fp_types import (
     _add_fusion_barrier,
     _apply_connector_types,
-    _connector_type,
-    _states_in_order,
 )
 
-POLICIES = ("linear", "power_of_two")
 #: The most threads a CUDA or HIP thread block holds.
 GPU_BLOCK_THREADS = 1024
 NATIVE_DTYPES = {"float32": dace.float32, "float64": dace.float64}
@@ -53,8 +53,6 @@ STATUS_NAMES = {
     1: "out_of_range",
     2: "non_finite",
     3: "invalid_scale",
-    4: "invalid_shape",
-    5: "invalid_index",
 }
 METADATA_FIELDS = {
     "scales",
@@ -132,10 +130,6 @@ class BlockedLoweringResult:
     sdfg: dace.SDFG
     arrays: dict[str, LoweredBlockedArray]
 
-    @property
-    def status_arrays(self) -> dict[str, str]:
-        return {source: binding.status for source, binding in self.arrays.items()}
-
 
 @dataclass(frozen=True)
 class BlockedRescaleResult:
@@ -180,23 +174,20 @@ def validate_metadata_record(
             raise BlockedLoweringError(f"blocked metadata {field} must contain rank strings")
         if any(not isinstance(dimension, str) or not dimension for dimension in result[field]):
             raise BlockedLoweringError(f"blocked metadata {field} entries must be nonempty strings")
-    if not isinstance(result["tile"], list) or len(result["tile"]) != 3:
+    if not isinstance(result["tile"], list):
         raise BlockedLoweringError("blocked metadata tile must be [X, Y, Z]")
-    if any(isinstance(extent, bool) or not isinstance(extent, int) for extent in result["tile"]):
-        raise BlockedLoweringError("blocked metadata tile extents must be integers")
-    x, y, z = result["tile"]
-    rank_relative = (rank == 1 and (y != 1 or z != 1)) or (rank == 2 and z != 1)
-    if not x >= y >= z > 0 or rank_relative:
-        raise BlockedLoweringError("blocked metadata has invalid rank-relative tile extents")
+    # BlockedFormat also takes NumPy's aliases of a dtype, which a record must not hold
     if result["data_dtype"] != "int8":
         raise BlockedLoweringError("blocked metadata currently supports only int8 data")
     if result["scale_dtype"] not in NATIVE_DTYPES or result["compute_dtype"] not in NATIVE_DTYPES:
         raise BlockedLoweringError("blocked metadata scale/compute dtypes must be float32 or float64")
-    if result["scale_policy"] not in POLICIES:
-        raise BlockedLoweringError("blocked metadata scale_policy must be linear or power_of_two")
-    for extent, tile_extent, grid in zip(
-        result["logical_shape"], logical_tile(result["tile"], rank), result["block_grid"]
-    ):
+    try:
+        tile = BlockedFormat(
+            result["data_dtype"], result["scale_dtype"], tuple(result["tile"]), result["scale_policy"]
+        ).logical_tile(rank)
+    except (TypeError, ValueError) as error:
+        raise BlockedLoweringError(f"blocked metadata: {error}") from error
+    for extent, tile_extent, grid in zip(result["logical_shape"], tile, result["block_grid"]):
         expected = pystr_to_symbolic(f"int_ceil({extent}, {tile_extent})")
         if not symbolic_expressions_match(grid, expected):
             raise BlockedLoweringError(f"blocked metadata block_grid {grid!r} is not ceil({extent}/{tile_extent})")
@@ -279,6 +270,8 @@ def validate_binding(sdfg: dace.SDFG, binding: BlockedBinding) -> None:
         raise BlockedLoweringError("working values/scales must be transient arrays")
     if not isinstance(values, dace.data.Array) or isinstance(values, dace.data.View):
         raise BlockedLoweringError("working values must be an ordinary array, not a view")
+    if not tiles_are_contiguous(values, record["rank"]):
+        raise BlockedLoweringError(f"the tile dimensions of {binding.values!r} must be C-contiguous")
     original = binding.original_descriptor
     if not isinstance(original, dace.data.Array) or isinstance(original, dace.data.View):
         raise BlockedLoweringError("original descriptor must be an ordinary native array")
@@ -321,7 +314,7 @@ def validate_scalar_memlet(edge: Any, binding: BlockedBinding) -> tuple[str, ...
 
 def check_view_aliases(sdfg: dace.SDFG, bindings: Mapping[str, BlockedBinding]) -> None:
     selected = set(bindings) | {binding.scales for binding in bindings.values()}
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         for access in state.data_nodes():
             if access.data not in sdfg.arrays or not isinstance(sdfg.arrays[access.data], dace.data.View):
                 continue
@@ -337,17 +330,23 @@ def collect_access_plans(
 ) -> list[AccessPlan]:
     check_view_aliases(sdfg, bindings)
     scales_names = {binding.scales for binding in bindings.values()}
+    selected = scales_names | set(bindings)
     for name in bindings:
         for expression in control_flow_strings(sdfg):
             if re.search(rf"\b{re.escape(name)}\b", expression):
                 raise BlockedLoweringError(f"control-flow read of blocked array {name!r} requires an explicit decode")
     plans = []
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         scopes = state.scope_dict()
         for edge in state.edges():
             data = edge.data
             if data is None or data.is_empty() or data.data is None:
                 continue
+            # A copy may name its other end, on one edge or across a map
+            path = state.memlet_path(edge)
+            for end in (path[0].src, path[-1].dst):
+                if isinstance(end, nodes.AccessNode) and end.data in selected and end.data != data.data:
+                    raise BlockedLoweringError(f"direct copies of blocked array {end.data!r} are not supported")
             binding = bindings.get(data.data)
             if binding is None:
                 if data.data in scales_names:
@@ -466,8 +465,6 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
         decode_code(dtype),
         language=dace.Language.CPP,
     )
-    codec.in_connectors.update({"_data": dace.int8, "_scale": scale_type})
-    codec.out_connectors["_decoded"] = compute_type
     source, source_connector = edge.src, edge.src_conn
     destination_connector = edge.dst_conn
     original_memlet = dace.Memlet.from_memlet(edge.data)
@@ -863,22 +860,6 @@ def lower_tile_store(sdfg: dace.SDFG, writes: list[AccessPlan], statuses: Mappin
     route_outputs(sdfg, scope, first.exit_node, lane_exit)
 
 
-def refresh_boundaries(sdfg: dace.SDFG, bindings: Mapping[str, BlockedBinding]) -> None:
-    for state in _states_in_order(sdfg):
-        for edge in state.edges():
-            if edge.data is None or edge.data.data not in bindings:
-                continue
-            dtype = sdfg.arrays[edge.data.data].dtype
-            if isinstance(edge.dst, (nodes.MapEntry, nodes.Tasklet)) and edge.dst_conn in edge.dst.in_connectors:
-                edge.dst.in_connectors[edge.dst_conn] = _connector_type(
-                    edge.dst, sdfg.arrays[edge.data.data], edge.data, dtype, output=False
-                )
-            if isinstance(edge.src, (nodes.MapExit, nodes.Tasklet)) and edge.src_conn in edge.src.out_connectors:
-                edge.src.out_connectors[edge.src_conn] = _connector_type(
-                    edge.src, sdfg.arrays[edge.data.data], edge.data, dtype, output=True
-                )
-
-
 def add_output_decoder(sdfg: dace.SDFG, state: dace.SDFGState, binding: BlockedBinding) -> None:
     node = add_blocked_decode(
         state, binding.dtype, binding.values, binding.scales, binding.source, f"blocked_output_decode_{binding.source}"
@@ -965,19 +946,14 @@ def lower_blocked_storage(
             stores.setdefault(plan.entry, []).append(plan)
     for writes in stores.values():
         lower_tile_store(working, writes, statuses, gpu)
-    refresh_boundaries(working, normalized)
 
-    original_start = working.start_block
-    entry_state = working.add_state_before(original_start, label="blocked_encode_inputs", is_start_block=True)
+    entry_state = add_entry_state(working, "blocked_encode_inputs")
     _add_fusion_barrier(entry_state)
     for binding in normalized.values():
         add_input_encoder(working, entry_state, binding, statuses[binding.values])
 
-    for sink in list(working.sink_nodes()):
-        outputs = [binding for binding in normalized.values() if binding.values in written_values]
-        if not outputs:
-            continue
-        exit_state = working.add_state_after(sink, label=f"blocked_decode_outputs_{sink.label}")
+    outputs = [binding for binding in normalized.values() if binding.values in written_values]
+    for exit_state in add_exit_states(working, "blocked_decode_outputs") if outputs else ():
         _add_fusion_barrier(exit_state)
         for binding in outputs:
             add_output_decoder(working, exit_state, binding)
@@ -1018,7 +994,7 @@ def add_rescale_map(
 def output_decode_states(sdfg: dace.SDFG, source: str) -> list[dace.SDFGState]:
     expected = f"blocked_output_decode_{source}"
     result = []
-    for state in _states_in_order(sdfg):
+    for state in sdfg.states():
         if any(isinstance(node, nodes.Tasklet) and node.label == expected for node in state.nodes()):
             result.append(state)
     return result
@@ -1065,7 +1041,7 @@ def rescale_blocked_array(
         find_new_name=True,
     )
     for destination in destinations:
-        rescale_state = working.add_state_before(destination, label=f"blocked_rescale_{values_name}")
+        rescale_state = add_state_ahead(destination, f"blocked_rescale_{values_name}")
         _add_fusion_barrier(rescale_state)
         add_rescale_map(working, rescale_state, values_name, record, status_name, new_scales, policy)
     updated = copy.deepcopy(record)

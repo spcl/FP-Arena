@@ -10,6 +10,7 @@ experiments stay comparable with their baseline. ``import fp_arena`` installs
 both automatically for exactly those SDFGs; every other SDFG builds unchanged.
 """
 
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -32,6 +33,8 @@ from fp_arena.environments import (
 # Fast-math flags of the GCC, NVHPC, nvcc and MSVC defaults.
 FAST_MATH_FLAGS = (
     "-ffast-math",
+    "-funsafe-math-optimizations",
+    "-fassociative-math",
     "-ffinite-math-only",
     "-freciprocal-math",
     "-fno-signed-zeros",
@@ -45,11 +48,12 @@ COMPILER_ARG_PATHS = (
     ("compiler", "cuda", "hip_args"),
 )
 
-# Each environment with the C-type substrings that need it.
+# Each environment with the substrings of C types and tasklet code that need it. A name matches both its C++ and its
+# Python spelling (``fp_arena::float32sr``, ``dace.float32sr``).
 ENVIRONMENTS = (
-    (FPArenaSR, ("fp_arena::float16sr", "fp_arena::float32sr", "fp_arena::float64sr")),
-    (MPFR, ("dace::mpfr",)),
-    (FPArenaStorage, ("fp_arena::storage_float",)),
+    (FPArenaSR, ("float16sr", "float32sr", "float64sr")),
+    (MPFR, ("mpfr",)),
+    (FPArenaStorage, ("storage_float", "sfloat_")),
     # The C++ namespace, and the Python spellings of the codec calls (``blocked_decode(`` ...)
     (FPArenaBlocked, ("fp_arena::blocked::", *(f"{name}(" for name in BLOCKED_CALLS))),
 )
@@ -105,12 +109,17 @@ def attach_environments(sdfg: dace.SDFG) -> dace.SDFG:
             for node in state.nodes():
                 if isinstance(node, nodes.CodeNode):
                     node.environments = frozenset(node.environments) | envs
+    precisions = {p for s in type_strings(sdfg) for p in re.findall(r"dace::mpfr<(\d+)>", s)}
+    declared = sdfg.global_code["frame"].as_string if "frame" in sdfg.global_code else ""
+    for line in sorted(f"FP_ARENA_MPFR_REDUCTIONS({p})\n" for p in precisions):
+        if line not in declared:
+            sdfg.append_global_code(line)
     return sdfg
 
 
 def strip_fast_math(args: str) -> str:
-    """:returns: ``args`` without fast-math flags."""
-    return " ".join(tok for tok in args.split() if tok not in FAST_MATH_FLAGS)
+    """:returns: ``args`` without fast-math flags. ``-Ofast`` is ``-O3`` with them."""
+    return " ".join("-O3" if tok == "-Ofast" else tok for tok in args.split() if tok not in FAST_MATH_FLAGS)
 
 
 def disable_fast_math() -> bool:

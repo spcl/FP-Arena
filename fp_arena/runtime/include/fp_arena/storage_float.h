@@ -138,7 +138,6 @@ struct storage_float {
     }
 
     FP_ARENA_HD double to_double() const { return decode<double>(bits); }
-    FP_ARENA_HD compute_type to_compute() const { return decode<compute_type>(bits); }
 
     static FP_ARENA_HD constexpr storage_float from_bits(storage_type b) {
         return storage_float(detail::from_bits_tag{}, b);

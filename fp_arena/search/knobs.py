@@ -18,7 +18,7 @@ from fp_arena.search.config import (
 from fp_arena.search.retarget import (
     apply_precision,
     fresh_sdfg,
-    scalar_temporaries,
+    scalar_classes,
 )
 from fp_arena.storage import StorageFormat
 from fp_arena.transformations.change_and_propagate_fp_types import (
@@ -71,6 +71,11 @@ class Knob(BaseModel):
 class KnobSelection(BaseModel):
     """
     Which knobs are in scope for the search.
+
+    ``include`` and ``exclude`` name single knobs and go before the scopes.
+    ``merge_scalars`` makes one knob of the scalar temporaries that ``include``
+    does not name. That knob cannot leave a temporary out, so naming one in
+    ``exclude`` keeps the others separate.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -164,10 +169,13 @@ def find_knobs(
     Enumerate the search's knobs from ``sdfg``'s propagation structures.
 
     :param sdfg: the program under test.
-    :param selection: restrict to a subset; ``None`` keeps every knob.
+    :param selection: restrict to a subset; ``None`` keeps every knob, the scalar
+        temporaries merged.
     :param ladder: the precision ladder, low precision to high.
     :returns: the knobs, sorted by name. Classes the program never accesses are skipped.
     """
+    if selection is None:
+        selection = KnobSelection(constants=True, overrides=True)
     sdfgs = _collect_sdfgs(sdfg)
     uf = _unify_nested_boundaries(sdfgs)
     _unify_views(sdfgs, uf)
@@ -202,6 +210,11 @@ def find_knobs(
             )
         )
 
+    known = {knob.name for knob in knobs} | {CONSTANTS_KEY, SCALARS_KEY}
+    unknown = (selection.include | selection.exclude) - known
+    if unknown:
+        raise ValueError(f"KnobSelection names {sorted(unknown)}, which are no knobs; known: {sorted(known)}")
+
     if _has_constants(sdfg, sdfgs):
         constants = Knob(
             name=CONSTANTS_KEY,
@@ -211,12 +224,13 @@ def find_knobs(
             domain=tuple(f for f in ladder if not registry.is_storage(f)),
         )
         knobs.append(constants)
-        if selection is None or selection.wants(constants):
-            scalars = set(_constant_scalars(sdfg))
+        if selection.wants(constants):
+            scalars = set(_constant_scalars(sdfg)) - selection.include
             knobs = [k for k in knobs if k.name not in scalars]
 
-    if selection is None or selection.merge_scalars:
-        temporaries = set(scalar_temporaries(sdfg))
+    temporaries = {name for names in scalar_classes(sdfg) for name in names}
+    if selection.merge_scalars and not temporaries & selection.exclude:
+        temporaries -= selection.include
         merged = [k for k in knobs if k.name in temporaries]
         if merged:
             knobs = [k for k in knobs if k.name not in temporaries]
@@ -230,10 +244,7 @@ def find_knobs(
                 )
             )
 
-    knobs.sort(key=lambda k: k.name)
-    if selection is not None:
-        knobs = [k for k in knobs if selection.wants(k)]
-    return knobs
+    return sorted((k for k in knobs if selection.wants(k)), key=lambda k: k.name)
 
 
 # A candidate's identity: its inferred per-array (and per-scalar) typing plus the
@@ -275,7 +286,7 @@ def inferred_precisions(
     if CONSTANTS_KEY in pin_map:
         pinned |= set(_constant_scalars(program))
     if SCALARS_KEY in pin_map:
-        pinned |= set(scalar_temporaries(program))
+        pinned.update(*scalar_classes(program))
     original = precision_typing(program)
     inferred = {name: typing[name] for name in original if name in typing}
     for name, fmt in typing.items():

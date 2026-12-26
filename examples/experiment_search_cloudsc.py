@@ -1,16 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
 Search for the fastest per-array precision assignment for the ECMWF CloudSC
-cloud-microphysics dwarf that stays within budget, using the pruning selection
-*search* (``run_search``).
+cloud-microphysics dwarf within its time-step noise floor (``run_search``). ``--help`` lists the options.
 """
 
 from __future__ import annotations
 
-import argparse
-import os
-
 import dace
+from search_common import knob_scopes, run_stored, search_parser
 
 from fp_arena.corpus.build_cloudsc import build_cloudsc_sdfg
 from fp_arena.corpus.cloudsc.cloudsc_noise_floor import (
@@ -27,10 +24,7 @@ from fp_arena.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gp
 from fp_arena.search import (
     ErrorBudget,
     ExperimentConfig,
-    KnobSelection,
-    ResultStore,
     SelectionSearchConfig,
-    run_search,
 )
 
 KLON = 262144
@@ -38,7 +32,6 @@ KLEV = REFERENCE_KLEV
 
 # Physics step in seconds; None keeps input.h5's ptsphy (3600 s).
 PTSPHY: float | None = None
-
 
 
 def build_experiment(name: str, sdfg: dace.SDFG | None = None) -> ExperimentConfig:
@@ -62,30 +55,7 @@ def build_experiment(name: str, sdfg: dace.SDFG | None = None) -> ExperimentConf
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="cloudsc precision selection search")
-    parser.add_argument(
-        "--knobs",
-        nargs="+",
-        choices=("sources", "overrides", "constants"),
-        default=["sources"],
-        metavar="SCOPE",
-        help="knob scopes to search (space-separated); sources is always included. "
-        "e.g. --knobs overrides constants",
-    )
-    parser.add_argument(
-        "--max-configs",
-        type=int,
-        default=None,
-        help="cap on distinct programs compiled (compute_budget); mainly for the "
-        "'overrides' scope, which exposes many knobs. Default: run to exhaustion.",
-    )
-    parser.add_argument(
-        "--prune-above-feasible",
-        action="store_true",
-        help="skip configs a feasible config lowers at least as far (assumes more "
-        "lowering is never slower); the search then stops at the most-lowered "
-        "feasible configs instead of running to exhaustion.",
-    )
+    parser = search_parser("cloudsc")
     parser.add_argument(
         "--all-outputs",
         action="store_true",
@@ -93,8 +63,7 @@ def main() -> None:
         "its own time-step noise floor, not only the end-of-step state.",
     )
     args = parser.parse_args()
-    scopes = set(args.knobs)
-    tag = "_".join(s for s in ("overrides", "constants") if s in scopes) or "sources"
+    knobs, tag = knob_scopes(args.knobs)
     if args.all_outputs:
         tag += "_all_outputs"
 
@@ -109,20 +78,11 @@ def main() -> None:
         print(f"  noise floor {state:10s} {db:7.2f} dB")
     budget = ErrorBudget(limits={"snr_var": floor}, arrays=list(floor))
 
-    knob_selection = KnobSelection(
-        sources=True,
-        overrides="overrides" in scopes,
-        constants="constants" in scopes,
-    )
-
     cfg = SelectionSearchConfig(
         experiment=experiment,
         budget=budget,
-        knobs=knob_selection,
-        reference="fp64",
-        n_samples=1,
+        knobs=knobs,
         n_warmup=3,
-        n_reps=10,
         objective="kernel",
         compute_budget=args.max_configs,
         prune_above_feasible=args.prune_above_feasible,
@@ -130,13 +90,7 @@ def main() -> None:
         compile_workers=128,
     )
 
-    store = ResultStore(
-        f"cloudsc_search_{tag}-{os.environ.get('SLURM_JOB_ID', 'local')}.db"
-    )
-    try:
-        run_search(cfg, store=store)
-    finally:
-        store.close()
+    run_stored(cfg, f"cloudsc_search_{tag}")
 
 
 if __name__ == "__main__":

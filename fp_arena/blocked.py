@@ -141,10 +141,15 @@ def block_coordinates(logical_shape: object, fmt: BlockedFormat) -> Iterator[tup
         yield coordinate, scale_index
 
 
-def local_coordinate(offset: int, tile: tuple[int, int, int]) -> tuple[int, int, int]:
-    """Convert an X-contiguous tile offset to ``(z, y, x)``."""
-    x_extent, y_extent, _ = tile
-    return offset // (x_extent * y_extent), (offset // x_extent) % y_extent, offset % x_extent
+def block_cells(
+    shape: tuple[int, ...], fmt: BlockedFormat, block: tuple[int, ...]
+) -> Iterator[tuple[int, tuple[int, ...]]]:
+    """Yield the X-contiguous tile offset and the logical index of each valid cell of ``block``."""
+    logical_tile = fmt.logical_tile(len(shape))
+    for offset, local in enumerate(np.ndindex(logical_tile)):
+        logical = tuple(at * tile + within for at, tile, within in zip(block, logical_tile, local))
+        if all(index < extent for index, extent in zip(logical, shape)):
+            yield offset, logical
 
 
 def native_input(array: npt.ArrayLike, compute_dtype: npt.DTypeLike) -> np.ndarray:
@@ -241,13 +246,8 @@ def block_maximum(
     coordinate: tuple[int, ...],
 ) -> Any:
     """Maximum finite magnitude of valid logical cells in one block."""
-    logical_tile = fmt.logical_tile(len(logical_shape))
     maximum = source.dtype.type(0)
-    for offset in range(fmt.volume):
-        local = local_coordinate(offset, fmt.tile)[3 - len(logical_shape) :]
-        logical = tuple(block * tile + within for block, tile, within in zip(coordinate, logical_tile, local))
-        if any(index >= extent for index, extent in zip(logical, logical_shape)):
-            continue
+    for _, logical in block_cells(logical_shape, fmt, coordinate):
         value = source[logical]
         if not np.isfinite(value):
             raise BlockedCodecError("non_finite", f"blocked codec: non-finite source at {logical}")
@@ -265,19 +265,13 @@ def quantize_with_scale(
     compute_dtype = validate_compute_dtype(compute_dtype)
     source = native_input(array, compute_dtype)
     supplied = np.asarray(scales)
-    _, grid = physical_shapes(source.shape, fmt)
+    values_shape, grid = physical_shapes(source.shape, fmt)
     if supplied.dtype != fmt.scale_dtype or supplied.shape != grid:
         raise ValueError(f"blocked codec: scales must have dtype {fmt.scale_dtype} and shape {grid}")
-    values_shape, _ = physical_shapes(source.shape, fmt)
     result = np.zeros(values_shape, dtype=fmt.data_dtype)
-    logical_tile = fmt.logical_tile(source.ndim)
     for coordinate, scale_index in block_coordinates(source.shape, fmt):
         scale = valid_scale(supplied[coordinate], fmt)
-        for offset in range(fmt.volume):
-            local = local_coordinate(offset, fmt.tile)[3 - source.ndim :]
-            logical = tuple(block * tile + within for block, tile, within in zip(coordinate, logical_tile, local))
-            if any(index >= extent for index, extent in zip(logical, source.shape)):
-                continue
+        for offset, logical in block_cells(source.shape, fmt, coordinate):
             result.flat[scale_index * fmt.volume + offset] = encode_scalar(
                 source[logical], scale, fmt, compute_dtype
             )
@@ -316,14 +310,9 @@ def decode(
         raise TypeError("blocked codec: decode expects BlockedArrays")
     compute_dtype = validate_compute_dtype(compute_dtype)
     result = np.empty(blocked.logical_shape, dtype=compute_dtype)
-    logical_tile = blocked.format.logical_tile(len(blocked.logical_shape))
     for coordinate, scale_index in block_coordinates(blocked.logical_shape, blocked.format):
         scale = valid_scale(blocked.scales[coordinate], blocked.format)
-        for offset in range(blocked.format.volume):
-            local = local_coordinate(offset, blocked.format.tile)[3 - len(blocked.logical_shape) :]
-            logical = tuple(block * tile + within for block, tile, within in zip(coordinate, logical_tile, local))
-            if any(index >= extent for index, extent in zip(logical, blocked.logical_shape)):
-                continue
+        for offset, logical in block_cells(blocked.logical_shape, blocked.format, coordinate):
             value = decode_scalar(
                 blocked.values.flat[scale_index * blocked.format.volume + offset], scale, compute_dtype
             )
@@ -344,13 +333,7 @@ def rescale(
     compute_dtype = validate_compute_dtype(compute_dtype)
     native = decode(blocked, compute_dtype)
     fmt = blocked.format
-    if scales is None:
-        _, grid = physical_shapes(blocked.logical_shape, fmt)
-        proposed = np.empty(grid, dtype=fmt.scale_dtype)
-        for coordinate, _ in block_coordinates(blocked.logical_shape, fmt):
-            maximum = block_maximum(native, blocked.logical_shape, fmt, coordinate)
-            proposed[coordinate] = fit_scale(maximum, fmt)
-    else:
+    if scales is not None:
         proposed = np.array(scales, dtype=fmt.scale_dtype, copy=True, order="C")
-    values = quantize_with_scale(native, proposed, fmt, compute_dtype)
-    return BlockedArrays(values, proposed, blocked.logical_shape, fmt)
+        return BlockedArrays(quantize_with_scale(native, proposed, fmt, compute_dtype), proposed, native.shape, fmt)
+    return encode(native, fmt, compute_dtype)

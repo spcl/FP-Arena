@@ -123,12 +123,10 @@ def add_map_write(
     state.add_edge(exit_node, f"OUT_{tag}", access, None, array_memlet(sdfg, name))
 
 
-def native_flat_index(logical_shape: Sequence[str], parameters: list[str]) -> str:
-    terms = []
-    for dimension, parameter in enumerate(parameters):
-        factors = [f"({extent})" for extent in logical_shape[dimension + 1 :]]
-        terms.append("*".join([f"({parameter})", *factors]) if factors else f"({parameter})")
-    return " + ".join(terms)
+def cpp_expression(expression: Any) -> str:
+    """``expression`` as C++: ``str`` prints ``N*N`` as ``N**2``."""
+    printed: str = symbolic.symstr(pystr_to_symbolic(str(expression)), cpp_mode=True)
+    return printed
 
 
 def physical_indices(tile: tuple[int, int, int], parameters: list[str]) -> tuple[list[str], list[str]]:
@@ -155,7 +153,7 @@ def lane_geometry(
     extents = logical_tile(tile, rank)
     lanes = [f"fp_lane_{dimension}" for dimension in range(rank)]
     logical = [f"({blocks[dimension]} * {extents[dimension]} + {lanes[dimension]})" for dimension in range(rank)]
-    valid = " && ".join(f"{logical[dimension]} < {logical_shape[dimension]}" for dimension in range(rank))
+    valid = " && ".join(f"{index} < {cpp_expression(extent)}" for index, extent in zip(logical, logical_shape))
     return lanes, logical, valid
 
 
@@ -276,10 +274,11 @@ def tile_store_code(
     )
 
 
-def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], blocks: list[str]) -> str:
-    """One tile of a checked encode: fit the scale to the tile maximum, commit every lane only if the tile fits."""
+def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], strides: Sequence[Any], blocks: list[str]) -> str:
+    """One tile of a checked encode: fit the scale to the tile maximum, commit every lane only if the tile fits.
+    ``strides`` are those of the native source."""
     _, logical, _ = lane_geometry(dtype.format.tile, logical_shape, blocks)
-    flat = native_flat_index(logical_shape, list(logical))
+    flat = " + ".join(f"{index} * ({cpp_expression(stride)})" for index, stride in zip(logical, strides))
     load = f"fp_value = static_cast<{dtype.compute_ctype}>(_input[{flat}]);"
     return tile_store_code(dtype, logical_shape, blocks, load)
 
@@ -346,7 +345,7 @@ def build_encode_map(
             "_new_scale": dtype.scale_typeclass,
             "_lane_status": lane_type(dtype, dace.int32),
         },
-        encode_code(dtype, logical_shape, parameters),
+        encode_code(dtype, logical_shape, sdfg.arrays[source].strides, parameters),
         language=dace.Language.CPP,
     )
     entry.add_in_connector("IN_fp_input")
@@ -435,6 +434,16 @@ def check_pair(node: nodes.LibraryNode, dtype: BlockedFloat, values: Any, scales
         raise ValueError(f"{name}: values shape {tuple(values.shape)} is not {tuple(expected_values)}")
     if not symbolic_dimensions_match(scales.shape, grid):
         raise ValueError(f"{name}: scales shape {tuple(scales.shape)} is not {grid}")
+
+
+def tiles_are_contiguous(descriptor: dace.data.Array, rank: int) -> bool:
+    """Whether lane ``fp_offset`` of a tile of ``descriptor`` is ``fp_offset`` elements into the tile."""
+    expected: Any = 1
+    for extent, stride in reversed(list(zip(descriptor.shape[-rank:], descriptor.strides[-rank:]))):
+        if extent != 1 and not symbolic_expressions_match(stride, expected):
+            return False
+        expected = expected * extent
+    return True
 
 
 def nested_sdfg(node: nodes.LibraryNode, state: dace.SDFGState, sdfg: dace.SDFG) -> dace.SDFG:
@@ -568,7 +577,7 @@ class BlockedEncode(nodes.LibraryNode):
             raise ValueError(f"BlockedEncode {self.label!r}: _in dtype must be {dtype.compute_typeclass}")
         values = connector_descriptor(self, state, sdfg, "_values")
         check_pair(self, dtype, values, connector_descriptor(self, state, sdfg, "_scales"), source.shape)
-        check_status(self, connector_descriptor(self, state, sdfg, "_status"), values)
+        check_tile_store(self, connector_descriptor(self, state, sdfg, "_status"), values)
 
 
 @library.node
@@ -609,16 +618,22 @@ class BlockedRescale(nodes.LibraryNode):
         values = connector_descriptor(self, state, sdfg, "_values")
         scales = connector_descriptor(self, state, sdfg, "_scales")
         check_pair(self, dtype, values, scales, self.logical_shape)
-        check_status(self, connector_descriptor(self, state, sdfg, "_status"), values)
+        check_tile_store(self, connector_descriptor(self, state, sdfg, "_status"), values)
         if "_proposed" in self.in_connectors:
             proposed = connector_descriptor(self, state, sdfg, "_proposed")
             if proposed.dtype != scales.dtype or not symbolic_dimensions_match(proposed.shape, scales.shape):
                 raise ValueError(f"BlockedRescale {self.label!r}: _proposed must match the scales dtype and shape")
 
 
-def check_status(node: nodes.LibraryNode, status: Any, values: Any) -> None:
+def check_tile_store(node: nodes.LibraryNode, status: Any, values: Any) -> None:
+    """Refuse a status array that does not match ``values``, and tiles the store cannot index as one buffer."""
     if status.dtype != dace.int32 or not symbolic_dimensions_match(status.shape, values.shape):
         raise ValueError(f"{type(node).__name__} {node.label!r}: _status must be int32 with the values shape")
+    for connector, descriptor in (("_values", values), ("_status", status)):
+        if not tiles_are_contiguous(descriptor, len(values.shape) // 2):
+            raise ValueError(
+                f"{type(node).__name__} {node.label!r}: the tile dimensions of {connector} must be C-contiguous"
+            )
 
 
 def add_blocked_decode(

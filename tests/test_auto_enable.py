@@ -11,6 +11,7 @@ import pytest
 from dace.codegen.exceptions import CompilationError
 
 import fp_arena
+from fp_arena.extensions import strip_fast_math
 
 
 def _cast_sdfg_without_enable(n: int) -> dace.SDFG:
@@ -98,3 +99,30 @@ def test_disabling_auto_skips_injection() -> None:
     C = np.zeros(n, np.float32)
     sdfg(A=A, C=C)
     assert np.all(C == np.float32(0.25))
+
+
+@pytest.mark.parametrize("dtype", [fp_arena.float32sr, fp_arena.sfloat_e5m2], ids=str)
+def test_a_type_only_a_python_tasklet_names_gets_its_header(dtype: dace.dtypes.typeclass) -> None:
+    """Reproducer (never remove): only the C++ names were recognized, so ``dace.float32sr(a)`` found no header."""
+    sdfg = dace.SDFG(f"only_in_tasklet_{dtype.typename}")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("C", [4], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "round_trip",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]")},
+        f"c = dace.float64(dace.{dtype.typename}(a))",
+        {"c": dace.Memlet("C[i]")},
+        external_edges=True,
+    )
+    assert fp_arena.needs_precise_math(sdfg) == (dtype is fp_arena.float32sr)
+    A = np.array([1.0, -1.5, 0.0, 2.0])
+    C = np.zeros(4)
+    sdfg(A=A, C=C)
+    np.testing.assert_array_equal(C, A)
+
+
+def test_precise_math_removes_every_flag_that_reassociates() -> None:
+    """Reproducer (never remove): -Ofast and -funsafe-math-optimizations stayed, and stochastic rounding was off."""
+    args = "-O3 -Ofast -funsafe-math-optimizations -fassociative-math -ffast-math -march=native"
+    assert strip_fast_math(args) == "-O3 -O3 -march=native"
