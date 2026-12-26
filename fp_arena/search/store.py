@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
 if TYPE_CHECKING:
@@ -95,6 +96,11 @@ class StoredResult(BaseModel):
     vectorization: dict[str, Any] | None = None
 
 
+def plain_values(values: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``values`` with NumPy scalars, which a run takes too, as the Python scalars of the record."""
+    return {name: v.item() if isinstance(v, np.generic) else v for name, v in (values or {}).items()}
+
+
 class ResultStore:
     """A thin SQLite wrapper for appending and querying experiment results."""
 
@@ -134,8 +140,8 @@ class ResultStore:
                     experiment,
                     datetime.now(timezone.utc).isoformat(),
                     PRECISION_JSON.dump_json(result.precision).decode(),
-                    SYMBOLS_JSON.dump_json(dict(symbols or {})).decode(),
-                    SCALARS_JSON.dump_json(dict(scalars or {})).decode(),
+                    SYMBOLS_JSON.dump_json(plain_values(symbols)).decode(),
+                    SCALARS_JSON.dump_json(plain_values(scalars)).decode(),
                     VECTORIZATION_JSON.dump_json(vectorization_fields(vectorization)).decode(),
                     result.model_dump_json(),
                 ),

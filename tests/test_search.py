@@ -144,6 +144,13 @@ def test_knob_selection_toggles_and_overrides() -> None:
     assert "a" not in excluded
 
 
+@pytest.mark.parametrize("field", ["include", "exclude"])
+def test_knob_selection_refuses_a_name_that_is_no_knob(field: str) -> None:
+    """Reproducer (never remove): a misspelled name selected nothing, silently."""
+    with pytest.raises(ValueError, match="typo"):
+        find_knobs(_SCALED, KnobSelection.model_validate({field: ["a", "typo"]}))
+
+
 @dace.program
 def _scalar_scaled(a: dace.float64[N], c: dace.float64[N], s: dace.float64) -> None:
     for i in dace.map[0:N]:
@@ -535,6 +542,31 @@ def test_search_pins_every_knob(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not alone.cached and not both.cached
     assert alone.errors is not None and both.errors is not None
     assert alone.errors["a"] != both.errors["a"]
+
+
+def test_search_ranks_a_storage_float_by_its_width(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reproducer (never remove): a storage float counted as no bit saved, so it was built last."""
+    built: list[str] = []
+    original = search._compile_task
+
+    def _compile(pin_map: PrecisionMap) -> tuple[str, dict[str, int] | None]:
+        built.append(pin_map["a"])
+        return original(pin_map)
+
+    monkeypatch.setattr(search, "_compile_task", _compile)
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", _InlinePool)
+    run_search(
+        SelectionSearchConfig(
+            experiment=replace(_experiment(_SCALED), storage_only=True),
+            budget=ErrorBudget(limits={"rel_max": 1.0}),
+            ladder=("e5m10", "fp32", "fp64"),
+            n_samples=1,
+            n_warmup=1,
+            n_reps=2,
+            exhaustive=True,
+        )
+    )
+    assert built == ["fp64", "e5m10", "fp32"]
 
 
 # Reproducer (never remove): on spcl's dace, gpu_vectorize was ignored with a warning and the run went on unvectorized.

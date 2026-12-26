@@ -87,6 +87,10 @@ def screen(
     """
     Resolve the budget thresholds and probe every source knob at fp16 and fp32.
     """
+    outputs = _checked_outputs(experiment)
+    unknown = set(budget.arrays or ()) - set(outputs)
+    if unknown:
+        raise ValueError(f"ErrorBudget.arrays names {sorted(unknown)}, which are not checked outputs; known: {outputs}")
     metrics: list[str] = sorted({*budget.limits, *(budget.from_perturbation or {})})
     floor: dict[str, dict[str, float]] = {}
     if budget.from_perturbation:
@@ -97,7 +101,7 @@ def screen(
             store=store,
         )
         floor = noise_floor(base, metrics)
-    arrays = budget.arrays or _checked_outputs(experiment)
+    arrays = budget.arrays or outputs
     limits = resolve_limits(budget, floor, arrays)
     site_limits = resolve_site_limits(limits, max(1, len(source_knobs)))
 

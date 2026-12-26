@@ -73,7 +73,6 @@ def timestep_snr_floor(
     program: dace.SDFG,
     nsub: int = 2,
     dt: float | None = None,
-    target: str = "cpu",
     outputs: bool = False,
 ) -> dict[str, float]:
     """``{name: snr_var in dB}`` between one full step and ``nsub`` substeps."""
@@ -85,7 +84,6 @@ def timestep_snr_floor(
         ),
         scalar_args=reference_scalar_args(program),
         inputs=reference_input_distributions(program, klon=REFERENCE_KLON),
-        target=target,
     )
     reads, _ = program.read_and_write_sets()
     args = make_call_args(

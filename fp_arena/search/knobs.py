@@ -210,6 +210,11 @@ def find_knobs(
             )
         )
 
+    known = {knob.name for knob in knobs} | {CONSTANTS_KEY, SCALARS_KEY}
+    unknown = (selection.include | selection.exclude) - known
+    if unknown:
+        raise ValueError(f"KnobSelection names {sorted(unknown)}, which are no knobs; known: {sorted(known)}")
+
     if _has_constants(sdfg, sdfgs):
         constants = Knob(
             name=CONSTANTS_KEY,

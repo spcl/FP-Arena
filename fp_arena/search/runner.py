@@ -26,7 +26,7 @@ from fp_arena.search.config import (
     PerturbationAnalysisConfig,
     PrecisionMap,
 )
-from fp_arena.search.inputs import make_call_args
+from fp_arena.search.inputs import check_noise, make_call_args
 from fp_arena.search.results import (
     ErrorResult,
     ErrorStats,
@@ -197,9 +197,9 @@ def _finalize(acc: dict[str, float]) -> ErrorStats:
     )
 
 
-def _fmt_pin(pin_map: PrecisionMap) -> str:
-    """Compact one-line summary of a precision point for progress display."""
-    return " ".join(f"{k}={v}" for k, v in pin_map.items())
+def format_pins(precision: PrecisionMap) -> str:
+    """One config's pins, sorted; ``(root)`` for the unmodified program."""
+    return " ".join(f"{k}={v}" for k, v in sorted(precision.items())) or "(root)"
 
 
 def _output_arrays(sdfg: dace.SDFG) -> list[str]:
@@ -218,7 +218,11 @@ def _checked_outputs(
     experiment: ExperimentConfig, sdfg: dace.SDFG | None = None
 ) -> list[str]:
     """The written arrays of ``sdfg`` (default: the program) plus the experiment's derived outputs."""
-    written = _output_arrays(sdfg if sdfg is not None else experiment.program)
+    checked = sdfg if sdfg is not None else experiment.program
+    written = _output_arrays(checked)
+    for name in written:
+        if checked.arrays[name].dtype in (dace.complex64, dace.complex128):
+            raise TypeError(f"Output {name!r} is complex: the error metrics are defined for real arrays only")
     clash = set(written) & set(experiment.derived_outputs)
     if clash:
         raise ValueError(f"Derived outputs {sorted(clash)} shadow written arrays")
@@ -348,7 +352,7 @@ def run_performance(
     points = tqdm(cfg.precisions, desc="performance", unit="pt")
     try:
         for pin_map in points:
-            points.set_postfix_str(_fmt_pin(pin_map))
+            points.set_postfix_str(format_pins(pin_map))
             sdfg = build_candidate_sdfg(cfg.experiment, pin_map)
             categories = insert_timers(sdfg, target)
             csdfg = sdfg.compile()
@@ -405,16 +409,12 @@ def run_perturbation(
     )
     points = tqdm(cfg.precisions, desc="perturbation", unit="pt")
     for pin_map in points:
-        points.set_postfix_str(_fmt_pin(pin_map))
+        points.set_postfix_str(format_pins(pin_map))
         sdfg = build_candidate_sdfg(exp, pin_map)
         csdfg = sdfg.compile()
 
         reads, _ = sdfg.read_and_write_sets()
-        for name in cfg.noise:
-            if name not in reads or name not in sdfg.arrays:
-                raise ValueError(
-                    f"Perturbed array {name!r} is not a read input of SDFG {sdfg.name!r}"
-                )
+        check_noise(sdfg, cfg.noise, reads)
         outputs = _checked_outputs(exp, sdfg)
         acc = {pert: {out: _new_acc() for out in outputs} for pert in cfg.noise}
 
@@ -500,7 +500,7 @@ def run_error(
         cand_args = _copy_args(args)
         points = tqdm(cfg.precisions, desc="points", unit="pt", leave=False)
         for i, pin_map in enumerate(points):
-            points.set_postfix_str(_fmt_pin(pin_map))
+            points.set_postfix_str(format_pins(pin_map))
             _reset_arrays(cand_args, args)
             candidates[i](**cand_args)
             cand_out = _collect_outputs(exp, cand_args, outputs)
