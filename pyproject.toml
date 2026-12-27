@@ -42,6 +42,7 @@ dace = ["dace>=2.0.0b2"]
 dace-extended = ["dace-extended>=1.2.0"]
 testing = [
     "pytest",
+    "pytest-xdist",
     "ml_dtypes>=0.7.0",
     "mpi4py",
 ]
