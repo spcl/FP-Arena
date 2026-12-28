@@ -7,15 +7,16 @@ import copy
 import json
 import math
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 import dace
 import numpy as np
 from dace import nodes, symbolic
 from dace.sdfg import utils as sdfg_utils
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 
 from fp_arena import flavour
@@ -25,6 +26,7 @@ from fp_arena.blocked_nodes import (
     add_blocked_encode,
     add_blocked_rescale,
     add_map_read,
+    add_map_write,
     array_memlet,
     decode_code,
     expand_inline,
@@ -66,6 +68,15 @@ METADATA_FIELDS = {
     "scale_policy",
     "source",
 }
+
+
+class RescaleMode(Enum):
+    """When the scale of a tile changes."""
+
+    #: Every map that writes a blocked array refits the scale of each tile it touches.
+    ON_WRITE = "on_write"
+    #: Writes keep the scale of their tile. Only the rescale steps that the user places change it.
+    EXPLICIT = "explicit"
 
 
 class BlockedLoweringError(ValueError):
@@ -324,17 +335,22 @@ def check_view_aliases(sdfg: dace.SDFG, bindings: Mapping[str, BlockedBinding]) 
 
 
 
+def check_control_flow(sdfg: dace.SDFG, names: Iterable[str]) -> None:
+    for name in names:
+        for expression in control_flow_strings(sdfg):
+            if re.search(rf"\b{re.escape(name)}\b", expression):
+                raise BlockedLoweringError(f"control-flow read of blocked array {name!r} requires an explicit decode")
+
+
 def collect_access_plans(
     sdfg: dace.SDFG,
     bindings: Mapping[str, BlockedBinding],
+    rescale: RescaleMode,
 ) -> list[AccessPlan]:
     check_view_aliases(sdfg, bindings)
     scales_names = {binding.scales for binding in bindings.values()}
     selected = scales_names | set(bindings)
-    for name in bindings:
-        for expression in control_flow_strings(sdfg):
-            if re.search(rf"\b{re.escape(name)}\b", expression):
-                raise BlockedLoweringError(f"control-flow read of blocked array {name!r} requires an explicit decode")
+    check_control_flow(sdfg, bindings)
     plans = []
     for state in sdfg.states():
         scopes = state.scope_dict()
@@ -359,6 +375,8 @@ def collect_access_plans(
             if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode):
                 raise BlockedLoweringError("direct copies/views of blocked values are not supported")
             if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.MapEntry):
+                if not edge.dst_conn.startswith("IN_"):
+                    raise BlockedLoweringError(f"blocked array {data.data!r} cannot give the range of a map")
                 continue
             if isinstance(edge.src, nodes.MapExit) and isinstance(edge.dst, nodes.AccessNode):
                 continue
@@ -378,22 +396,35 @@ def collect_access_plans(
                 if isinstance(edge.src.out_connectors.get(edge.src_conn), dace.dtypes.pointer):
                     raise BlockedLoweringError("pointer/bulk blocked tasklet outputs are not supported")
                 entry = scopes[edge.src]
-                if entry is None:
+                if entry is None and rescale is RescaleMode.ON_WRITE:
                     raise BlockedLoweringError(
                         f"blocked store to {data.data!r} outside a map: a store owns whole tiles, write it in a map"
                     )
-                mapped_exit = state.exit_node(entry)
-                if scopes[entry] is not None or edge.dst is not mapped_exit:
+                mapped_exit = None if entry is None else state.exit_node(entry)
+                if entry is not None and (scopes[entry] is not None or edge.dst is not mapped_exit):
                     raise BlockedLoweringError("blocked write must cross one top-level arithmetic map exit")
                 plans.append(AccessPlan("write", binding, state, edge, edge.src, entry, mapped_exit, coordinates))
                 continue
             raise BlockedLoweringError(f"unsupported blocked access {edge.src} -> {edge.dst}")
-    check_store_groups(plans)
+    check_writers(plans)
+    if rescale is RescaleMode.ON_WRITE:
+        check_store_groups(plans)
     return plans
 
 
+def check_writers(plans: list[AccessPlan]) -> None:
+    """Refuse two maps of one state that write the same blocked array."""
+    writers: dict[tuple[dace.SDFGState, str], nodes.MapEntry | None] = {}
+    for plan in plans:
+        if plan.kind == "write" and writers.setdefault((plan.state, plan.binding.values), plan.entry) is not plan.entry:
+            raise BlockedLoweringError(
+                f"multiple maps writing blocked array {plan.binding.values!r} in state {plan.state.label!r} "
+                "are not supported"
+            )
+
+
 def check_store_groups(plans: list[AccessPlan]) -> None:
-    """Refuse stores the tile-scoped lowering cannot own: two writers of one array, or a read of the stored
+    """Refuse stores the tile-scoped lowering cannot own: a map that writes one array twice, or reads the stored
     array at another cell (another tile may already be re-encoded while it is read)."""
     for write in plans:
         if write.kind != "write":
@@ -401,13 +432,7 @@ def check_store_groups(plans: list[AccessPlan]) -> None:
         assert write.entry is not None  # Guaranteed by collect_access_plans.
         label, values = write.entry.map.label, write.binding.values
         for other in plans:
-            if other is write or other.state is not write.state or other.binding.values != values:
-                continue
-            if other.kind == "write" and other.entry is not write.entry:
-                raise BlockedLoweringError(
-                    f"multiple maps writing blocked array {values!r} in state {write.state.label!r} are not supported"
-                )
-            if other.entry is not write.entry:
+            if other is write or other.entry is not write.entry or other.binding.values != values:
                 continue
             if other.kind == "write":
                 raise BlockedLoweringError(f"map {label!r} writes blocked array {values!r} more than once")
@@ -480,6 +505,41 @@ def rewrite_read(sdfg: dace.SDFG, plan: AccessPlan, index: int) -> None:
     state.add_edge(codec, "_decoded", temporary, None, dace.Memlet(data=temporary_name))
     state.add_edge(temporary, None, plan.tasklet, destination_connector, dace.Memlet(data=temporary_name))
     plan.tasklet.in_connectors[destination_connector] = compute_type
+
+
+def rewrite_write(sdfg: dace.SDFG, plan: AccessPlan, status: str, index: int) -> None:
+    """Encode the stored element with the scale its tile already has. A refused element keeps its old payload, and
+    the first status of an element stays."""
+    state, edge, binding = plan.state, plan.edge, plan.binding
+    dtype = binding.dtype
+    compute = dtype.compute_ctype
+    codec = state.add_tasklet(
+        f"blocked_encode_{binding.values}_{index}",
+        {"codec_value": dtype.compute_typeclass, "codec_scale": dtype.scale_typeclass, "codec_old_data": dace.int8,
+         "codec_old_status": dace.int32},
+        {"codec_data": dace.int8, "codec_status": dace.int32},
+        f"const std::int32_t fp_code = "
+        f"static_cast<std::int32_t>(fp_arena::blocked::encode_status<{compute}>(codec_value, codec_scale));\n"
+        "codec_status = codec_old_status != 0 ? codec_old_status : fp_code;\n"
+        f"codec_data = fp_code == 0 ? fp_arena::blocked::encode_value<{compute}>(codec_value, codec_scale)"
+        " : codec_old_data;",
+        language=dace.Language.CPP,
+    )
+    value, _ = sdfg.add_scalar(
+        f"blocked_stored_{binding.values}_{index}", dtype.compute_typeclass, transient=True, find_new_name=True
+    )
+    access = state.add_access(value)
+    state.remove_edge(edge)
+    state.add_edge(plan.tasklet, edge.src_conn, access, None, dace.Memlet(data=value))
+    state.add_edge(access, None, codec, "codec_value", dace.Memlet(data=value))
+    plan.tasklet.out_connectors[edge.src_conn] = dtype.compute_typeclass
+    state.add_edge(codec, "codec_data", edge.dst, edge.dst_conn, edge.data)
+    cell = ", ".join(plan.coordinates)
+    block = ", ".join(plan.coordinates[: len(binding.logical_shape)])
+    add_map_read(sdfg, state, plan.entry, binding.scales, f"{binding.scales}[{block}]", codec, "codec_scale")
+    add_map_read(sdfg, state, plan.entry, binding.values, f"{binding.values}[{cell}]", codec, "codec_old_data")
+    add_map_read(sdfg, state, plan.entry, status, f"{status}[{cell}]", codec, "codec_old_status")
+    add_map_write(sdfg, state, plan.exit_node, status, f"{status}[{cell}]", codec, "codec_status")
 
 
 @dataclass(frozen=True)
@@ -886,20 +946,24 @@ def lower_blocked_storage(
     bindings: Mapping[str, BlockedBinding],
     *,
     preserve_interface: bool = True,
+    rescale: RescaleMode = RescaleMode.ON_WRITE,
     gpu: bool = False,
 ) -> BlockedLoweringResult:
-    """Lower split native SoA pairs: every read decodes in place, every map that writes stores whole tiles.
+    """Lower split native SoA pairs: every read decodes in place, every write encodes.
 
     :param sdfg: Program whose values/scales pairs are already tiled and split by the caller.
     :param bindings: Values-name to in-memory binding records.
     :param preserve_interface: Recreate native logical arguments and convert at both boundaries.
+    :param rescale: Whether a write refits the scale of its tile or keeps it (:class:`RescaleMode`).
     :param gpu: Schedule every tile store for a GPU (a kernel over tiles, a thread block per tile, a thread per
         lane, the tile in shared memory); offload the rest with ``apply_gpu_transformations`` afterwards. Needs
         dace-extended: spcl's ``apply_gpu_transformations`` makes the lane maps sequential, and the threads of a
         block would then share one tile buffer.
     :returns: A transformed deep copy; any exception leaves the caller's SDFG untouched.
 
-    A map that writes a blocked array becomes a map over its output tiles holding maps over the lanes of one
+    With ``RescaleMode.EXPLICIT`` every written element is encoded with the scale its tile has, in the original
+    map, and a value too large for the scale is an ``out_of_range`` status. With ``RescaleMode.ON_WRITE``
+    a map that writes a blocked array becomes a map over its output tiles holding maps over the lanes of one
     tile (:func:`lower_tile_store`): the tile is decoded into a local buffer, the map body writes the lanes it
     covers, and the tile is refitted and encoded once. The lowering encodes every preserved source at the
     start, so lanes a map does not write keep their values. Callers must reduce the returned status arrays
@@ -907,7 +971,7 @@ def lower_blocked_storage(
     """
     if not preserve_interface:
         raise BlockedLoweringError("caller-supplied SoA interfaces are not implemented; use preserve_interface=True")
-    if gpu:
+    if gpu and rescale is RescaleMode.ON_WRITE:
         flavour.extended_only("A GPU tile store (lower_blocked_storage(gpu=True))")
     normalized = dict(bindings)
     if not normalized or set(normalized) != {binding.values for binding in normalized.values()}:
@@ -918,7 +982,7 @@ def lower_blocked_storage(
     working = copy.deepcopy(sdfg)
     for binding in normalized.values():
         validate_binding(working, binding)
-    plans = collect_access_plans(working, normalized)
+    plans = collect_access_plans(working, normalized, rescale)
     written_values = {plan.binding.values for plan in plans if plan.kind == "write"}
 
     for binding in normalized.values():
@@ -942,6 +1006,8 @@ def lower_blocked_storage(
     for index, plan in enumerate(plans):
         if plan.kind == "read":
             rewrite_read(working, plan, index)
+        elif rescale is RescaleMode.EXPLICIT:
+            rewrite_write(working, plan, statuses[plan.binding.values], index)
         elif plan.entry is not None:
             stores.setdefault(plan.entry, []).append(plan)
     for writes in stores.values():
@@ -1000,17 +1066,28 @@ def output_decode_states(sdfg: dace.SDFG, source: str) -> list[dace.SDFGState]:
     return result
 
 
+def labelled_block(sdfg: dace.SDFG, label: str) -> ControlFlowBlock:
+    """The only control-flow block of ``sdfg`` with this label: a state, a loop or a conditional."""
+    found = [block for block in sdfg.all_control_flow_blocks() if block.label == label]
+    if len(found) != 1:
+        raise BlockedLoweringError(f"a rescale needs one block labelled {label!r}, the program has {len(found)}")
+    return found[0]
+
+
 def rescale_blocked_array(
     sdfg: dace.SDFG,
     array: LoweredBlockedArray,
     *,
+    before: str | None = None,
     new_scales: str | None = None,
     scale_policy: str | None = None,
 ) -> BlockedRescaleResult:
-    """Refit every block from current decoded values before native output decoding.
+    """Refit every tile to its current decoded values, or give it a proposed scale.
 
     :param sdfg: A program returned by :func:`lower_blocked_storage`.
     :param array: The lowered pair to rescale, from that program's :class:`BlockedLoweringResult`.
+    :param before: Label of the state, loop or conditional to rescale ahead of, each time it runs. By default the
+        rescale runs once, before the native output is decoded.
     :param new_scales: Optional existing descriptor with one proposed scale per block.
     :param scale_policy: Optional replacement for this operation and the returned binding record.
     :returns: A transformed deep copy, a new non-transient per-element status array, and the updated record.
@@ -1030,7 +1107,11 @@ def rescale_blocked_array(
             proposed.shape, record["block_grid"]
         ):
             raise BlockedLoweringError("proposed scales disagree with the registered block grid or scale dtype")
-    destinations = output_decode_states(working, record["source"])
+    destinations: list[ControlFlowBlock]
+    if before is None:
+        destinations = [*output_decode_states(working, record["source"])]
+    else:
+        destinations = [labelled_block(working, before)]
     if not destinations:
         raise BlockedLoweringError("whole-array rescale requires the preserved native output conversion state")
     status_name, _ = working.add_array(

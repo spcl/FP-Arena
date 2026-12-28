@@ -2,6 +2,18 @@
 
 # Changelog
 
+## 0.8.0 (unreleased)
+
+- `apply_blocked_storage` stores named arrays of an ordinary program in blocked storage. It cuts the tiles itself. It
+  changes no other loop.
+- `RescaleMode` decides when a scale changes. `ON_WRITE` refits a tile at every write, as before. `EXPLICIT` keeps every
+  scale until a rescale step that you place. A value too large for its scale is an `out_of_range` status.
+- `rescale_blocked_array` takes `before`, the label of a state, loop or conditional to rescale ahead of.
+- Blocked storage refuses a map range that reads a blocked array.
+- A blocked codec call in an interstate edge, a loop statement or a branch condition gets its header.
+- On spcl's dace the CloudSC builder raises `ExtendedOnlyError`. The storage-format example then runs its other problems.
+- The enums `KnobKind` and `Outcome` replace the strings of the search.
+
 ## 0.7.0 (2026-12-27)
 
 - MPI exchanges carry `float16` data, as two bytes per element. DaCe refused the type. A `float16` reduction over MPI is
