@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
 
@@ -207,17 +208,24 @@ class SearchFailure(Record):
     error: str
 
 
+class Outcome(StrEnum):
+    """How the search settled a config."""
+
+    FEASIBLE = "feasible"
+    INFEASIBLE = "infeasible"
+    PRUNED = "pruned"
+    COVERED = "covered"
+    FAILED = "failed"
+
+
 class SearchEvaluation(Record):
     """
     One config the search settled, in the order it was settled.
 
-    ``outcome`` is one of: ``feasible`` or ``infeasible``
-    after grading (its own program or, if ``cached``, an earlier config's
-    program of the same canonical key); ``pruned``, when it lowers an infeasible
-    config at least as far; ``covered``, when a feasible config lowers it at
-    least as far (only with ``prune_above_feasible``); or ``failed``, when its
-    program did not build. Pruned, covered and failed configs have no errors
-    and no timing.
+    ``outcome`` is ``FEASIBLE`` or ``INFEASIBLE`` after grading. A ``cached`` config was graded through an
+    earlier program of the same canonical key. ``PRUNED`` lowers an infeasible config at least as far.
+    ``COVERED`` is lowered at least as far by a feasible config (``prune_above_feasible`` only). ``FAILED`` did
+    not build. The last three have no errors and no timing.
 
     The search stores each one as its own row as soon as it is settled, so the
     log of a search that is killed before it finishes is kept.
@@ -228,7 +236,7 @@ class SearchEvaluation(Record):
     precision: PrecisionMap
     #: The precision the propagation left each unpinned array at (empty if not keyed).
     inferred: PrecisionMap
-    outcome: str
+    outcome: Outcome
     #: The search run it belongs to, :attr:`SearchResult.run_id`.
     run_id: str
     #: What queued it first: ``root``, ``seed``, ``neighbor``,

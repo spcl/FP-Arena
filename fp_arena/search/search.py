@@ -73,6 +73,7 @@ from fp_arena.search.knobs import (
     _bits,
     DEFAULT_LADDER,
     CanonicalKey,
+    KnobKind,
     KnobSelection,
     canonical_typing,
     find_knobs,
@@ -82,18 +83,17 @@ from fp_arena.search.results import (
     ErrorStats,
     PerfResult,
     SearchCandidate,
+    Outcome,
     SearchEvaluation,
     SearchFailure,
     SearchResult,
 )
 from fp_arena.search.retarget import PrecisionRefusedError, resolve_vectorize_config
 from fp_arena.search.runner import (
-    _accumulate,
+    ErrorAccumulator,
     _checked_outputs,
     format_pins,
     _collect_outputs,
-    _finalize,
-    _new_acc,
     _sample_rngs,
     build_candidate_sdfg,
     compile_reference,
@@ -336,14 +336,14 @@ class _Slot:
         """
         csdfg = load_precompiled_sdfg(build_folder)
         sdfg = csdfg.sdfg
-        accs = {name: _new_acc() for name in self.outputs}
+        accs = {name: ErrorAccumulator() for name in self.outputs}
         for i, (_, ref_out) in enumerate(self._samples):
             cand_args = self._load(i)
             csdfg(**cand_args)
             cand_out = _collect_outputs(self.experiment, cand_args, self.outputs)
             for name in self.outputs:
-                _accumulate(accs[name], ref_out[name], cand_out[name])
-        errors = {name: _finalize(a) for name, a in accs.items()}
+                accs[name].add(ref_out[name], cand_out[name])
+        errors = {name: a.stats() for name, a in accs.items()}
         perf: PerfResult | None = None
         if self.time_all or all(c.ok for c in check(errors, self.limits)):
             rng = _sample_rngs(self.experiment.seed, 1)[0]
@@ -579,7 +579,7 @@ def run_search(
     highest = {k.name: k.highest for k in knobs}
     sizes = _array_sizes(exp, names)
 
-    source_knobs = [k for k in knobs if k.kind == "source"]
+    source_knobs = [k for k in knobs if k.kind == KnobKind.SOURCE]
     screening = screen(exp, cfg.budget, cfg.noise, source_knobs, cfg.n_samples, store)
     screening_s = time.monotonic() - t0
     limits = screening.limits
@@ -675,7 +675,7 @@ def run_search(
 
     def record(
         config: Config,
-        result: str,
+        result: Outcome,
         cached: bool = False,
         errors: dict[str, ErrorStats] | None = None,
         perf: PerfResult | None = None,
@@ -715,12 +715,12 @@ def run_search(
             return False
         if dominated(config):
             stats["pruned"] += 1
-            record(config, "pruned")
+            record(config, Outcome.PRUNED)
             resolve(config, False)
             return True
         if covered(config):
             stats["covered"] += 1
-            record(config, "covered")
+            record(config, Outcome.COVERED)
             resolve(config, True)
             return True
         return False
@@ -915,7 +915,9 @@ def run_search(
         elif perf is not None:
             perf_cache[key] = perf
             stats["timed"] += 1
-        record(config, "feasible" if ok else "infeasible", cached, errors, perf)
+        record(
+            config, Outcome.FEASIBLE if ok else Outcome.INFEASIBLE, cached, errors, perf
+        )
         if ok:
             if cfg.prune_above_feasible:
                 feasible.append(vec(config))
@@ -1045,7 +1047,7 @@ def run_search(
         mapped.append(root_folder)
         errors_cache[root_key] = root_errors
         if not _feasible(root_errors, limits, cfg.budget):
-            record(root, "infeasible", errors=root_errors, perf=root_perf)
+            record(root, Outcome.INFEASIBLE, errors=root_errors, perf=root_perf)
             return _finish(
                 SearchResult(
                     best=None,
@@ -1069,7 +1071,7 @@ def run_search(
         perf_cache[root_key] = root_perf
         stats["timed"] += 1
         root_ms = _objective_ms(root_perf, cfg.objective)
-        record(root, "feasible", errors=root_errors, perf=root_perf)
+        record(root, Outcome.FEASIBLE, errors=root_errors, perf=root_perf)
         update_best(root, root_perf, cached=False)
         outcome[vec(root)] = True
         if cfg.prune_above_feasible:
@@ -1113,7 +1115,7 @@ def run_search(
                 return
             if key in failed_keys:  # same program, same build failure
                 stats["failed"] += 1
-                record(config, "failed", cached=True)
+                record(config, Outcome.FAILED, cached=True)
                 resolve(config, False)
                 return
             job = jobs.get(key)
@@ -1134,7 +1136,7 @@ def run_search(
             warnings.warn(f"Skipping config {pins}: it failed to build.\n{text}", stacklevel=3)
             for i, config in enumerate(configs):
                 stats["failed"] += 1
-                record(config, "failed", cached=i > 0)
+                record(config, Outcome.FAILED, cached=i > 0)
                 resolve(config, False)
 
         def finish(job: _Job) -> None:

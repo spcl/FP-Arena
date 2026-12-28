@@ -5,6 +5,8 @@ Knobs: the decision variables of the selection search.
 
 from __future__ import annotations
 
+from enum import StrEnum
+
 import dace
 from pydantic import BaseModel, ConfigDict
 
@@ -41,16 +43,24 @@ _BITS = {"fp16": 16, "fp32": 32, "fp64": 64}
 DEFAULT_LADDER = ("fp16", "fp32", "fp64")
 
 
+class KnobKind(StrEnum):
+    """What a knob pins."""
+
+    SOURCE = "source"
+    OVERRIDE = "override"
+    CONSTANTS = "constants"
+    SCALARS = "scalars"
+
+
 class Knob(BaseModel):
     """
     One decision variable of the search.
 
     :param name: the top-level pin name (an array name, :data:`CONSTANTS_KEY` or
         :data:`SCALARS_KEY`).
-    :param kind: ``"source"`` (a read input -- what screening probes; may also be
-        written, as in an in-place kernel), ``"override"`` (an output or
-        intermediate, whose type otherwise follows propagation), ``"constants"``,
-        or ``"scalars"`` (every single-element temporary at once).
+    :param kind: ``SOURCE`` is a read input, which screening probes. An in-place kernel may also write it.
+        ``OVERRIDE`` is an output or intermediate, whose type otherwise follows propagation. ``CONSTANTS`` is
+        the program's constants. ``SCALARS`` is every single-element temporary at once.
     :param original: precision key of the class's original dtype.
     :param domain: the precision this knob may take, low precision to high, capped at ``original``
     """
@@ -58,7 +68,7 @@ class Knob(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     name: str
-    kind: str
+    kind: KnobKind
     original: str
     domain: tuple[str, ...]
 
@@ -93,10 +103,10 @@ class KnobSelection(BaseModel):
         if knob.name in self.include:
             return True
         toggle = {
-            "source": self.sources,
-            "override": self.overrides,
-            "constants": self.constants,
-            "scalars": self.overrides,
+            KnobKind.SOURCE: self.sources,
+            KnobKind.OVERRIDE: self.overrides,
+            KnobKind.CONSTANTS: self.constants,
+            KnobKind.SCALARS: self.overrides,
         }
         return toggle[knob.kind]
 
@@ -204,7 +214,7 @@ def find_knobs(
         knobs.append(
             Knob(
                 name=name,
-                kind="source" if is_input else "override",
+                kind=KnobKind.SOURCE if is_input else KnobKind.OVERRIDE,
                 original=orig_key,
                 domain=domain,
             )
@@ -218,7 +228,7 @@ def find_knobs(
     if _has_constants(sdfg, sdfgs):
         constants = Knob(
             name=CONSTANTS_KEY,
-            kind="constants",
+            kind=KnobKind.CONSTANTS,
             original="fp64",
             # Constants compute, so a storage-only precision cannot hold them.
             domain=tuple(f for f in ladder if not registry.is_storage(f)),
@@ -238,7 +248,7 @@ def find_knobs(
             knobs.append(
                 Knob(
                     name=SCALARS_KEY,
-                    kind="scalars",
+                    kind=KnobKind.SCALARS,
                     original=orig_key,
                     domain=_domain(orig_key, ladder),
                 )

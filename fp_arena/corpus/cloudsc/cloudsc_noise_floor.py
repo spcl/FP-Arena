@@ -23,10 +23,8 @@ from fp_arena.corpus.cloudsc.cloudsc_reference_data import (
 from fp_arena.search import ExperimentConfig
 from fp_arena.search.inputs import make_call_args
 from fp_arena.search.runner import (
-    _accumulate,
+    ErrorAccumulator,
     _copy_args,
-    _finalize,
-    _new_acc,
     _output_arrays,
     _sample_rngs,
     compile_reference,
@@ -64,9 +62,9 @@ def _run(csdfg: CompiledSDFG, args: dict[str, Any], dt: float) -> dict[str, Any]
 
 
 def _snr_var(ref: np.ndarray, out: np.ndarray) -> float:
-    acc = _new_acc()
-    _accumulate(acc, ref, out)
-    return _finalize(acc).snr_var
+    acc = ErrorAccumulator()
+    acc.add(ref, out)
+    return acc.stats().snr_var
 
 
 def timestep_snr_floor(

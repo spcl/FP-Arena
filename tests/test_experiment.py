@@ -21,6 +21,7 @@ from fp_arena.search import (
     ErrorStats,
     ExperimentConfig,
     Knob,
+    KnobKind,
     Metric,
     Noise,
     PerformanceAnalysisConfig,
@@ -41,11 +42,7 @@ from fp_arena.search.budget import (
 )
 from fp_arena.search.inputs import make_call_args
 from fp_arena.search.retarget import apply_precision, apply_target, fresh_sdfg
-from fp_arena.search.runner import (
-    _accumulate,
-    _finalize,
-    _new_acc,
-)
+from fp_arena.search.runner import ErrorAccumulator
 from fp_arena.search.screening import _severity
 from fp_arena.search.timers import (
     PHASES,
@@ -483,18 +480,18 @@ def test_timers_use_one_slot_per_phase_on_the_top_level() -> None:
 
 
 def test_overflowing_reference_yields_inf_error_not_nan() -> None:
-    acc = _new_acc()
-    _accumulate(acc, np.array([np.inf, 2.0]), np.array([1.0, 2.0]))
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(np.array([np.inf, 2.0]), np.array([1.0, 2.0]))
+    s = acc.stats()
     assert s.rel_max == np.inf
     assert not np.isnan(s.rel_mean)
 
 
 def test_error_norms_match_hand_computed_values() -> None:
     # e = cand - ref = [0, -4]; r = [3, 4] -> ||r||_1 = 7, ||r||_2 = 5, max|r| = 4
-    acc = _new_acc()
-    _accumulate(acc, np.array([3.0, 4.0]), np.array([3.0, 0.0]))
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(np.array([3.0, 4.0]), np.array([3.0, 0.0]))
+    s = acc.stats()
 
     assert s.l1 == pytest.approx(4.0)
     assert s.l2 == pytest.approx(4.0)
@@ -515,40 +512,40 @@ def test_error_norms_concatenate_across_accumulate_calls() -> None:
     ref1, cand1 = np.array([1.0, 2.0]), np.array([1.5, 2.0])
     ref2, cand2 = np.array([3.0, 4.0]), np.array([3.0, 5.0])
 
-    split = _new_acc()
-    _accumulate(split, ref1, cand1)
-    _accumulate(split, ref2, cand2)
-    whole = _new_acc()
-    _accumulate(whole, np.concatenate([ref1, ref2]), np.concatenate([cand1, cand2]))
+    split = ErrorAccumulator()
+    split.add(ref1, cand1)
+    split.add(ref2, cand2)
+    whole = ErrorAccumulator()
+    whole.add(np.concatenate([ref1, ref2]), np.concatenate([cand1, cand2]))
 
-    a, b = _finalize(split), _finalize(whole)
+    a, b = split.stats(), whole.stats()
     for f in ("l1", "l2", "linf", "l1_norm", "l2_norm", "linf_norm", "snr", "snr_var"):
         assert getattr(a, f) == pytest.approx(getattr(b, f))
 
 
 def test_snr_var_matches_hand_computed_value() -> None:
     # r = [1, 2, 3, 4] -> Var(r) = 1.25; e = [0, 0, 0, 1] -> Var(e) = 0.1875
-    acc = _new_acc()
-    _accumulate(acc, np.array([1.0, 2.0, 3.0, 4.0]), np.array([1.0, 2.0, 3.0, 5.0]))
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(np.array([1.0, 2.0, 3.0, 4.0]), np.array([1.0, 2.0, 3.0, 5.0]))
+    s = acc.stats()
     assert s.snr_var == pytest.approx(10.0 * np.log10(1.25 / 0.1875))
 
 
 def test_snr_var_ignores_a_constant_offset() -> None:
     # A pure bias has no variability: perfect by snr_var, penalised by snr.
     ref = np.array([1.0, 2.0, 3.0, 4.0])
-    acc = _new_acc()
-    _accumulate(acc, ref, ref + 0.5)
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(ref, ref + 0.5)
+    s = acc.stats()
     assert s.snr_var == np.inf
     assert np.isfinite(s.snr)
 
     # Adding a bias on top of a varying error leaves snr_var unchanged.
     noisy = ref + np.array([0.0, 0.0, 0.0, 1.0])
-    a, b = _new_acc(), _new_acc()
-    _accumulate(a, ref, noisy)
-    _accumulate(b, ref, noisy + 7.0)
-    assert _finalize(a).snr_var == pytest.approx(_finalize(b).snr_var)
+    a, b = ErrorAccumulator(), ErrorAccumulator()
+    a.add(ref, noisy)
+    b.add(ref, noisy + 7.0)
+    assert a.stats().snr_var == pytest.approx(b.stats().snr_var)
 
 
 def test_snr_var_is_accurate_for_a_large_mean() -> None:
@@ -556,44 +553,44 @@ def test_snr_var_is_accurate_for_a_large_mean() -> None:
     rng = np.random.default_rng(0)
     ref = 250.0 + 1e-3 * rng.standard_normal(100_000)
     cand = ref + 1e-6 * rng.standard_normal(ref.size)
-    acc = _new_acc()
+    acc = ErrorAccumulator()
     for chunk in np.array_split(np.arange(ref.size), 7):
-        _accumulate(acc, ref[chunk], cand[chunk])
+        acc.add(ref[chunk], cand[chunk])
     expected = 10.0 * np.log10(ref.var() / (cand - ref).var())
-    assert _finalize(acc).snr_var == pytest.approx(expected, rel=1e-9)
+    assert acc.stats().snr_var == pytest.approx(expected, rel=1e-9)
 
 
 def test_snr_var_edge_cases() -> None:
-    acc = _new_acc()
-    _accumulate(acc, np.full(3, 2.0), np.array([2.0, 2.0, 3.0]))
-    assert _finalize(acc).snr_var == -np.inf  # constant reference, varying error
+    acc = ErrorAccumulator()
+    acc.add(np.full(3, 2.0), np.array([2.0, 2.0, 3.0]))
+    assert acc.stats().snr_var == -np.inf  # constant reference, varying error
 
-    acc = _new_acc()
-    _accumulate(acc, np.array([1.0, 2.0]), np.array([np.nan, 2.0]))
-    assert _finalize(acc).snr_var == -np.inf  # non-finite error
+    acc = ErrorAccumulator()
+    acc.add(np.array([1.0, 2.0]), np.array([np.nan, 2.0]))
+    assert acc.stats().snr_var == -np.inf  # non-finite error
 
-    acc = _new_acc()
-    _accumulate(acc, np.array([1.0, 2.0]), np.array([1e200, -1e200]))
-    assert _finalize(acc).snr_var == -np.inf  # finite error, variance overflows
+    acc = ErrorAccumulator()
+    acc.add(np.array([1.0, 2.0]), np.array([1e200, -1e200]))
+    assert acc.stats().snr_var == -np.inf  # finite error, variance overflows
 
-    acc = _new_acc()
-    _accumulate(acc, np.array([1.0, 2.0]), np.array([1.0, 2.0]))
-    assert _finalize(acc).snr_var == np.inf  # exact match
+    acc = ErrorAccumulator()
+    acc.add(np.array([1.0, 2.0]), np.array([1.0, 2.0]))
+    assert acc.stats().snr_var == np.inf  # exact match
 
 
 def test_error_norms_zero_on_exact_match() -> None:
-    acc = _new_acc()
-    _accumulate(acc, np.array([1.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0]))
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(np.array([1.0, 2.0, 3.0]), np.array([1.0, 2.0, 3.0]))
+    s = acc.stats()
     assert s.l1 == 0.0 and s.l2 == 0.0 and s.linf == 0.0
     assert s.l1_norm == 0.0 and s.l2_norm == 0.0 and s.linf_norm == 0.0
     assert s.snr == np.inf
 
 
 def test_error_norms_infinite_when_reference_signal_is_zero() -> None:
-    acc = _new_acc()
-    _accumulate(acc, np.zeros(2), np.array([0.0, 1.0]))
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(np.zeros(2), np.array([0.0, 1.0]))
+    s = acc.stats()
     assert s.l1_norm == np.inf
     assert s.l2_norm == np.inf
     assert s.linf_norm == np.inf
@@ -601,9 +598,9 @@ def test_error_norms_infinite_when_reference_signal_is_zero() -> None:
 
 
 def test_error_norms_non_finite_error_gives_minus_inf_snr() -> None:
-    acc = _new_acc()
-    _accumulate(acc, np.array([1.0, 2.0]), np.array([np.nan, 2.0]))
-    s = _finalize(acc)
+    acc = ErrorAccumulator()
+    acc.add(np.array([1.0, 2.0]), np.array([np.nan, 2.0]))
+    s = acc.stats()
     assert s.l2 == np.inf
     assert s.snr == -np.inf
 
@@ -768,7 +765,7 @@ def test_screen_selects_formats_against_per_site_budget_shares(monkeypatch: pyte
     monkeypatch.setattr("fp_arena.search.screening.run_perturbation", fake_perturbation)
     knobs = [
         Knob(
-            name=name, kind="source", original="fp64", domain=("fp16", "fp32", "fp64")
+            name=name, kind=KnobKind.SOURCE, original="fp64", domain=("fp16", "fp32", "fp64")
         )
         for name in ("a", "b")
     ]
