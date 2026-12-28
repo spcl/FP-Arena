@@ -5,8 +5,6 @@
 
 import concurrent.futures as cf
 import os
-import subprocess
-import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
