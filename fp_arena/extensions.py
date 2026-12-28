@@ -2,12 +2,10 @@
 """
 Make generated code use the FP-Arena runtime.
 
-An SDFG that uses an FP-Arena type needs the type's C++ header (attached as a
-DaCe environment). Stochastic rounding, MPFR, and blocked codecs also need a
-build without fast-math because their checked rounding/finite operations depend
-on exact IEEE behavior; storage floats keep the default flags so storage-only
-experiments stay comparable with their baseline. ``import fp_arena`` installs
-both automatically for exactly those SDFGs; every other SDFG builds unchanged.
+An SDFG that uses an FP-Arena type needs its C++ header, attached as a DaCe environment. Stochastic rounding,
+MPFR and blocked codecs need exact IEEE behavior, so they build without fast-math. Storage floats keep the
+default flags, so their runs compare with the baseline. ``import fp_arena`` sets this up for the SDFGs that
+need it. Other SDFGs build unchanged.
 """
 
 import re
@@ -48,8 +46,7 @@ COMPILER_ARG_PATHS = (
     ("compiler", "cuda", "hip_args"),
 )
 
-# Each environment with the substrings of C types and tasklet code that need it. A name matches both its C++ and its
-# Python spelling (``fp_arena::float32sr``, ``dace.float32sr``).
+# The substrings that need each environment. A name matches its C++ and its Python spelling (``fp_arena::float32sr``, ``dace.float32sr``).
 ENVIRONMENTS = (
     (FPArenaSR, ("float16sr", "float32sr", "float64sr")),
     (MPFR, ("mpfr",)),
@@ -63,17 +60,29 @@ PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, FPArenaBlocked, MPFR)
 
 
 def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
-    """:returns: every data C type and tasklet body in ``sdfg`` and its nested SDFGs.
+    """:returns: every data C type and every expression that can call the runtime, in ``sdfg`` and its nested SDFGs.
 
     A blocked library node, not yet expanded, stands for its codec calls.
     """
     for nested in sdfg.all_sdfgs_recursive():
         for desc in nested.arrays.values():
             yield desc.dtype.ctype
+        for edge in nested.all_interstate_edges():
+            yield edge.data.condition.as_string
+            yield from edge.data.assignments.values()
+        for block in nested.all_control_flow_blocks():
+            yield from (code.as_string for code in block.get_meta_codeblocks())
         for state in nested.states():
+            for edge in state.edges():
+                yield str(edge.data.subset)
+                yield str(edge.data.other_subset)
             for node in state.nodes():
                 if isinstance(node, nodes.Tasklet):
                     yield node.code.as_string
+                elif isinstance(node, nodes.MapEntry):
+                    yield str(node.map.range)
+                elif isinstance(node, nodes.NestedSDFG):
+                    yield from (str(value) for value in node.symbol_mapping.values())
                 elif isinstance(node, (BlockedDecode, BlockedEncode, BlockedRescale)):
                     yield "fp_arena::blocked::"
 
@@ -123,7 +132,7 @@ def strip_fast_math(args: str) -> str:
 
 
 def disable_fast_math() -> bool:
-    """Remove fast-math flags from DaCe's config for good; returns whether any was removed."""
+    """Remove fast-math flags from DaCe's config for good. Returns whether it removed any."""
     changed = False
     for path in COMPILER_ARG_PATHS:
         args = Config.get(*path)
@@ -148,18 +157,18 @@ def precise_math() -> Iterator[None]:
 
 
 def enable_fp_arena_extensions(sdfg: dace.SDFG) -> dace.SDFG:
-    """Explicit form of the automatic setup: attach environments, disable fast-math for good."""
+    """The manual setup of one SDFG. It disables fast-math for good."""
     disable_fast_math()
     return attach_environments(sdfg)
 
 
-# The automatic setup wraps the codegen entry point (environments) and
-# SDFG.compile (fast-math); this holds both originals while installed.
+# The automatic setup wraps code generation for environments and SDFG.compile for fast-math.
+# This holds both originals while installed.
 originals: tuple[Callable[..., Any], Callable[..., Any]] | None = None
 
 
 def enable_auto_extensions() -> None:
-    """Install the automatic setup (done by ``import fp_arena``); idempotent."""
+    """Install the automatic setup. ``import fp_arena`` calls it."""
     global originals
     if originals is not None:
         return
@@ -182,7 +191,7 @@ def enable_auto_extensions() -> None:
 
 
 def disable_auto_extensions() -> None:
-    """Uninstall the automatic setup; idempotent."""
+    """Uninstall the automatic setup."""
     global originals
     if originals is None:
         return

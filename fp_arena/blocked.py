@@ -1,10 +1,9 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """Exact NumPy reference for FP-Arena's blocked floating-point storage codec.
 
-Tiles use ``(X, Y, Z)`` extents and logical arrays use NumPy/DaCe dimension
-order, so X is always the last (contiguous) dimension. Every physical tile has
-one independent scale. Encoding checks every value before publishing any part
-of a result and never wraps or saturates an overflowing integer.
+Tiles use ``(X, Y, Z)`` extents. Logical arrays use NumPy dimension order, so X is always the last dimension.
+Every tile has its own scale. Encoding checks every value before it returns any result. An overflowing integer
+raises an error and never wraps or saturates.
 """
 
 from __future__ import annotations
@@ -37,7 +36,7 @@ class BlockedStatus(IntEnum):
 
 
 class BlockedCodecError(ValueError):
-    """A checked blocked-codec failure, with the C++ ``status`` name in ``code``."""
+    """A codec failure. ``code`` holds the name of the C++ ``status``."""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -185,7 +184,7 @@ def valid_scale(scale: Any, fmt: BlockedFormat) -> Any:
 
 
 def fit_scale(maximum: Any, fmt: BlockedFormat) -> Any:
-    """Fit one scale, analyzing in the maximum's compute dtype before narrowing."""
+    """Fit one scale. The fit computes in the dtype of the maximum, then narrows."""
     supplied = np.asarray(maximum)
     compute_dtype = supplied.dtype if supplied.dtype in COMPUTE_DTYPES else np.dtype(np.float64)
     compute_type = compute_dtype.type
@@ -222,7 +221,7 @@ def encode_scalar(
     fmt: BlockedFormat,
     compute_dtype: npt.DTypeLike = np.float64,
 ) -> Any:
-    """Checked nearest-even quantization of one native value with a fixed scale."""
+    """Quantize one value with a fixed scale, to nearest even."""
     compute_dtype = validate_compute_dtype(compute_dtype)
     compute_type = compute_dtype.type
     checked_scale = valid_scale(scale, fmt)
@@ -344,7 +343,7 @@ def rescale(
     compute_dtype: npt.DTypeLike = np.float64,
     scales: npt.ArrayLike | None = None,
 ) -> BlockedArrays:
-    """Rescale from currently decoded values, returning new owned arrays atomically."""
+    """Rescale the decoded values into new arrays. A failure leaves no partial result."""
     if not isinstance(blocked, BlockedArrays):
         raise TypeError("blocked codec: rescale expects BlockedArrays")
     compute_dtype = validate_compute_dtype(compute_dtype)

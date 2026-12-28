@@ -29,10 +29,9 @@ private:
   using if_number = std::enable_if_t<std::is_convertible_v<T, double>, int>;
 
 public:
-  // Rounds the result of an operation, whose ternary value is t, into the IEEE
-  // range with subnormals. MPFR significands lie in [1/2, 1), so its exponents
-  // are one above IEEE's. MPFR keeps the range per thread, and its lower end
-  // depends on the precision, so it holds only in here.
+  // Rounds a result with ternary value t into the IEEE range with subnormals.
+  // MPFR exponents are one above IEEE's. MPFR keeps the range per thread and
+  // its lower end depends on the precision, so it is set only here.
   void clamp_exp(int t) {
     if (mpfr_exponent_bits > 0) {
       const mpfr_exp_t emin = mpfr_get_emin(), emax = mpfr_get_emax();

@@ -1,8 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Screening: For each source (input) knob, perturb *that input only* on the baseline SDFG
-with relative noise at fp16 and fp32 magnitude and measure the induced output
-error.
+Screening perturbs one input at a time on the baseline, at fp16 and fp32 noise, and measures the output error.
 """
 
 from __future__ import annotations
@@ -38,13 +36,12 @@ _UNIT_NOISE = stats.uniform(-1.0, 2.0)
 
 class Screening(Record):
     """
-    :param limits: the resolved whole-output budget thresholds, ``{metric: {array: limit}}``.
-    :param site_limits: an equal error-amplitude share of ``limits`` for each source site.
-    :param safe_format: ``{input: lowest format whose probe stays within its
-        per-site budget share}``; inputs with no safe precision are absent.
-    :param sensitivity: ``{input: worst fraction of its per-site limits its fp16
-        probe consumes}``; ``> 1`` is over share, 1.0 if there is no fp16 probe.
-    :param probes: what each probe measured, ``{format: {input: {output: stats}}}``.
+    :param limits: the budget limits, ``{metric: {array: limit}}``.
+    :param site_limits: the equal share of ``limits`` for each input.
+    :param safe_format: ``{input: lowest format within its share}``. Inputs without one are absent.
+    :param sensitivity: ``{input: worst used fraction of its share at fp16}``. Above 1 is over. It is 1.0 without
+        an fp16 probe.
+    :param probes: ``{format: {input: {output: stats}}}``.
     """
 
     limits: dict[str, dict[str, float]]
@@ -57,7 +54,7 @@ class Screening(Record):
 def _severity(
     errors: dict[str, ErrorStats], limits: dict[str, dict[str, float]]
 ) -> float:
-    """The worst fraction of any limit the probe consumes, as an error-amplitude ratio."""
+    """The largest share of any limit that the probe uses, in error amplitude."""
     worst = 0.0
     for c in check(errors, limits):
         if not math.isfinite(c.limit):
@@ -84,9 +81,7 @@ def screen(
     n_samples: int,
     store: ResultStore | None = None,
 ) -> Screening:
-    """
-    Resolve the budget thresholds and probe every source knob at fp16 and fp32.
-    """
+    """Resolve the limits and probe every source knob."""
     outputs = _checked_outputs(experiment)
     unknown = set(budget.arrays or ()) - set(outputs)
     if unknown:
@@ -153,7 +148,7 @@ def _report(
     safe_format: dict[str, str],
     sensitivity: dict[str, float],
 ) -> None:
-    """Print per-site budget shares and what each probe measured, least sensitive first."""
+    """Print the shares and probes, least sensitive input first."""
     print("=== screening ===", flush=True)
     for metric in sorted(limits):
         for array, limit in sorted(limits[metric].items()):

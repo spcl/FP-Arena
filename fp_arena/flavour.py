@@ -1,7 +1,8 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""Which DaCe is installed. FP-Arena runs on spcl's ``dace`` (extra ``dace``) or on ``dace-extended`` (extra
-``dace-extended``), never both and never neither. A feature built on a module only DaCe extended has calls
-:func:`extended_only` first, so spcl's ``dace`` gets one error that names the extra.
+"""Which DaCe is installed.
+
+FP-Arena runs on spcl's ``dace`` or on ``dace-extended``. A feature that needs dace-extended calls
+:func:`extended_only` first.
 """
 
 from importlib import metadata

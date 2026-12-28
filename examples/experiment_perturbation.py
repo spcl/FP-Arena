@@ -9,6 +9,7 @@ from fp_arena.search import (
     Noise,
     PerturbationAnalysisConfig,
     ResultStore,
+    Target,
     run_perturbation,
 )
 
@@ -19,7 +20,7 @@ def main() -> None:
         program=heat3d_kernel.to_sdfg(simplify=True),
         symbols={"N": GRID_N},
         scalar_args={"TSTEPS": TSTEPS},
-        target="cpu",
+        target=Target.CPU,
         inputs={
             "A": stats.uniform(0, 100),
             "B": stats.uniform(0, 100),

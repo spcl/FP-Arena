@@ -1,8 +1,8 @@
 // Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
 // The scalar codec of blocked floating-point storage. A tile stores signed
-// integer normalized values and exactly one native FP32/FP64 scale. Encoding is
-// round-to-nearest, ties-to-even and checked: it never wraps or saturates.
+// integers and one FP32 or FP64 scale. Encoding rounds to nearest, ties to
+// even. It is checked and never wraps or saturates.
 #ifndef FP_ARENA_BLOCKED_FLOAT_H
 #define FP_ARENA_BLOCKED_FLOAT_H
 
@@ -149,10 +149,9 @@ FP_ARENA_HD inline auto encode(C value, T scale) -> encode_result<C, D, T> {
   return {static_cast<D>(rounded), status::ok};
 }
 
-// Scalar calls behind the Python spellings blocked_encode, blocked_encode_status and blocked_fit_scale*
-// (fp_arena/blocked_symbolic.py). They only unpack the checked results above: a tasklet assigns
-// one value per call, so the payload and its status are two calls, and a failed fit returns NaN,
-// which every later encode with that scale reports as invalid_scale.
+// The scalar calls behind the Python spellings. A tasklet assigns one value per
+// call, so payload and status are two calls. A failed fit returns NaN, and
+// every later encode with that scale reports invalid_scale.
 template <ieee_compute C, ieee_compute T> FP_ARENA_HD inline auto encode_value(C value, T scale) -> std::int8_t {
   return encode<C, std::int8_t, T>(value, scale).value;
 }

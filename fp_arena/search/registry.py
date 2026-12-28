@@ -1,7 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""
-Mapping between precision keys and DaCe typeclasses.
-"""
+"""Precision keys and their DaCe types."""
 
 import re
 
@@ -24,7 +22,7 @@ _MPFR_KEY = re.compile(r"^mpfr(\d+)$")
 
 
 def to_typeclass(key: str) -> dace.dtypes.typeclass:
-    """Resolve a precision key (e.g. ``"fp32"``, ``"mpfr128"``, ``"e5m2"``) to its typeclass."""
+    """The type of a precision key such as ``"fp32"``, ``"mpfr128"`` or ``"e5m2"``."""
     if key in _FIXED:
         return _FIXED[key]
     m = _MPFR_KEY.match(key)
@@ -50,7 +48,7 @@ def is_storage(key: str) -> bool:
 
 
 def key_of(tc: dace.dtypes.typeclass) -> str:
-    """Inverse of :func:`to_typeclass`: the stable key for a typeclass."""
+    """The inverse of :func:`to_typeclass`."""
     if isinstance(tc, dace.mpfr):
         return f"mpfr{tc.precision}"
     if isinstance(tc, StorageFloat):

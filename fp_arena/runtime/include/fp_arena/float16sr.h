@@ -1,13 +1,10 @@
 // Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
-// ``fp_arena::float16sr`` -- a half-precision (IEEE binary16) value that uses
-// stochastic rounding for every arithmetic result. It stores the 16 half bits
-// and is a trivially-copyable, standard-layout drop-in for a 2-byte half (same
-// size and layout as ``numpy.float16``, usable on the GPU).
+// ``fp_arena::float16sr`` is an IEEE half with stochastic rounding. It has the
+// size and layout of ``numpy.float16`` and works on the GPU.
 //
-// Each binary operation is evaluated in ``double`` (exact for +, -, * on half
-// operands; faithfully rounded for /), then stochastically rounded to half.
-// Construction from ``float``/``double``/integers rounds stochastically.
+// Each operation runs in ``double`` and rounds stochastically to half.
+// Construction from a wider type or an integer rounds stochastically.
 #pragma once
 
 #include "stochastic_rounding.h"

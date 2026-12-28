@@ -16,7 +16,7 @@ INCLUDE_DIR = os.path.join(
 
 
 class RuntimeEnvironment:
-    """The fields DaCe asks of an environment, for headers of FP-Arena's runtime."""
+    """The fields DaCe asks of an environment."""
 
     cmake_minimum_version: ClassVar[str | None] = None
     cmake_packages: ClassVar[list[str]] = []
@@ -34,7 +34,7 @@ class RuntimeEnvironment:
 
 
 def on_every_device(*headers: str) -> dict[str, list[str]]:
-    """``headers`` for the CPU code and the GPU code (DaCe calls both CUDA and HIP ``cuda``)."""
+    """DaCe calls both CUDA and HIP ``cuda``."""
     return {"frame": list(headers), "cuda": list(headers)}
 
 
@@ -71,13 +71,13 @@ class MPFR(RuntimeEnvironment):
 
 @dace.library.environment
 class Timers(RuntimeEnvironment):
-    """The phase timers (``fp_arena::timer::*``) and their ``fp_arena_timer_*`` readback, on every timer tasklet."""
+    """The phase timers and their readback."""
 
     headers: ClassVar[dict[str, list[str]]] = {"frame": ["fp_arena/timers.h"]}
 
 
 @dace.library.environment
 class TimersGPU(RuntimeEnvironment):
-    """Makes :class:`Timers` synchronize the device; attached beside it on GPU experiments."""
+    """Makes :class:`Timers` synchronize the device. GPU experiments attach it too."""
 
     cmake_compile_flags: ClassVar[list[str]] = ["-DFP_ARENA_TIMER_GPU"]

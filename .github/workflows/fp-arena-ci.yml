@@ -82,6 +82,5 @@ jobs:
       run: |
         cd fp-arena
         rm -rf .dacecache tests/.dacecache
-        # Serial run: the tests compile SDFGs and share .dacecache build folders,
-        # which can race under xdist.
+        # tests/conftest.py gives each xdist worker its own DaCe build folder.
         OMP_NUM_THREADS=2 pytest -v -m "not gpu" -n auto tests/

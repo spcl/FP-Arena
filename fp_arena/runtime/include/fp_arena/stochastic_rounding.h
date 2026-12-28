@@ -1,18 +1,12 @@
 // Copyright 2024-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
-// Shared infrastructure for the FP-Arena stochastic-rounding (SR) types.
+// Shared code of the stochastic-rounding (SR) types.
 //
-// Stochastic rounding rounds a higher-precision value ``x`` to one of the two
-// adjacent representable values, with probability proportional to the distance
-// to each. For example, if ``x = 7.2`` and the representable neighbours are
-// ``7`` and ``8``, then ``x`` rounds to ``8`` with probability ``0.2`` and to
-// ``7`` with probability ``0.8``. Over many operations this removes the
-// systematic bias of round-to-nearest, which is the property of interest when
-// prototyping reduced-precision pipelines.
+// Stochastic rounding picks one of the two neighbours of a value. The closer
+// one is more likely: 7.2 rounds to 8 with probability 0.2. This removes the
+// bias of round-to-nearest.
 //
-// Everything here is header-only, ``__host__``/``__device__`` capable, and
-// performs no heap allocation, so the SR value types stay trivially copyable
-// drop-in replacements for ``float``/``double``.
+// Everything is header-only, runs on host and device and allocates nothing.
 #pragma once
 
 #include <cstddef>
@@ -34,10 +28,8 @@
 #define FP_ARENA_DEVICE_CODE
 #endif
 
-// The error-free transforms below (TwoSum etc.) rely on strict IEEE-754
-// rounding, which is incompatible with ``-ffast-math``. ``import fp_arena``
-// builds the SDFGs that use these types without it, so the transforms are exact
-// and need no ``volatile`` barriers.
+// The error-free transforms need strict IEEE rounding. ``import fp_arena``
+// builds without fast-math, so they need no ``volatile`` barriers.
 
 namespace fp_arena {
 namespace detail {
@@ -72,10 +64,9 @@ FP_ARENA_HD inline double fp_fma(double a, double b, double c) {
 //==========================================================================
 // Random number generation.
 //
-// The RNG state lives outside the value types (thread-local on the host,
-// derived from the device clock on the GPU), so the SR types themselves stay
-// trivially copyable. Quality is "good enough to decorrelate roundings", not
-// cryptographic.
+// The RNG state is outside the value types, so they stay trivially copyable. It
+// is thread-local on the host and comes from the device clock on the GPU. It
+// only needs to decorrelate roundings.
 //==========================================================================
 FP_ARENA_HD inline uint64_t splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ull;
@@ -132,15 +123,12 @@ FP_ARENA_HD inline uint32_t stochastic_round_to_integer(double q) {
 //==========================================================================
 // fp32 stochastic rounding: round a double to float.
 //
-// A double keeps 52 mantissa bits, a float 23, so 29 low mantissa bits are
-// dropped. Those 29 bits encode the exact position of ``x`` between its two
-// neighbouring floats. Adding a uniform 29-bit random value and then
-// truncating carries into the kept mantissa with probability equal to that
-// fractional position -- i.e. exactly the SR probability. This is pure integer
-// arithmetic, so it is immune to ``-ffast-math`` and runs identically on GPU.
+// A float drops 29 mantissa bits of a double. Adding a random 29-bit value and
+// truncating carries with exactly the SR probability. It is integer arithmetic
+// only.
 //
-// Below 2^-126 the float grid no longer shrinks with the binade: its spacing
-// stays 2^-149, and the encoding of a subnormal is its multiple of 2^-149.
+// Below 2^-126 the float spacing stays 2^-149, and a subnormal encodes its
+// multiple of 2^-149.
 //==========================================================================
 FP_ARENA_HD inline float stochastic_round_to_float(double x) {
     const uint64_t kExcessMask = 0x000000001FFFFFFFull;  // low 29 mantissa bits
@@ -171,11 +159,9 @@ FP_ARENA_HD inline float stochastic_round_to_float(double x) {
 //==========================================================================
 // fp16 (IEEE binary16) stochastic rounding: round a double to half bits.
 //
-// The half grid spacing at |x| is ``ulp = 2^(e - 10)`` with ``e`` the binade
-// of |x|, clamped at -14 so subnormals share the smallest normal spacing.
-// ``|x| / ulp`` scales by a power of two (exact) and lies below 2^11, so its
-// integer part ``m`` and fraction are exact; ``m`` rounds up with probability
-// equal to the fraction. Integer and bit arithmetic only, host and device.
+// The half spacing at |x| is ``2^(e - 10)``, with the binade ``e`` clamped at
+// -14 for subnormals. ``|x| / ulp`` is exact and below 2^11. Its integer part
+// rounds up with the probability of its fraction.
 //==========================================================================
 FP_ARENA_HD inline uint16_t stochastic_round_to_half_bits(double x) {
     uint64_t bits = f64_to_bits(x);
@@ -210,10 +196,8 @@ FP_ARENA_HD inline double half_bits_to_double(uint16_t h) {
 //==========================================================================
 // Deterministic binary16 conversion, round to nearest, ties to even.
 //
-// Pure integer bit manipulation on the IEEE-754 bit patterns (like the
-// storage formats), so it is exact under ``-ffast-math`` and rounds a double
-// to half exactly once: a native ``half(double)`` would round twice
-// (double -> float -> half).
+// It is integer arithmetic only, so fast-math cannot change it. It rounds once.
+// A native ``half(double)`` rounds twice, through float.
 //==========================================================================
 FP_ARENA_HD inline uint16_t round_to_half_bits(double x) {
     const uint64_t bits = f64_to_bits(x);
@@ -257,10 +241,8 @@ FP_ARENA_HD inline float round_to_half(double x) {
 //==========================================================================
 // fp64 stochastic rounding.
 //
-// There is no wider native type to round from, so the exact result of an
-// operation is captured as an unevaluated sum ``hi + lo`` (``hi`` is the
-// round-to-nearest result, ``lo`` the exact residual) via error-free
-// transforms. We then round ``hi`` toward the neighbour on ``lo``'s side with
+// No wider native type exists. Error-free transforms give the exact result as
+// ``hi + lo``. ``hi`` then moves to the neighbour on the side of ``lo`` with
 // probability ``|lo| / ulp``.
 //==========================================================================
 

@@ -8,7 +8,7 @@ from scipy import stats
 from search_common import fuse_stencil_maps, run_stencil_search
 
 from fp_arena.corpus.hdiff import hdiff
-from fp_arena.search import ExperimentConfig
+from fp_arena.search import ExperimentConfig, Target
 
 I, J, K = 2048, 1024, 512
 
@@ -28,7 +28,7 @@ def build_experiment(name: str) -> ExperimentConfig:
         program=sdfg,
         symbols={"I": I, "J": J, "K": K},
         inputs=INPUTS,
-        target="gpu",
+        target=Target.GPU,
         gpu_vectorize=True,
         gpu_block_size=(256, 1, 1),
     )

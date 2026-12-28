@@ -12,18 +12,21 @@ from fp_arena.search.config import (
     ErrorAnalysisConfig,
     ErrorBudget,
     ExperimentConfig,
+    Objective,
     PerformanceAnalysisConfig,
     PerturbationAnalysisConfig,
     PrecisionMap,
+    Target,
 )
 from fp_arena.search.inputs import Noise
-from fp_arena.search.knobs import Knob, KnobSelection, find_knobs
+from fp_arena.search.knobs import Knob, KnobKind, KnobSelection, find_knobs
 from fp_arena.search.results import (
     METRICS,
     ConstraintResult,
     ErrorResult,
     ErrorStats,
     Metric,
+    Outcome,
     PerfResult,
     PerturbationResult,
     SearchCandidate,
@@ -53,9 +56,12 @@ __all__ = [
     "ErrorStats",
     "ExperimentConfig",
     "Knob",
+    "KnobKind",
     "KnobSelection",
     "Metric",
     "Noise",
+    "Objective",
+    "Outcome",
     "PerfResult",
     "PerformanceAnalysisConfig",
     "PerturbationAnalysisConfig",
@@ -69,6 +75,7 @@ __all__ = [
     "SearchResult",
     "SelectionSearchConfig",
     "StoredResult",
+    "Target",
     "candidate_fp_arrays",
     "find_knobs",
     "format_search",

@@ -1,31 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Selection search
+Selection search.
 
-Flow:
+0. Pick the knobs and compile the reference.
+1. Screening perturbs each input and gives it an equal share of the error budget.
+2. Seed each input that is safe within its share. Start a chain for each wide seed.
+3. Order the queue by benefit. Big and insensitive arrays go first.
+4. Check the error of each candidate and time it if it passes. An infeasible config prunes everything below it.
+   A feasible one queues its neighbours one step lower. A config that fails to build lands in
+   ``SearchResult.failures``.
+5. Return the fastest feasible config and a log of every settled config.
 
-0. Enumerate and select the knobs; compile the reference once.
-1. Perturb each input at fp16/fp32 magnitude on the baseline SDFG, reserving an
-   equal error-amplitude share of the output budget for every searched input.
-2. Seed a per-input candidate for each input safe within that share, and start a
-   chain for each wide seed (all safe inputs, all fp32, all fp16).
-3. Prioritise by benefit (big, low-sensitivity arrays lowered first) defined by the scoring function.
-4. Evaluate: error-check each candidate and time it if it meets the numeric
-   limits; infeasible prunes its down-set, feasible expands its one-step-lower
-   neighbours. A candidate the precision pass refuses or that fails to build is recorded in
-   ``SearchResult.failures`` and skipped.
-5. Return the fastest measured feasible config, with a log of every config the
-   search settled (``SearchResult.evaluations``).
+``exhaustive`` replaces steps 2 to 4 with every config of the lattice. It is the ground truth.
 
-With ``exhaustive``, steps 2-4 are replaced by evaluating and timing every
-config of the lattice, the ground truth to compare a search against.
-
-Chains reach deep configs in big steps instead of one knob per round. A chain
-keeps a base (its last feasible config) and the knobs of its goal still open. It
-tries base + all open knobs; a pass becomes the new base, a fail is split into
-halves tried on the base, and a single knob that fails is retried one rung
-higher, or kept at its highest rung. A chain's configs do not expand
-their one-step neighbours. Only its final base does.
+A chain reaches deep configs in big steps. It keeps its last feasible config as a base and tries all open knobs
+on it. A pass becomes the new base. A fail splits the knobs in half. A single failing knob tries one rung higher.
+Only the final base expands to neighbours.
 """
 
 from __future__ import annotations
@@ -56,7 +46,7 @@ from dace.sdfg.validation import InvalidSDFGError
 
 from fp_arena.search.budget import check
 from fp_arena.search.config import (
-    OBJECTIVES,
+    Objective,
     ErrorBudget,
     ExperimentConfig,
     PrecisionMap,
@@ -73,6 +63,7 @@ from fp_arena.search.knobs import (
     _bits,
     DEFAULT_LADDER,
     CanonicalKey,
+    KnobKind,
     KnobSelection,
     canonical_typing,
     find_knobs,
@@ -82,18 +73,17 @@ from fp_arena.search.results import (
     ErrorStats,
     PerfResult,
     SearchCandidate,
+    Outcome,
     SearchEvaluation,
     SearchFailure,
     SearchResult,
 )
 from fp_arena.search.retarget import PrecisionRefusedError, resolve_vectorize_config
 from fp_arena.search.runner import (
-    _accumulate,
+    ErrorAccumulator,
     _checked_outputs,
     format_pins,
     _collect_outputs,
-    _finalize,
-    _new_acc,
     _sample_rngs,
     build_candidate_sdfg,
     compile_reference,
@@ -107,43 +97,30 @@ from fp_arena.search.timers import insert_timers, timer_categories
 @dataclass
 class SelectionSearchConfig:
     """
-    Search for the fastest per-knob precision assignment meeting ``budget``.
+    Find the fastest precision per knob that meets ``budget``.
 
     :param experiment: the program under test.
-    :param budget: the accuracy a config must deliver to be feasible.
-    :param noise: inputs to perturb for the budget's noise floor (only needed
-        when ``budget.from_perturbation`` is set).
-    :param knobs: which knobs are in scope (default sources only).
-    :param reference: the error analysis' high-precision reference.
-    :param ladder: the precision ladder, low precision to high.
-    :param n_samples: input realisations for error and screening.
-    :param n_warmup: untimed warmup invocations per timed config.
-    :param n_reps: timed repetitions per timed config.
-    :param objective: the timing phase to minimise, one of :data:`OBJECTIVES`.
-    :param compute_budget: max distinct programs to compile; ``None`` runs to
-        exhaustion.
-    :param measure_workers: number of unpinned *measurement* worker processes when
-        ``devices`` is ``None`` (CPU / testing); ignored when ``devices`` is given.
-    :param devices: GPU ids to pin measurement workers to via
-        ``CUDA_VISIBLE_DEVICES`` -- one worker per id, each owning its device
-        exclusively.
-    :param compile_workers: size of the compile pool that builds and
-        compiles candidates ahead of the measurement workers. ``None`` uses
-        ``os.cpu_count() - <measurement workers>``.
-    :param compile_ahead: per measurement slot, how many configs being keyed
-        plus programs compiling or waiting for a slot are allowed. Bounds how far
-        compilation runs ahead of measurement, so configs are picked from the
-        queue with recent results (pruning, best-first order) in hand.
-    :param grade_cpus_per_device: with ``devices``, each measurement worker is
-        pinned to this many CPUs
-    :param keep_builds: keep each candidate's build folder after it is graded.
-    :param prune_above_feasible: also skip configs a feasible config lowers at
-        least as far (covered: known to pass, assumed no faster). Finds the
-        most-lowered feasible configs and stops, instead of the fastest overall.
-    :param exhaustive: evaluate every config of the lattice, without seeds,
-        chains or pruning, and time every config, feasible or not.
-    :param name: database/report name; defaults to the experiment's.
-
+    :param budget: the accuracy a feasible config must have.
+    :param noise: inputs to perturb for the noise floor. Only ``budget.from_perturbation`` needs it.
+    :param knobs: the knobs in scope, by default the sources.
+    :param reference: the reference precision.
+    :param ladder: the precisions, low to high.
+    :param n_samples: input samples for error and screening.
+    :param n_warmup: untimed calls per timed config.
+    :param n_reps: timed calls per timed config.
+    :param objective: the timing phase to minimise.
+    :param compute_budget: maximum number of compiled programs. ``None`` has no limit.
+    :param measure_workers: number of unpinned measurement workers without ``devices``.
+    :param devices: GPU ids. Each gets one measurement worker of its own.
+    :param compile_workers: size of the compile pool. ``None`` takes the cores the measurement workers leave.
+    :param compile_ahead: how far compilation runs ahead, per measurement slot. A small value lets recent
+        results prune and reorder the queue.
+    :param grade_cpus_per_device: CPUs per measurement worker with ``devices``.
+    :param keep_builds: keep each build folder.
+    :param prune_above_feasible: also skip configs that a feasible config lowers at least as far. It finds the
+        most lowered feasible configs, not the fastest.
+    :param exhaustive: evaluate and time every config.
+    :param name: report name, by default the experiment's.
     """
 
     experiment: ExperimentConfig
@@ -155,7 +132,7 @@ class SelectionSearchConfig:
     n_samples: int = 1
     n_warmup: int = 1
     n_reps: int = 10
-    objective: str = "total"
+    objective: Objective = Objective.TOTAL
     compute_budget: int | None = None
     measure_workers: int = 1
     devices: list[int] | None = None
@@ -168,10 +145,7 @@ class SelectionSearchConfig:
     name: str | None = None
 
     def __post_init__(self) -> None:
-        if self.objective not in OBJECTIVES:
-            raise ValueError(
-                f"Unknown objective {self.objective!r}; expected one of {list(OBJECTIVES)}"
-            )
+        self.objective = Objective(self.objective)
         if self.exhaustive and self.prune_above_feasible:
             raise ValueError("exhaustive and prune_above_feasible exclude each other")
 
@@ -183,12 +157,12 @@ Config = dict[str, str]
 @dataclass(eq=False)
 class _Chain:
     """
-    One wide seed, lowered in big steps.
+    One wide seed.
 
-    :param label: the seed's name, for the log.
-    :param base: the chain's last feasible config.
-    :param open: the goal's knobs not lowered in ``base`` yet, with their target rung.
-    :param done: nothing is open any more; ``base`` is the chain's result.
+    :param label: the seed's name.
+    :param base: the last feasible config.
+    :param open: the knobs not yet lowered in ``base``, with their target.
+    :param done: nothing is open. ``base`` is the result.
     """
 
     label: str
@@ -198,10 +172,7 @@ class _Chain:
 
 
 class _PriorityQueue:
-    """
-    Items by rank, lowest first, ties in insertion order. ``put`` inserts an
-    item or moves it up to a lower rank; its old entry is skipped when it comes up.
-    """
+    """Lowest rank first, ties in insertion order. ``put`` adds an item or raises its priority."""
 
     def __init__(self) -> None:
         self._heap: list[tuple[tuple[bool, float], int, Hashable, Any]] = []
@@ -231,11 +202,10 @@ class _PriorityQueue:
 @dataclass(eq=False)
 class _Job:
     """
-    One program (canonical key) in flight and the configs waiting for its
-    result: the first is graded, the others take its result.
+    One program in flight and the configs that wait for it. The first one is graded and the others share its
+    result.
 
-    :param state: ``"compiling"``, ``"ready"`` (built, waiting for a slot) or
-        ``"grading"``.
+    :param state: ``"compiling"``, ``"ready"`` or ``"grading"``.
     """
 
     key: CanonicalKey
@@ -256,9 +226,8 @@ def _build_samples(
     folder: Path,
 ) -> None:
     """
-    Generate the error samples once and run the reference on each. Sample ``i``'s
-    read inputs (in memory order) and reference outputs go to ``folder/i``, for
-    all measurement workers to share.
+    Make the samples once and run the reference on them. Sample ``i`` goes to ``folder/i``, which all
+    measurement workers share.
     """
     reads, _ = experiment.program.read_and_write_sets()
     outputs = _checked_outputs(experiment)
@@ -280,11 +249,7 @@ def _build_samples(
 
 class _Slot:
     """
-    One evaluation slot, owning a single device (or a CPU slot).
-
-    The samples are the files :func:`_build_samples` wrote, mapped read-only and
-    shared by all slots. Each run gets its arguments in one working buffer
-    owned by the slot.
+    One device or CPU slot. It maps the sample files read-only and runs each config in one buffer of its own.
     """
 
     def __init__(
@@ -330,20 +295,17 @@ class _Slot:
     def grade_and_time(
         self, build_folder: str, pin_map: PrecisionMap
     ) -> tuple[dict[str, ErrorStats], PerfResult | None]:
-        """
-        Grade the candidate compiled into ``build_folder`` against the reference
-        and, when it meets the numeric limits (or ``time_all`` is set), time it.
-        """
+        """Check the built candidate against the reference. Time it if it passes, or if ``time_all`` is set."""
         csdfg = load_precompiled_sdfg(build_folder)
         sdfg = csdfg.sdfg
-        accs = {name: _new_acc() for name in self.outputs}
+        accs = {name: ErrorAccumulator() for name in self.outputs}
         for i, (_, ref_out) in enumerate(self._samples):
             cand_args = self._load(i)
             csdfg(**cand_args)
             cand_out = _collect_outputs(self.experiment, cand_args, self.outputs)
             for name in self.outputs:
-                _accumulate(accs[name], ref_out[name], cand_out[name])
-        errors = {name: _finalize(a) for name, a in accs.items()}
+                accs[name].add(ref_out[name], cand_out[name])
+        errors = {name: a.stats() for name, a in accs.items()}
         perf: PerfResult | None = None
         if self.time_all or all(c.ok for c in check(errors, self.limits)):
             rng = _sample_rngs(self.experiment.seed, 1)[0]
@@ -374,8 +336,7 @@ _WORKER: dict[str, Any] = {}
 
 
 def _worker_dace_config(experiment: ExperimentConfig) -> None:
-    """DaCe config shared by the compile pool, the measurement workers and the
-    reference build. The CUDA stream setting affects codegen, so all must match."""
+    """The DaCe config of all processes. The CUDA stream setting changes the code, so all must agree."""
     dace.Config.set("compiler", "use_cache", value=True)
     if experiment.target == "gpu":
         dace.Config.set("compiler", "cuda", "max_concurrent_streams", value=-1)
@@ -579,7 +540,7 @@ def run_search(
     highest = {k.name: k.highest for k in knobs}
     sizes = _array_sizes(exp, names)
 
-    source_knobs = [k for k in knobs if k.kind == "source"]
+    source_knobs = [k for k in knobs if k.kind == KnobKind.SOURCE]
     screening = screen(exp, cfg.budget, cfg.noise, source_knobs, cfg.n_samples, store)
     screening_s = time.monotonic() - t0
     limits = screening.limits
@@ -588,7 +549,7 @@ def run_search(
 
     root_key = canonical_typing(exp, root)
     root_pins = {} if root_key == canonical_typing(exp, {}) else root
-    # Without its pin, anything the program writes follows its inputs down and only an unwritten input keeps its type.
+    # Without a pin, a written array follows its inputs down. Only an unwritten input keeps its type.
     _, writes = exp.program.read_and_write_sets()
     implied = {
         k.name
@@ -636,11 +597,8 @@ def run_search(
 
     queue = _PriorityQueue()  # configs to key and build, by vec
     visited: set[tuple[int, ...]] = set()  # traversal dedup, over the config lattice
-    # evaluated: builds started (the compute budget); compiled/graded: finished;
-    # cached: dedup hits, resolved by an earlier config's result; failed: configs
-    # whose program does not build (their own build or a known failing one);
-    # covered: skipped as known to pass (prune_above_feasible); pruned_built:
-    # builds thrown away because all their configs were pruned or covered after it.
+    # evaluated counts started builds, the compute budget. cached counts dedup hits. pruned_built
+    # counts builds that no config needed any more.
     stats = {
         "evaluated": 0,
         "compiled": 0,
@@ -652,8 +610,8 @@ def run_search(
         "failed": 0,
         "timed": 0,
     }
-    # Every resolved config's outcome (pruned and failed builds count as
-    # infeasible, covered ones as feasible) and the chains waiting on a queued one.
+    # Outcome of every settled config, and the chains that wait on a queued one. Pruned and failed
+    # count as infeasible, covered as feasible.
     outcome: dict[tuple[int, ...], bool] = {}
     waiters: dict[tuple[int, ...], list[tuple[_Chain, frozenset[str]]]] = {}
     # What first queued each visited config, and every settled config in order.
@@ -675,7 +633,7 @@ def run_search(
 
     def record(
         config: Config,
-        result: str,
+        result: Outcome,
         cached: bool = False,
         errors: dict[str, ErrorStats] | None = None,
         perf: PerfResult | None = None,
@@ -706,21 +664,18 @@ def run_search(
         return (vec(config) not in waiters, -score(config))
 
     def skip(config: Config) -> bool:
-        """Settle ``config`` without building it when its outcome is known: pruned
-        (fails like an infeasible config it lowers at least as far) or covered
-        (passes like a feasible config that lowers it at least as far). A covered
-        config is not expanded.
-        An exhaustive search skips nothing."""
+        """Settle ``config`` without a build if its outcome is known. A pruned config fails and a covered config
+        passes. Neither expands. An exhaustive search skips nothing."""
         if cfg.exhaustive:
             return False
         if dominated(config):
             stats["pruned"] += 1
-            record(config, "pruned")
+            record(config, Outcome.PRUNED)
             resolve(config, False)
             return True
         if covered(config):
             stats["covered"] += 1
-            record(config, "covered")
+            record(config, Outcome.COVERED)
             resolve(config, True)
             return True
         return False
@@ -827,11 +782,8 @@ def run_search(
     perf_cache: dict[CanonicalKey, PerfResult] = {}
     failed_keys: set[CanonicalKey] = set()  # never recompile a config that failed
     failures: list[SearchFailure] = []
-    # Pipeline: a config is keyed, then subscribes to the job of its program (one
-    # build and grading per canonical key). The job compiles on the compile pool,
-    # waits in ``ready`` for a measurement slot, and its result settles every
-    # subscriber. A job ranks as its best subscriber, so a chain waiting on any of
-    # them moves it up.
+    # Each config is keyed and joins the job of its program. The job compiles, waits for a slot and
+    # settles all its configs. A job ranks as its best config.
     jobs: dict[CanonicalKey, _Job] = {}
     job_of: dict[tuple[int, ...], _Job] = {}  # subscribed config -> its job
     key_futs: dict[cf.Future[CanonicalKey], Config] = {}
@@ -905,17 +857,17 @@ def run_search(
         perf: PerfResult | None,
         cached: bool = False,
     ) -> None:
-        """Fold one config's result in. ``perf`` is this config's own timing, or
-        ``None`` when it was over the numeric budget or this is a dedup hit (its
-        timing, if any, already sits in ``perf_cache``). ``cached``: a dedup hit,
-        never built itself."""
+        """Record one result. ``perf`` is ``None`` over budget or on a dedup hit. ``cached`` means the config was
+        never built."""
         ok = _feasible(errors, limits, cfg.budget)
         if key in perf_cache:
             perf = perf_cache[key]  # dedup: reuse the timing
         elif perf is not None:
             perf_cache[key] = perf
             stats["timed"] += 1
-        record(config, "feasible" if ok else "infeasible", cached, errors, perf)
+        record(
+            config, Outcome.FEASIBLE if ok else Outcome.INFEASIBLE, cached, errors, perf
+        )
         if ok:
             if cfg.prune_above_feasible:
                 feasible.append(vec(config))
@@ -995,9 +947,8 @@ def run_search(
         if folder is not None and not cfg.keep_builds:
             removals.append(cleaner.submit(lambda: shutil.rmtree(folder)))
 
-    # A graded candidate's library stays mapped in its grade worker (a C++ library is rarely unloadable), and NFS
-    # refuses to remove a folder holding a mapped file. Graded folders wait here until their pool's workers exit:
-    # the pool is recycled after GRADES_PER_WORKER grades per slot.
+    # A grade worker keeps the library mapped, and NFS cannot remove a mapped file. So folders are
+    # removed after the pool restarts, every GRADES_PER_WORKER grades per slot.
     mapped: list[str] = []
     recycle_after = None if cfg.keep_builds else GRADES_PER_WORKER * n_slots
 
@@ -1045,7 +996,7 @@ def run_search(
         mapped.append(root_folder)
         errors_cache[root_key] = root_errors
         if not _feasible(root_errors, limits, cfg.budget):
-            record(root, "infeasible", errors=root_errors, perf=root_perf)
+            record(root, Outcome.INFEASIBLE, errors=root_errors, perf=root_perf)
             return _finish(
                 SearchResult(
                     best=None,
@@ -1069,7 +1020,7 @@ def run_search(
         perf_cache[root_key] = root_perf
         stats["timed"] += 1
         root_ms = _objective_ms(root_perf, cfg.objective)
-        record(root, "feasible", errors=root_errors, perf=root_perf)
+        record(root, Outcome.FEASIBLE, errors=root_errors, perf=root_perf)
         update_best(root, root_perf, cached=False)
         outcome[vec(root)] = True
         if cfg.prune_above_feasible:
@@ -1113,7 +1064,7 @@ def run_search(
                 return
             if key in failed_keys:  # same program, same build failure
                 stats["failed"] += 1
-                record(config, "failed", cached=True)
+                record(config, Outcome.FAILED, cached=True)
                 resolve(config, False)
                 return
             job = jobs.get(key)
@@ -1134,7 +1085,7 @@ def run_search(
             warnings.warn(f"Skipping config {pins}: it failed to build.\n{text}", stacklevel=3)
             for i, config in enumerate(configs):
                 stats["failed"] += 1
-                record(config, "failed", cached=i > 0)
+                record(config, Outcome.FAILED, cached=i > 0)
                 resolve(config, False)
 
         def finish(job: _Job) -> None:

@@ -138,10 +138,7 @@ class _ZerosGenerator:
 
 
 class _ReplicatedGenerator:
-    """``source`` with its 100 columns replicated to ``klon``.
-
-    A class, not a closure, so the config pickles to the search's spawned workers.
-    """
+    """``source``'s 100 columns repeated to ``klon``. It is a class, so the config pickles to the search workers."""
 
     def __init__(self, source: np.ndarray, klon: int):
         self.source = source

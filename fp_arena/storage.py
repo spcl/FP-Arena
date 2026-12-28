@@ -1,20 +1,15 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Storage floats on the host: the format description and a numpy encode/decode.
+Storage floats on the host: the format and a numpy encode and decode.
 
-A storage float has ``e`` exponent bits, ``m`` mantissa bits and (by default) a
-sign bit, and is held in the smallest unsigned integer that fits. It is only a
-storage format: values are decoded to ``float``/``double`` before computing.
-This module is the reference for the C++ ``fp_arena::storage_float<E, M, Signed>``
-(``runtime/include/fp_arena/storage_float.h``) and has the same semantics:
+This module is the reference for ``fp_arena::storage_float`` in C++. Both follow these rules.
 
-* bias ``2^(e-1) - 1``; exponent field 0 is +-0, every other field (the all-ones
-  one included) is a normal binade; no subnormals, infinities or NaNs;
-* encoding rounds to nearest, ties to even; ``|x| > max`` (also inf and NaN)
-  saturates to +-max; ``|x| < min_normal`` goes to the nearer of 0 and
-  min_normal (a tie goes to 0); without a sign bit negative values encode as 0.
-
-Arrays of a storage float are plain unsigned-integer arrays of its bits.
+* The bias is ``2^(e-1) - 1``. Exponent field 0 is zero. Every other field is normal, the all-ones one included.
+  There are no subnormals, infinities or NaNs.
+* Encoding rounds to nearest, ties to even.
+* ``|x| > max`` saturates to ``max`` with the sign of ``x``. So do infinities and NaNs.
+* ``|x| < min_normal`` goes to the nearer of 0 and ``min_normal``. A tie goes to 0.
+* Without a sign bit, negative values encode as 0.
 """
 
 from __future__ import annotations
@@ -81,7 +76,7 @@ class StorageFormat:
 
     @property
     def compute_dtype(self) -> np.dtype:
-        """float32 if every value is a normal float32 (as in C++ ``compute_type``), else float64."""
+        """float32 if every value is a normal float32, else float64. C++ ``compute_type`` does the same."""
         fits = self.m <= 23 and self.min_exponent >= -126 and self.max_exponent <= 127
         return np.dtype(np.float32 if fits else np.float64)
 
@@ -158,8 +153,7 @@ class StorageFormat:
 def encode(x: npt.ArrayLike, fmt: StorageFormat) -> np.ndarray:
     """Round ``x`` to ``fmt``; returns the bits as an array of ``fmt.storage_dtype``.
 
-    ``x`` is converted to float64 first (exact for float16/float32 inputs), then
-    rounded once.
+    ``x`` goes to float64 first, which is exact for float16 and float32. It then rounds once.
     """
     x = np.asarray(x, dtype=np.float64)
     shift, max_src, min_normal_src, half_min_src, rebias = fmt._encode_constants
