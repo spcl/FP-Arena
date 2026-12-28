@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Drivers that execute the experiment kinds.
+The analysis drivers.
 
-* :func:`run_performance` -- compile each precision point and time it.
-* :func:`run_error` -- dual-execute each point against a high-precision reference (lockstep on identical inputs).
-* :func:`run_perturbation` -- perturb one input at a time and compare against the clean run at the same precision point.
+* :func:`run_performance` times each precision point.
+* :func:`run_error` runs each point and a high-precision reference on the same inputs.
+* :func:`run_perturbation` perturbs one input at a time and compares with the clean run.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ from fp_arena.search.timers import (
 
 
 def _copy_args(args: dict[str, Any]) -> dict[str, Any]:
-    """Independent copy of the array arguments; scalars/symbols pass through."""
+    """Copies the arrays. Scalars and symbols pass through."""
     return {
         k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v)
         for k, v in args.items()
@@ -61,16 +61,14 @@ def _copy_args(args: dict[str, Any]) -> dict[str, Any]:
 def _reset_arrays(
     working: dict[str, Any], source: dict[str, Any], names: set[str] | None = None
 ) -> None:
-    """Refill ``working``'s array buffers in place from ``source`` (only ``names``, if given)."""
+    """Copy ``source``'s arrays into ``working``, only ``names`` if given."""
     for k, v in source.items():
         if isinstance(v, np.ndarray) and (names is None or k in names):
             working[k][...] = v
 
 
 def _sample_rngs(seed: int, n: int) -> list[np.random.Generator]:
-    """
-    ``n`` independent, reproducible per-sample generators from one base seed.
-    """
+    """``n`` independent, reproducible generators from one seed."""
     return [
         np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(n)
     ]
@@ -206,7 +204,7 @@ def format_pins(precision: PrecisionMap) -> str:
 
 
 def _output_arrays(sdfg: dace.SDFG) -> list[str]:
-    """Non-transient written array names -- the arrays error metrics are reduced over."""
+    """The written argument arrays, which errors are computed on."""
     _, writes = sdfg.read_and_write_sets()
     return sorted(
         name
@@ -247,7 +245,7 @@ _TAG_BUDGET = 120
 
 
 def _pin_tag(pin_map: PrecisionMap) -> str:
-    """Identifier-safe tag naming a precision point's build folder."""
+    """The build folder tag of a precision point."""
 
     if not pin_map:
         return "baseline"
@@ -274,7 +272,7 @@ def finish_build(experiment: ExperimentConfig, sdfg: dace.SDFG, tag: str) -> Non
 def compile_reference(
     experiment: ExperimentConfig, reference: str | dict[str, str]
 ) -> CompiledSDFG:
-    """Build and compile the high-precision reference SDFG once."""
+    """Build and compile the reference."""
     sdfg = fresh_sdfg(experiment)
     apply_reference(sdfg, reference, experiment.promotion_rules)
     finish_build(experiment, sdfg, "reference")
@@ -283,10 +281,7 @@ def compile_reference(
 
 def build_candidate_sdfg(experiment: ExperimentConfig, pin_map: PrecisionMap) -> dace.SDFG:
     """
-    Retarget one precision point into its own SDFG (unique build folder).
-
-    Returns the SDFG, not the compiled handle, so the caller can insert timers
-    (:func:`fp_arena.search.timers.insert_timers`) before ``.compile()``.
+    One precision point as its own SDFG. It is not compiled yet, so the caller can insert timers first.
     """
     sdfg = fresh_sdfg(experiment)
     apply_precision(sdfg, pin_map, experiment.promotion_rules, experiment.storage_only)
@@ -314,14 +309,10 @@ def measure(
     written: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Run ``n_warmup`` untimed then ``n_reps`` timed invocations, then reduce the
-    timer buffer into the per-rep :class:`PerfResult` timing kwargs.
+    Run ``n_warmup`` untimed and ``n_reps`` timed calls and return the timing fields of :class:`PerfResult`.
 
-    The buffer is reset up front, so earlier invocations of ``csdfg`` (e.g. the
-    search's error grading) are discarded -- only the reps here are timed.
-    ``csdfg`` is finalized here; the caller must not run or finalize it again.
-
-    ``initial_args`` reuses inputs the caller already built.
+    It resets the timers first, so earlier calls do not count. It finalizes ``csdfg``, so do not use it again.
+    ``initial_args`` reuses inputs the caller built.
     """
     reset_timers(csdfg)
     if initial_args is None:
@@ -396,10 +387,8 @@ def run_perturbation(
     cfg: PerturbationAnalysisConfig, store: ResultStore | None = None
 ) -> list[PerturbationResult]:
     """
-    Measure per-array output sensitivity to input noise: for each precision
-    point, execute clean and perturbed inputs (one noisy array at a time) on the
-    same compiled SDFG and reduce the output deviation over ``cfg.n_samples``
-    input realisations. One result per (precision point, perturbed input).
+    Run each precision point clean and with one noisy input at a time. One result per point and input, over
+    ``cfg.n_samples`` samples.
     """
     if not cfg.noise:
         raise ValueError(
@@ -463,13 +452,8 @@ def run_error(
     cfg: ErrorAnalysisConfig, store: ResultStore | None = None
 ) -> list[ErrorResult]:
     """
-    Measure per-array error of each precision point, optionally appending to
-    ``store`` database.
-
-    Samples are the outer loop: every point is compiled up front, then each
-    input realisation is executed by the reference and by every candidate in
-    lockstep and folded into that point's accumulator. Only one sample is ever
-    resident, so memory is flat in ``n_samples``.
+    The error of each precision point. All points compile first. Each sample then runs on the reference and on
+    every point, so memory does not grow with ``n_samples``.
     """
     exp = cfg.experiment
     results: list[ErrorResult] = []
@@ -484,7 +468,7 @@ def run_error(
         compile_candidate(exp, pin_map)
         for pin_map in tqdm(cfg.precisions, desc="compiling", unit="pt")
     ]
-    # One accumulator per (precision point, written array); the samples fold in.
+    # One accumulator per precision point and output
     accs = [{name: ErrorAccumulator() for name in outputs} for _ in cfg.precisions]
 
     for rng in tqdm(
@@ -496,8 +480,7 @@ def run_error(
         args = make_call_args(exp.program, exp, rng, cfg.noise, reads=reads)
         ref_args = _copy_args(args)
         ref_csdfg(**ref_args)
-        # Only the reference's written arrays are compared against; dropping the
-        # rest keeps the read-only inputs from being held a third time over.
+        # Keep only the outputs, so the inputs are not held a third time
         ref_out = _collect_outputs(exp, ref_args, outputs)
         del ref_args
         cand_args = _copy_args(args)
@@ -511,7 +494,7 @@ def run_error(
                 accs[i][name].add(ref_out[name], cand_out[name])
 
     if cfg.n_samples > 0:
-        # Release each point's persistent (on GPU, device-resident) state.
+        # Release persistent state, which lives on the device on GPU
         ref_csdfg.finalize()
         for csdfg in candidates:
             csdfg.finalize()

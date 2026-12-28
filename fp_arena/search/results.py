@@ -1,8 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""
-Result records returned by the analysis drivers, one per precision point. Each is
-a pydantic model, stored and loaded as JSON by the results database.
-"""
+"""The result records. They are pydantic models, stored as JSON."""
 
 from __future__ import annotations
 
@@ -18,10 +15,7 @@ from fp_arena.search.knobs import Knob
 
 
 class Record(BaseModel):
-    """
-    Base of the stored records. Non-finite floats (a ``-inf`` SNR) are written as
-    the JSON constants ``-Infinity`` / ``NaN`` and read back.
-    """
+    """Non-finite floats become the JSON constants ``-Infinity`` and ``NaN``."""
 
     model_config = ConfigDict(extra="forbid", ser_json_inf_nan="constants")
 
@@ -30,7 +24,7 @@ class ErrorStats(Record):
     """
     Error metrics of an array versus a reference, reduced over elements and samples.
 
-    Calculations use the error vector `e` (array - reference) and the reference vector `r`.
+    ``e`` is array minus reference and ``r`` is the reference.
 
     Metrics
     -------
@@ -74,9 +68,7 @@ def proportional(floor: float, factor: float) -> float:
 
 def power_decibels(floor: float, factor: float) -> float:
     """
-    ``factor`` times the error, for a power ratio in dB: scaling the error
-    vector by ``factor`` scales its power by ``factor**2``, i.e. costs
-    ``20*log10(factor)`` dB.
+    ``factor`` times the error, for a power ratio in dB. It costs ``20*log10(factor)`` dB.
     """
     return floor - 20.0 * math.log10(factor)
 
@@ -84,12 +76,10 @@ def power_decibels(floor: float, factor: float) -> float:
 @dataclass(frozen=True)
 class Metric:
     """
-    How one :class:`ErrorStats` field behaves as a budget constraint.
+    How an :class:`ErrorStats` field acts as a constraint.
 
-    :param higher_is_better: whether a *larger* value means the more accurate
-        result. Sets the direction of every comparison against a limit.
-    :param scale: turns a measured error into the limit meaning "allow
-        ``factor`` times that much error", as ``(floor, factor) -> limit``.
+    :param higher_is_better: a larger value is more accurate.
+    :param scale: ``(floor, factor) -> limit``, the limit that allows ``factor`` times the error.
     """
 
     higher_is_better: bool = False
@@ -108,8 +98,7 @@ class Metric:
         return value >= limit if self.higher_is_better else value <= limit
 
 
-#: Every metric a budget can constrain, i.e. every :class:`ErrorStats` field.
-#: A new field has to be entered here before it can be used as a constraint.
+# Every metric a budget can use. Add each new ErrorStats field here.
 METRICS: dict[str, Metric] = {
     "abs_mean": Metric(),
     "rel_mean": Metric(),
@@ -127,9 +116,7 @@ METRICS: dict[str, Metric] = {
 
 class PerfResult(Record):
     """
-    Per-repetition phase timings (milliseconds) for one precision point, with
-    ``total = h2d + cast_in + kernel + cast_out + d2h``. Only raw lists are kept;
-    derive medians/etc. from them.
+    Phase timings in milliseconds per repetition. ``total`` is the sum of the other phases.
     """
 
     precision: PrecisionMap
@@ -157,10 +144,7 @@ class ErrorResult(Record):
 
 
 class PerturbationResult(Record):
-    """
-    Per-array output deviation induced by perturbing the single input
-    ``perturbed``, versus the clean run at the same precision point.
-    """
+    """Output deviation after noise on the input ``perturbed``, against the clean run."""
 
     precision: PrecisionMap
     perturbed: str
@@ -170,12 +154,7 @@ class PerturbationResult(Record):
 
 
 class ConstraintResult(Record):
-    """
-    One budget constraint checked on one output array of one precision point.
-
-    ``ok`` is set if ``value`` stays inside ``limit``, in whichever direction
-    the metric's :class:`Metric` calls accurate.
-    """
+    """One constraint on one output of one precision point."""
 
     metric: str
     array: str
@@ -200,7 +179,7 @@ class SearchCandidate(Record):
 
 
 class SearchFailure(Record):
-    """One config the search could not evaluate because it failed to build or the precision pass refused."""
+    """A config that did not build or that the precision pass refused."""
 
     #: The pins of the config that failed.
     precision: PrecisionMap
@@ -227,8 +206,7 @@ class SearchEvaluation(Record):
     ``COVERED`` is lowered at least as far by a feasible config (``prune_above_feasible`` only). ``FAILED`` did
     not build. The last three have no errors and no timing.
 
-    The search stores each one as its own row as soon as it is settled, so the
-    log of a search that is killed before it finishes is kept.
+    The search stores each one at once, so a killed search keeps its log.
     """
 
     #: The pins that rebuild its program, ``{}`` for the unmodified one. Left out are only
