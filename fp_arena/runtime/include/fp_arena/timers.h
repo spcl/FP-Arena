@@ -1,7 +1,7 @@
 // Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
-// Header-only phase timers: the runner brackets each SDFG phase with start/stop
-// tasklets, read back over the C ABI (fp_arena_timer_*).
+// Phase timers. Start and stop tasklets bracket each SDFG phase. The
+// fp_arena_timer_* functions read them back.
 //
 #pragma once
 

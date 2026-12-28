@@ -1,28 +1,25 @@
 // Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
-// ``fp_arena::storage_float<E, M, Signed>`` -- a floating-point *storage* format
-// with ``E`` exponent bits, ``M`` mantissa bits and an optional sign bit, held in
-// the smallest unsigned integer that fits (``uint8/16/32/64_t``).
+// ``fp_arena::storage_float<E, M, Signed>`` is a storage format with ``E``
+// exponent bits, ``M`` mantissa bits and an optional sign bit, held in the
+// smallest unsigned integer that fits.
 //
-// The type is for storage only: it has no arithmetic or comparison operators,
-// and converting it to ``float``/``double`` is explicit. A value is decoded to a
-// native type before it takes part in any computation, and encoded again when
-// stored; using a storage float as a number without the cast is a compile error.
+// It has no arithmetic or comparisons. A value is decoded to a native type
+// before a computation. Using it as a number without that cast does not
+// compile.
 //
-// Format (v1): bias ``2^(E-1) - 1``; an exponent field of 0 encodes +-0; every
-// other exponent field, the all-ones one included, is an ordinary binade
-// ``+-(1 + m / 2^M) * 2^(f - bias)``. There are no subnormals, infinities or NaNs.
+// The bias is ``2^(E-1) - 1``. Exponent field 0 is zero. Every other field is
+// normal, the all-ones one included. There are no subnormals, infinities or
+// NaNs.
 //
-// Encoding rounds to nearest, ties to even, with one rounding from the source
-// value:
-//   * ``|x| > max`` (also +-inf and NaN, which are not representable) -> +-max;
-//   * ``|x| < min_normal`` -> the nearer of 0 and min_normal (a tie goes to 0);
-//   * without a sign bit, negative values encode as 0.
-// It uses integer arithmetic on the IEEE bit pattern only (positive IEEE floats
-// order like their bits), so it is exact under ``-ffast-math`` as well.
+// Encoding rounds once, to nearest, ties to even:
+// * ``|x| > max``, infinities and NaNs give +-max.
+// * ``|x| < min_normal`` gives the nearer of 0 and min_normal. A tie gives 0.
+// * Without a sign bit, negative values give 0.
+// It uses integer arithmetic only, so fast-math cannot change it.
 //
-// Decoding is exact into ``compute_type``: ``float`` when every value of the
-// format is a normal float, ``double`` otherwise.
+// Decoding is exact into ``compute_type``. That is ``float`` if every value is
+// a normal float, else ``double``.
 #pragma once
 
 #include <cstdint>
