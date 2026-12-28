@@ -2,25 +2,22 @@
 """
 Derive a storage float format for every CloudSC argument array from its physical range and uncertainty.
 
-For each array ``SPEC`` gives
+``SPEC`` gives for each array:
 
-* ``hi``: the largest magnitude the quantity can take;
-* ``floor``: the smallest non-zero magnitude that still matters (below it a value may go to 0 or to
-  ``min_normal``). It sits below the code's thresholds (``RLMIN = RAMIN = 1e-8``, ``RICEINIT = 1e-12``;
-  rates are multiplied by ``PTSPHY = 3600 s``);
-* ``unc``: the uncertainty of the quantity, ``{"rel": r}`` or ``{"abs": u}`` (in its units). For measured
-  quantities it is the observation uncertainty; for model-internal ones (tendencies, convective inputs,
-  diagnostic fluxes) an estimate of the model uncertainty. Where a range of values is plausible, the
-  lower one is used.
+* ``hi``: the largest magnitude;
+* ``floor``: the smallest magnitude that matters. It lies below the thresholds of the code
+  (``RLMIN = RAMIN = 1e-8``, ``RICEINIT = 1e-12``, rates times ``PTSPHY = 3600 s``);
+* ``unc``: ``{"rel": r}`` or ``{"abs": u}``. Measured quantities take the observation uncertainty. Model-internal
+  ones take an estimate of the model uncertainty. The lower value of a plausible range wins.
 
-The format is the smallest one that holds the range and whose ulp is not above the uncertainty:
+The format is the smallest one that holds the range and resolves the uncertainty:
 
-* exponent bits ``e``: the fewest with ``max >= hi`` and ``min_normal <= floor``;
-* mantissa bits ``m``: the fewest with ``ulp(x) <= unc`` for every ``x`` up to ``hi``: ``2^-m <= r``
-  for a relative uncertainty, ``2^(floor(log2 hi) - m) <= u`` for an absolute one.
+* ``e``: the fewest exponent bits with ``max >= hi`` and ``min_normal <= floor``;
+* ``m``: the fewest mantissa bits with ``ulp(x) <= unc`` up to ``hi``. That is ``2^-m <= r`` or
+  ``2^(floor(log2 hi) - m) <= u``.
 
-Every format keeps its sign bit. The script checks each format against ``input.h5`` and
-``reference.h5`` (the data maxima must fit) and writes ``formats.json``.
+Every format keeps its sign bit. The script checks each format against the maxima in ``input.h5`` and
+``reference.h5`` and writes ``formats.json``.
 
 Usage::
 

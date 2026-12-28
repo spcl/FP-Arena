@@ -72,9 +72,8 @@ def main() -> None:
     experiment = build_experiment(f"cloudsc_{tag}")
     sdfg = experiment.program
 
-    # A point is feasible when its end-of-step state (and with --all-outputs
-    # every written array) stays at least as close to fp64 as one step and two
-    # half steps are to each other (variance SNR).
+    # A feasible point stays at least as close to fp64 as one step and two half steps are to each
+    # other, in variance SNR.
     floor = timestep_snr_floor(sdfg, nsub=2, dt=PTSPHY, outputs=args.all_outputs)
     for state, db in floor.items():
         print(f"  noise floor {state:10s} {db:7.2f} dB")

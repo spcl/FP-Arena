@@ -1,25 +1,10 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Overhead and accuracy of storage floats against native types, on the corpus kernels.
+Overhead and accuracy of storage floats against native types on the corpus kernels.
 
-Every precision point stores the kernel's argument arrays in one format and keeps
-all computation in fp64 (``storage_only=True``):
-
-* ``fp64``                    -- the unmodified program (baseline);
-* ``fp32``, ``fp16``          -- native storage, hardware conversion;
-* ``e8m23``, ``e5m10``        -- storage floats with the fp32 / fp16 bit layout
-                                 (same precision as the native rows: the
-                                 difference is the cost of the software codec);
-* ``e8m7``, ``e5m2``, ``e4m3`` -- bf16 and fp8 layouts, no native counterpart here;
-* any other ``e<E>m<M>`` key given to ``--formats``.
-
-For each point it measures the runtime (``run_performance``: total, kernel,
-and the input cast/encode phase) and the error of every output against the
-fp64 program (``run_error``). The problems and their sizes, inputs and GPU
-settings are those of ``experiment_search_<problem>.py``.
-
-Results go to ``storage_formats-<job id>/``: a ``ResultStore`` database per
-problem, ``performance.csv`` and ``accuracy.csv``. See ``README.md``.
+Each precision point stores the argument arrays of a kernel in one format and computes in fp64
+(``storage_only``). The script measures the runtime and the error of every output against the fp64 program. The
+problems come from ``experiment_search_<problem>.py``. ``README.md`` describes the formats and the results.
 
 Usage::
 
@@ -150,11 +135,7 @@ def _error_results(
     points: list[PrecisionMap],
     args: argparse.Namespace,
 ) -> tuple[list[ErrorResult], dict[str, str]]:
-    """
-    One ``run_error`` per point (and so one reference build each): ``run_error`` loads
-    every point of a batch up front, each with its own device state, and at these sizes
-    seven of them do not fit on the GPU together.
-    """
+    """One ``run_error`` per point. A batch loads every point at once, and seven do not fit on the GPU."""
     results: list[ErrorResult] = []
     failures: dict[str, str] = {}
     for pin_map in points:
@@ -172,7 +153,7 @@ def _error_results(
 
 
 def _noise_floor(problem: str, experiment: ExperimentConfig) -> dict[str, float]:
-    """CloudSC: ``{array: snr_var dB}`` between one time step and two half steps (fp64, CPU, klon=100)."""
+    """The CloudSC time-step noise floor per array, in dB."""
     if problem != "cloudsc":
         return {}
     return timestep_snr_floor(experiment.program, nsub=2, outputs=True)
