@@ -154,3 +154,28 @@ def test_a_codec_call_in_a_loop_condition_needs_the_blocked_runtime() -> None:
     loop.add_state("body", is_start_block=True)
 
     assert fp_arena.required_environments(sdfg) == {"fp_arena.environments.FPArenaBlocked"}
+
+
+# Reproducer (never remove): a codec call that only a memlet subset made got no header, and the build failed.
+def test_a_codec_call_in_a_memlet_subset_gets_its_header() -> None:
+    sdfg = dace.SDFG("subset_codec_call")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("copy", {"a"}, {"o"}, "o = a")
+    state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[blocked_encode(2.0, 1.0)]"))
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+    out = np.zeros(1)
+
+    sdfg(A=np.arange(4.0), out=out)
+
+    assert out[0] == 2.0
+
+
+# Reproducer (never remove): a codec call in a map range needed no environment.
+def test_a_codec_call_in_a_map_range_needs_the_blocked_runtime() -> None:
+    sdfg = dace.SDFG("range_codec_call")
+    state = sdfg.add_state()
+    state.add_map("m", {"i": "0:blocked_encode(2.0, 1.0)"})
+
+    assert fp_arena.required_environments(sdfg) == {"fp_arena.environments.FPArenaBlocked"}
