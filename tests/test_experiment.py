@@ -28,6 +28,7 @@ from fp_arena.search import (
     PerturbationAnalysisConfig,
     PerturbationResult,
     ResultStore,
+    Target,
     registry,
     run_error,
     run_performance,
@@ -211,7 +212,7 @@ def test_performance_phase_breakdown() -> None:
 def test_performance_gpu_runs() -> None:
     perfs = run_performance(
         PerformanceAnalysisConfig(
-            _exp(symbols={"N": 1 << 16}, target="gpu"),
+            _exp(symbols={"N": 1 << 16}, target=Target.GPU),
             precisions=[{"a": "fp32", "b": "fp32", "c": "fp32"}],
             n_warmup=1,
             n_reps=3,
@@ -226,7 +227,7 @@ def test_performance_gpu_runs() -> None:
 def test_performance_gpu_phase_breakdown() -> None:
     perfs = run_performance(
         PerformanceAnalysisConfig(
-            _exp(symbols={"N": 1 << 18}, target="gpu"),
+            _exp(symbols={"N": 1 << 18}, target=Target.GPU),
             precisions=[{"a": "fp32", "b": "fp32", "c": "fp32"}, {}],
             n_warmup=1,
             n_reps=3,
@@ -287,7 +288,7 @@ def test_performance_gpu_loop_kernel_grouped_per_invocation() -> None:
                     "c": stats.uniform(0.5, 1.0),
                 },
                 symbols={"N": 1 << 14, "T": 8},
-                target="gpu",
+                target=Target.GPU,
             ),
             precisions=[{"a": "fp32", "b": "fp32", "c": "fp32"}],
             n_warmup=1,
@@ -304,7 +305,7 @@ def test_performance_gpu_loop_kernel_grouped_per_invocation() -> None:
 def test_error_gpu_zero_when_candidate_equals_reference() -> None:
     errs = run_error(
         ErrorAnalysisConfig(
-            _exp(target="gpu"), precisions=[{"a": "fp64"}], reference="fp64"
+            _exp(target=Target.GPU), precisions=[{"a": "fp64"}], reference="fp64"
         )
     )
     assert errs[0].errors["c"].linf == 0.0
@@ -961,3 +962,9 @@ def test_cloudsc_builder_on_spcl_dace_names_the_extended_extra(monkeypatch: pyte
 
     with pytest.raises(flavour.ExtendedOnlyError, match="dace-extended"):
         builder.build_cloudsc_sdfg()
+
+
+def test_an_experiment_takes_its_target_as_a_string_and_refuses_an_unknown_one() -> None:
+    assert _exp(target="gpu").target is Target.GPU
+    with pytest.raises(ValueError, match="tpu"):
+        _exp(target="tpu")

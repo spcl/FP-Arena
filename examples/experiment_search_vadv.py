@@ -20,7 +20,7 @@ from scipy import stats
 from search_common import run_stencil_search, shared_rng
 
 from fp_arena.corpus.vdav import dtr_stage, vadv
-from fp_arena.search import ExperimentConfig
+from fp_arena.search import ExperimentConfig, Target
 from fp_arena.search.inputs import DistributionLike
 
 I, J, K = 1024, 1024, 512
@@ -63,7 +63,7 @@ def build_experiment(name: str) -> ExperimentConfig:
         program=sdfg,
         symbols={"I": I, "J": J, "K": K},
         inputs=INPUTS,
-        target="gpu",
+        target=Target.GPU,
         gpu_vectorize=True,
         gpu_block_size=(256, 1, 1),
     )

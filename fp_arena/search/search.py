@@ -56,7 +56,7 @@ from dace.sdfg.validation import InvalidSDFGError
 
 from fp_arena.search.budget import check
 from fp_arena.search.config import (
-    OBJECTIVES,
+    Objective,
     ErrorBudget,
     ExperimentConfig,
     PrecisionMap,
@@ -119,7 +119,7 @@ class SelectionSearchConfig:
     :param n_samples: input realisations for error and screening.
     :param n_warmup: untimed warmup invocations per timed config.
     :param n_reps: timed repetitions per timed config.
-    :param objective: the timing phase to minimise, one of :data:`OBJECTIVES`.
+    :param objective: the timing phase to minimise.
     :param compute_budget: max distinct programs to compile; ``None`` runs to
         exhaustion.
     :param measure_workers: number of unpinned *measurement* worker processes when
@@ -155,7 +155,7 @@ class SelectionSearchConfig:
     n_samples: int = 1
     n_warmup: int = 1
     n_reps: int = 10
-    objective: str = "total"
+    objective: Objective = Objective.TOTAL
     compute_budget: int | None = None
     measure_workers: int = 1
     devices: list[int] | None = None
@@ -168,10 +168,7 @@ class SelectionSearchConfig:
     name: str | None = None
 
     def __post_init__(self) -> None:
-        if self.objective not in OBJECTIVES:
-            raise ValueError(
-                f"Unknown objective {self.objective!r}; expected one of {list(OBJECTIVES)}"
-            )
+        self.objective = Objective(self.objective)
         if self.exhaustive and self.prune_above_feasible:
             raise ValueError("exhaustive and prune_above_feasible exclude each other")
 

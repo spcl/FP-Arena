@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 import dace
@@ -30,6 +31,24 @@ CONSTANTS_KEY = "__constants__"
 SCALARS_KEY = "__scalars__"
 
 
+class Target(StrEnum):
+    """Where an experiment runs."""
+
+    CPU = "cpu"
+    GPU = "gpu"
+
+
+class Objective(StrEnum):
+    """The ``PerfResult`` timing phase a search minimises."""
+
+    TOTAL = "total"
+    KERNEL = "kernel"
+    H2D = "h2d"
+    D2H = "d2h"
+    CAST_IN = "cast_in"
+    CAST_OUT = "cast_out"
+
+
 @dataclass
 class ExperimentConfig:
     """
@@ -41,7 +60,7 @@ class ExperimentConfig:
     :param promotion_rules: promotion rules for resolving precision conflicts (e.g. ``{frozenset({fp16, fp32}): fp32}``); ``None`` uses ``DEFAULT_PROMOTION_RULES``.
     :param symbols: values for the SDFG's free symbols (e.g. ``{"N": 100}``);
     :param scalar_args: values for non-array scalar arguments.
-    :param target: ``"cpu"`` (default) or ``"gpu"``;
+    :param target: CPU (default) or GPU.
     :param seed: base RNG seed for inputs and noise, shared across analyses.
     :param gpu_block_size: GPU thread-block size ``[x, y, z]`` (x = contiguous dim) set on every GPU_Device map; ``None`` uses DaCe's default.
     :param gpu_vectorize: if True, runs VectorizeGPUMultiDim()
@@ -58,7 +77,7 @@ class ExperimentConfig:
     promotion_rules: PromotionRules | None = None
     symbols: Mapping[str, float] = field(default_factory=dict)
     scalar_args: dict[str, Any] = field(default_factory=dict)
-    target: str = "cpu"
+    target: Target = Target.CPU
     seed: int = 0
     gpu_block_size: Sequence[int] | None = None
     gpu_vectorize: bool = False
@@ -68,6 +87,9 @@ class ExperimentConfig:
         default_factory=dict
     )
     storage_only: bool = False
+
+    def __post_init__(self) -> None:
+        self.target = Target(self.target)
 
 
 @dataclass
@@ -161,5 +183,5 @@ class ErrorBudget:
                 )
 
 
-#: The ``PerfResult`` timing phases usable as a selection objective.
-OBJECTIVES = ("total", "kernel", "h2d", "d2h", "cast_in", "cast_out")
+#: Every objective.
+OBJECTIVES = tuple(Objective)
