@@ -1,7 +1,7 @@
 #!/bin/bash
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 # Run run.py on a compute node. Usage (from the repository root):
-#   srun --account=g34 --partition=debug -t 30 --uenv=prgenv-nvfortran/26.9 --view=nvfort \
+#   srun --account=<account> --partition=debug -t 30 --uenv=prgenv-nvfortran/26.9 --view=nvfort \
 #       examples/cloudsc_physical_storage/job.sh <out dir>
 eval "$(spack env activate --sh dace)"
 export LD_LIBRARY_PATH="$(dirname "$(clang++ -print-file-name=libomp.so)")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
