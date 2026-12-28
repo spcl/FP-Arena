@@ -1,7 +1,7 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-float16 messages over MPI. MPI has no half type, so DaCe refuses to send one: move it as two bytes, and refuse
-to reduce it, since MPI would add the bits as integers.
+float16 messages over MPI. MPI has no half type, so DaCe refuses to send one. FP-Arena moves it as two bytes.
+It refuses to reduce it, because MPI would add the bits as integers.
 
 Delete this module once every supported DaCe has the type itself (dace-extended does from 1.2.1).
 """
@@ -22,7 +22,7 @@ taught = False
 
 
 def refusing_half(expansion: Callable[..., Any]) -> Callable[..., Any]:
-    """The MPI expansion of a node that reduces, refusing float16 data. A BlockGather reduces over a reduce grid only."""
+    """Refuse float16 data in a reduction. A BlockGather reduces only with a reduce grid."""
 
     def expand(node: Any, state: dace.SDFGState, sdfg: dace.SDFG, *args: Any, **kwargs: Any) -> Any:
         reduces = not isinstance(node, BlockGather) or any(state.in_edges_by_connector(node, "_reduce_grid"))
@@ -35,7 +35,7 @@ def refusing_half(expansion: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def register() -> None:
-    """Teach DaCe's MPI nodes float16; idempotent."""
+    """Teach DaCe's MPI nodes float16. Safe to call twice."""
     global taught
     if taught:
         return

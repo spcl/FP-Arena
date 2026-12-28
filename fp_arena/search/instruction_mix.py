@@ -56,8 +56,7 @@ _FP_TYPES = {
     "bf16x2": ("bf16", 2),
 }
 
-#: The columns of a mix, in print order (``bf16`` only when present, last so
-#: the others stay aligned).
+# Columns in print order. ``bf16`` shows only when present and comes last.
 MIX_KEYS = ("fp64", "fp32", "fp16", "cvt", "bf16")
 
 

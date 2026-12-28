@@ -1,10 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """DaCe GPU codegen: tasklets mixing float16 with float/double must compile.
 
-On CUDA, dace::float16 is __half, so nvcc used to find both the built-in operator
-and operator<op>(__half, __half) and reject the call as ambiguous; std::pow and abs
-had no __half overload. These are the patterns behind the failed CloudSC fp16
-builds. Fixed upstream in DaCe 2.0.0a10; this test guards against a regression.
+On CUDA, dace::float16 is __half. An operator that mixes it with float or double was ambiguous.
+std::pow and abs had no __half overload. These tests guard against a regression.
 """
 
 import dace

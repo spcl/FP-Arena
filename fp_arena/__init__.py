@@ -14,6 +14,8 @@ from fp_arena.blocked import (
     BlockedArrays,
     BlockedCodecError,
     BlockedFormat,
+    BlockedStatus,
+    ScalePolicy,
     decode,
     encode,
     quantize_with_scale,
@@ -82,6 +84,7 @@ from fp_arena.extensions import (
 )
 from fp_arena.half_messages import register as register_half_messages
 from fp_arena.storage import StorageFormat
+from fp_arena.transformations.blocked_arrays import apply_blocked_storage
 from fp_arena.transformations.blocked_storage import (
     BlockedBinding,
     BlockedLoweringError,
@@ -89,10 +92,10 @@ from fp_arena.transformations.blocked_storage import (
     BlockedRescaleResult,
     BlockedStoreError,
     LoweredBlockedArray,
+    RescaleMode,
     check_blocked_status,
     lower_blocked_storage,
     rescale_blocked_array,
-    validate_metadata_record,
 )
 from fp_arena.transformations.change_and_propagate_fp_types import (
     DEFAULT_PROMOTION_RULES,
@@ -120,11 +123,14 @@ __all__ = [
     "BlockedLoweringResult",
     "BlockedRescale",
     "BlockedRescaleResult",
+    "BlockedStatus",
     "BlockedStoreError",
     "LoweredBlockedArray",
     "FP_ARENA_TYPECLASSES",
     "INCLUDE_DIR",
     "MPFR",
+    "RescaleMode",
+    "ScalePolicy",
     "FPArenaBlocked",
     "FPArenaSR",
     "FPArenaStorage",
@@ -139,6 +145,7 @@ __all__ = [
     "add_blocked_decode",
     "add_blocked_encode",
     "add_blocked_rescale",
+    "apply_blocked_storage",
     "attach_environments",
     "blocked_decode",
     "blocked_encode",
@@ -176,6 +183,5 @@ __all__ = [
     "storage_float",
     "uses_fp_arena_types",
     "storage_only",
-    "validate_metadata_record",
     "weak",
 ]

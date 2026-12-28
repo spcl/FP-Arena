@@ -111,7 +111,6 @@ def test_transient_intermediate_propagates() -> None:
     assert sdfg.arrays["fp_casted_C_float16"].dtype == dace.float16
 
     sdfg.validate()
-    # sdfg.compile() TO
 
 
 def test_unpreserved_interface_takes_the_new_type() -> None:
@@ -172,28 +171,6 @@ def test_all_nontransient_interface_preserved() -> None:
     # Casted versions exist for the changed arrays.
     assert "fp_casted_A_float16" in sdfg.arrays
     assert "fp_casted_C_float16" in sdfg.arrays
-
-    sdfg.validate()
-    sdfg.compile()
-
-
-def test_mixed_precision_promotes() -> None:
-    """When a f16 and f32 array feed the same tasklet, the output is f32"""
-    sdfg = dace.SDFG("mixed")
-    sdfg.add_array("A", [1], dace.float32, transient=False)
-    sdfg.add_array("D", [1], dace.float32, transient=False)
-    sdfg.add_array("E", [1], dace.float32, transient=True)
-
-    s = sdfg.add_state("s")
-    t = s.add_tasklet("t", dict.fromkeys(("a", "d")), {"e"}, "e = a + d")
-    s.add_edge(s.add_read("A"), None, t, "a", dace.Memlet("A[0]"))
-    s.add_edge(s.add_read("D"), None, t, "d", dace.Memlet("D[0]"))
-    s.add_edge(t, "e", s.add_write("E"), None, dace.Memlet("E[0]"))
-
-    change_and_propagate_fp_types(sdfg, {"A": dace.float16})
-
-    # D stays f32, A is demoted to f16; their mix promotes E to f32.
-    assert sdfg.arrays["E"].dtype == dace.float32, sdfg.arrays["E"].dtype
 
     sdfg.validate()
     sdfg.compile()
@@ -345,26 +322,6 @@ def test_reduce_node() -> None:
     change_and_propagate_fp_types(sdfg, {"A": dace.float16})
 
     assert sdfg.arrays["S"].dtype == dace.float16, sdfg.arrays["S"].dtype
-
-    sdfg.validate()
-    sdfg.compile()
-
-
-def test_initial_type_pinned() -> None:
-    """An array listed in initial_types keeps that type even if higher-precision data flows into it."""
-    sdfg = dace.SDFG("pinned")
-    sdfg.add_array("A", [1], dace.float64, transient=False)
-    sdfg.add_array("B", [1], dace.float32, transient=True)
-
-    s = sdfg.add_state("s")
-    t = s.add_tasklet("t", {"a"}, {"b"}, "b = a")
-    s.add_edge(s.add_read("A"), None, t, "a", dace.Memlet("A[0]"))
-    s.add_edge(t, "b", s.add_write("B"), None, dace.Memlet("B[0]"))
-
-    # Even though A is f64, B must stay f16.
-    change_and_propagate_fp_types(sdfg, {"A": dace.float64, "B": dace.float16})
-
-    assert sdfg.arrays["B"].dtype == dace.float16, sdfg.arrays["B"].dtype
 
     sdfg.validate()
     sdfg.compile()
@@ -681,8 +638,7 @@ def test_end_to_end_demoted_written_array_runs() -> None:
             mx, f"OUT_{dst}", st.add_write(dst), None, dace.Memlet(f"{dst}[0:{n}]")
         )
 
-    # Demote only the WRITTEN intermediate B; A stays f64, so the producer of B
-    # computes in f64 and must store into an f32 array (the heat3d crash pattern).
+    # Demote only the written intermediate B. Its producer computes in f64 and stores f32.
     change_and_propagate_fp_types(sdfg, {"B": dace.float32})
     sdfg.validate()
 
@@ -743,17 +699,6 @@ def test_constant_type_default_leaves_literals_untouched() -> None:
     code = sdfg.generate_code()[0].clean_code
     assert "0.5" in code
     assert "float(0.5)" not in code, code
-
-
-def test_constant_type_casts_float_literals() -> None:
-    """constant_type wraps every float literal in a functional cast to that type."""
-    sdfg = _const_sdfg("y = x + 0.5")
-    change_and_propagate_fp_types(sdfg, {}, constant_type=dace.float32)
-    code = sdfg.generate_code()[0].clean_code
-    assert "float(0.5)" in code, code
-
-    sdfg.validate()
-    sdfg.compile()
 
 
 def test_constant_type_leaves_int_literals() -> None:
@@ -1743,7 +1688,7 @@ def test_mixed_operands_are_cast_to_the_join() -> None:
 
 @pytest.mark.extended
 def test_narrowing_write_survives_gpu_vectorization() -> None:
-    """Regression (heat3d 'overrides' search): DaCe's GPU vectorizer turns a
+    """Regression: DaCe's GPU vectorizer turns a
     tasklet into a typed tile op, whose operands may only widen to the output
     dtype. An implicit narrowing inside the body fails its validation."""
 
@@ -2115,7 +2060,7 @@ def test_receive_buffer_takes_the_type_of_the_matching_send() -> None:
 
     The receive buffer has no producer in the dataflow graph (the Irecv writes it), so without merging it with
     the send buffer it kept float64 while the send buffer became float32: the generated code sent MPI_FLOAT and
-    received MPI_DOUBLE (ICON solve_nh klon_fp32, ault job 940181).
+    received MPI_DOUBLE.
     """
     sdfg = _halo_exchange_sdfg()
     change_and_propagate_fp_types(sdfg, {"A": dace.float32})

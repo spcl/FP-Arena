@@ -1,12 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""
-Experiment config.
-"""
+"""Experiment configs."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 import dace
@@ -18,38 +17,56 @@ if TYPE_CHECKING:
 
     from fp_arena.search.results import ErrorStats
 
-#: ``{array_name: precision_key}`` -- pins a subset of arrays to a target format.
+#: ``{array_name: precision_key}`` for the pinned arrays.
 PrecisionMap = dict[str, str]
 PromotionRules = dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass]
 
-#: Reserved :data:`PrecisionMap` key for the program's constants (float literals, constant
-#: fills, read-only float scalars and symbols); absent leaves them unchanged.
+#: :data:`PrecisionMap` key for float literals, constant fills and read-only float scalars and symbols.
 CONSTANTS_KEY = "__constants__"
 
-#: Reserved :data:`PrecisionMap` key that targets every single-element float temporary at once.
+#: :data:`PrecisionMap` key for every single-element float temporary.
 SCALARS_KEY = "__scalars__"
+
+
+class Target(StrEnum):
+    """Where an experiment runs."""
+
+    CPU = "cpu"
+    GPU = "gpu"
+
+
+class Objective(StrEnum):
+    """The ``PerfResult`` timing phase a search minimises."""
+
+    TOTAL = "total"
+    KERNEL = "kernel"
+    H2D = "h2d"
+    D2H = "d2h"
+    CAST_IN = "cast_in"
+    CAST_OUT = "cast_out"
 
 
 @dataclass
 class ExperimentConfig:
     """
-    The program under test plus everything needed to run it -- shared by all analyses.
+    The program under test and what a run of it needs.
 
-    :param name: identifier used to group results in the database.
-    :param program: the ``dace.SDFG`` under test
-    :param inputs: per-array input distributions for the *read* arrays.
-    :param promotion_rules: promotion rules for resolving precision conflicts (e.g. ``{frozenset({fp16, fp32}): fp32}``); ``None`` uses ``DEFAULT_PROMOTION_RULES``.
-    :param symbols: values for the SDFG's free symbols (e.g. ``{"N": 100}``);
-    :param scalar_args: values for non-array scalar arguments.
-    :param target: ``"cpu"`` (default) or ``"gpu"``;
-    :param seed: base RNG seed for inputs and noise, shared across analyses.
-    :param gpu_block_size: GPU thread-block size ``[x, y, z]`` (x = contiguous dim) set on every GPU_Device map; ``None`` uses DaCe's default.
-    :param gpu_vectorize: if True, runs VectorizeGPUMultiDim()
-    :param gpu_vectorize_config: the ``VectorizeConfig`` used when ``gpu_vectorize`` is set; ``None`` uses :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`. Needs dace-extended (``ExtendedOnlyError`` on spcl's dace).
-    :param gpu_offload: program-specific GPU offload ``(sdfg) -> None`` run in place of ``apply_gpu_transformations`` when ``target="gpu"``; ``None`` uses the generic offload. Must be a module-level function: the config is pickled to the search's workers.
-    :param derived_outputs: extra outputs computed from a run's arguments after the call, ``{name: fn(args) -> ndarray}``.
-    :param storage_only: if True, a precision point changes only the storage type of the pinned arrays; every
-        computation and every unpinned array (scalars included) keeps the program's own precision.
+    :param name: groups results in the database.
+    :param program: the SDFG under test.
+    :param inputs: a distribution per *read* array.
+    :param promotion_rules: resolves precision conflicts. ``None`` uses ``DEFAULT_PROMOTION_RULES``.
+    :param symbols: values of the free symbols, for example ``{"N": 100}``.
+    :param scalar_args: values of the scalar arguments.
+    :param target: CPU or GPU.
+    :param seed: base seed for inputs and noise.
+    :param gpu_block_size: thread block ``[x, y, z]`` of every GPU map, x contiguous. ``None`` keeps DaCe's.
+    :param gpu_vectorize: run the GPU vectorization. Needs dace-extended.
+    :param gpu_vectorize_config: its config. ``None`` uses
+        :func:`~fp_arena.search.retarget.default_gpu_vectorize_config`.
+    :param gpu_offload: replaces the generic GPU offload. Must be a module-level function, because the search
+        pickles the config to its workers.
+    :param derived_outputs: extra outputs computed after a call, ``{name: fn(args) -> ndarray}``.
+    :param storage_only: a precision point changes only the storage type of the pinned arrays.
     """
 
     name: str
@@ -58,7 +75,7 @@ class ExperimentConfig:
     promotion_rules: PromotionRules | None = None
     symbols: Mapping[str, float] = field(default_factory=dict)
     scalar_args: dict[str, Any] = field(default_factory=dict)
-    target: str = "cpu"
+    target: Target = Target.CPU
     seed: int = 0
     gpu_block_size: Sequence[int] | None = None
     gpu_vectorize: bool = False
@@ -69,12 +86,13 @@ class ExperimentConfig:
     )
     storage_only: bool = False
 
+    def __post_init__(self) -> None:
+        self.target = Target(self.target)
+
 
 @dataclass
 class PerformanceAnalysisConfig:
-    """
-    Measure wall-clock runtime across precision points.
-    """
+    """Measure the runtime of each precision point."""
 
     experiment: ExperimentConfig
     precisions: list[PrecisionMap] = field(default_factory=lambda: [{}])
@@ -86,9 +104,8 @@ class PerformanceAnalysisConfig:
 @dataclass
 class ErrorAnalysisConfig:
     """
-    Measure per-array error of each precision point against a high-precision
-    reference, aggregated over ``n_samples`` input realisations.
-    ``reference`` is a single key (e.g. ``"mpfr128"``, ``"fp64"``) or a per-array ``{name: key}`` map.
+    Measure the per-array error of each precision point against a high-precision reference, over ``n_samples``
+    input samples. ``reference`` is one key for all arrays or a ``{name: key}`` map.
     """
 
     experiment: ExperimentConfig
@@ -101,11 +118,8 @@ class ErrorAnalysisConfig:
 @dataclass
 class PerturbationAnalysisConfig:
     """
-    Measure input sensitivity: perturb one input array at a time and compare
-    each written array against the clean run at the same precision point,
-    aggregated over ``n_samples`` input realisations.
-    ``noise`` names the inputs to perturb (each analysed separately);
-    ``precisions`` lists the points to analyse at (default: the unmodified program).
+    Measure input sensitivity. Each input in ``noise`` is perturbed alone. Every written array is compared with
+    the clean run at the same precision point, over ``n_samples`` samples.
     """
 
     experiment: ExperimentConfig
@@ -117,21 +131,18 @@ class PerturbationAnalysisConfig:
 @dataclass
 class ErrorBudget:
     """
-    How accurate a precision point must be to count as feasible: every
-    constraint must hold on every checked output array.
+    What makes a precision point feasible. Every constraint must hold on every checked output.
 
-    Constraints are absolute (``limits``) or relative to the measured noise
-    floor, the error input uncertainty alone already causes
-    (``from_perturbation``: factor 1.0 accepts any point no worse than that).
-    When both cover the same metric and array, the tighter one wins::
+    ``limits`` are absolute. ``from_perturbation`` scales the noise floor, which is the error that input noise
+    alone causes. The tighter of the two wins::
 
         ErrorBudget(limits={"rel_max": 1e-5}, from_perturbation={"l2_norm": 1.0})
 
-    :param limits: ``{metric: limit}`` or ``{metric: {array: limit}}``; metrics
-        are :class:`~fp_arena.search.results.ErrorStats` field names.
-    :param from_perturbation: ``{metric: factor}`` scaling the noise floor.
-    :param arrays: restrict the checked output arrays; ``None`` checks all.
-    :param predicate: extra test on the per-array stats, run after the limits pass.
+    :param limits: ``{metric: limit}`` or ``{metric: {array: limit}}``. Metrics are the
+        :class:`~fp_arena.search.results.ErrorStats` fields.
+    :param from_perturbation: ``{metric: factor}`` on the noise floor.
+    :param arrays: the checked outputs. ``None`` checks all.
+    :param predicate: an extra test, run after the limits pass.
     """
 
     limits: dict[str, float | dict[str, float]] = field(default_factory=dict)
@@ -161,5 +172,5 @@ class ErrorBudget:
                 )
 
 
-#: The ``PerfResult`` timing phases usable as a selection objective.
-OBJECTIVES = ("total", "kernel", "h2d", "d2h", "cast_in", "cast_out")
+#: Every objective.
+OBJECTIVES = tuple(Objective)

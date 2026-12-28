@@ -5,8 +5,6 @@
 
 import concurrent.futures as cf
 import os
-import subprocess
-import sys
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -27,14 +25,15 @@ from fp_arena.search import (
     ErrorStats,
     ExperimentConfig,
     KnobSelection,
+    Objective,
     PerfResult,
     PrecisionMap,
     ResultStore,
     SearchResult,
     SelectionSearchConfig,
     find_knobs,
-    run_search,
     retarget,
+    run_search,
     search,
 )
 from fp_arena.search.inputs import DistributionLike
@@ -236,7 +235,7 @@ def test_search_tight_budget_keeps_root() -> None:
             n_samples=2,
             n_warmup=1,
             n_reps=3,
-            objective="total",
+            objective=Objective.TOTAL,
         )
     )
     assert not result.unsatisfiable
@@ -275,7 +274,7 @@ def test_search_worker_count_does_not_change_result() -> None:
         n_samples=1,
         n_warmup=1,
         n_reps=2,
-        objective="total",
+        objective=Objective.TOTAL,
     )
     one = run_search(replace(base, measure_workers=1))
     many = run_search(replace(base, measure_workers=4))

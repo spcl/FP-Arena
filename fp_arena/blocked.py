@@ -1,27 +1,42 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """Exact NumPy reference for FP-Arena's blocked floating-point storage codec.
 
-Tiles use ``(X, Y, Z)`` extents and logical arrays use NumPy/DaCe dimension
-order, so X is always the last (contiguous) dimension. Every physical tile has
-one independent scale. Encoding checks every value before publishing any part
-of a result and never wraps or saturates an overflowing integer.
+Tiles use ``(X, Y, Z)`` extents. Logical arrays use NumPy dimension order, so X is always the last dimension.
+Every tile has its own scale. Encoding checks every value before it returns any result. An overflowing integer
+raises an error and never wraps or saturates.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import IntEnum, StrEnum
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 
-POLICIES = frozenset(("linear", "power_of_two"))
 COMPUTE_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
 
 
+class ScalePolicy(StrEnum):
+    """How a tile fits its scale to its largest magnitude."""
+
+    LINEAR = "linear"
+    POWER_OF_TWO = "power_of_two"
+
+
+class BlockedStatus(IntEnum):
+    """The status of one encoded element, as in the C++ ``status``."""
+
+    ok = 0
+    out_of_range = 1
+    non_finite = 2
+    invalid_scale = 3
+
+
 class BlockedCodecError(ValueError):
-    """A checked blocked-codec failure, with the C++ ``status`` name in ``code``."""
+    """A codec failure. ``code`` holds the name of the C++ ``status``."""
 
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -35,7 +50,7 @@ class BlockedFormat:
     data_dtype: Any = np.int8
     scale_dtype: Any = np.float64
     tile: tuple[int, int, int] = (64, 1, 1)
-    policy: str = "linear"
+    policy: ScalePolicy = ScalePolicy.LINEAR
 
     def __post_init__(self) -> None:
         data_dtype = np.dtype(self.data_dtype)
@@ -51,10 +66,11 @@ class BlockedFormat:
         x, y, z = self.tile
         if not x >= y >= z > 0:
             raise ValueError("BlockedFormat: tile extents must satisfy X >= Y >= Z > 0")
-        if self.policy not in POLICIES:
+        if self.policy not in ScalePolicy:
             raise ValueError(f"BlockedFormat: unknown scale policy {self.policy!r}")
         object.__setattr__(self, "data_dtype", data_dtype)
         object.__setattr__(self, "scale_dtype", scale_dtype)
+        object.__setattr__(self, "policy", ScalePolicy(self.policy))
 
     @property
     def quantum(self) -> int:
@@ -168,7 +184,7 @@ def valid_scale(scale: Any, fmt: BlockedFormat) -> Any:
 
 
 def fit_scale(maximum: Any, fmt: BlockedFormat) -> Any:
-    """Fit one scale, analyzing in the maximum's compute dtype before narrowing."""
+    """Fit one scale. The fit computes in the dtype of the maximum, then narrows."""
     supplied = np.asarray(maximum)
     compute_dtype = supplied.dtype if supplied.dtype in COMPUTE_DTYPES else np.dtype(np.float64)
     compute_type = compute_dtype.type
@@ -181,7 +197,7 @@ def fit_scale(maximum: Any, fmt: BlockedFormat) -> Any:
     if magnitude == 0:
         return fmt.scale_dtype.type(1)
     with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
-        if fmt.policy == "linear":
+        if fmt.policy is ScalePolicy.LINEAR:
             fitted = compute_type(magnitude / compute_type(fmt.quantum))
         else:
             mantissa, exponent = np.frexp(magnitude)
@@ -205,7 +221,7 @@ def encode_scalar(
     fmt: BlockedFormat,
     compute_dtype: npt.DTypeLike = np.float64,
 ) -> Any:
-    """Checked nearest-even quantization of one native value with a fixed scale."""
+    """Quantize one value with a fixed scale, to nearest even."""
     compute_dtype = validate_compute_dtype(compute_dtype)
     compute_type = compute_dtype.type
     checked_scale = valid_scale(scale, fmt)
@@ -327,7 +343,7 @@ def rescale(
     compute_dtype: npt.DTypeLike = np.float64,
     scales: npt.ArrayLike | None = None,
 ) -> BlockedArrays:
-    """Rescale from currently decoded values, returning new owned arrays atomically."""
+    """Rescale the decoded values into new arrays. A failure leaves no partial result."""
     if not isinstance(blocked, BlockedArrays):
         raise TypeError("blocked codec: rescale expects BlockedArrays")
     compute_dtype = validate_compute_dtype(compute_dtype)

@@ -1,14 +1,11 @@
 // Copyright 2024-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
-// ``fp_arena::float32sr`` -- a single-precision value that uses stochastic
-// rounding for every arithmetic result. It stores a plain ``float`` and is
-// therefore a trivially-copyable, standard-layout drop-in replacement for
-// ``float`` (same size, same ABI, usable on the GPU).
+// ``fp_arena::float32sr`` is a ``float`` with stochastic rounding. It has the
+// size and ABI of ``float`` and works on the GPU.
 //
-// Each binary operation is evaluated in ``double`` (exact for +, -, * on
-// float operands; faithfully rounded for /), then stochastically rounded back
-// to ``float``. Construction from a ``float`` is exact; construction from a
-// ``double`` rounds stochastically.
+// Each operation runs in ``double`` and rounds stochastically to ``float``.
+// Construction from ``float`` is exact. Construction from ``double`` rounds
+// stochastically.
 #pragma once
 
 #include "stochastic_rounding.h"

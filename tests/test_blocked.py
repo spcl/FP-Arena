@@ -13,6 +13,7 @@ from fp_arena.blocked import (
     BlockedArrays,
     BlockedCodecError,
     BlockedFormat,
+    ScalePolicy,
     decode,
     decode_scalar,
     encode,
@@ -44,7 +45,7 @@ def test_numpy_codec_is_public_from_package_root() -> None:
 
 @pytest.mark.parametrize("compute_dtype", COMPUTE_DTYPES)
 def test_analytic_linear_values_and_ragged_shape(compute_dtype: Any) -> None:
-    fmt = BlockedFormat(scale_dtype=compute_dtype, tile=(2, 1, 1), policy="linear")
+    fmt = BlockedFormat(scale_dtype=compute_dtype, tile=(2, 1, 1), policy=ScalePolicy.LINEAR)
     source = np.array([0.0, 1.0, -2.0, 0.5, 0.0], dtype=compute_dtype)
     blocked = encode(source, fmt, compute_dtype)
     np.testing.assert_array_equal(blocked.values.reshape(-1), [0, 127, -127, 32, 0, 0])
@@ -61,7 +62,7 @@ def test_analytic_linear_values_and_ragged_shape(compute_dtype: Any) -> None:
 @pytest.mark.parametrize("policy", POLICIES)
 @pytest.mark.parametrize("compute_dtype", COMPUTE_DTYPES)
 def test_blocks_have_independent_scales(policy: str, compute_dtype: Any) -> None:
-    fmt = BlockedFormat(scale_dtype=compute_dtype, tile=(2, 1, 1), policy=policy)
+    fmt = BlockedFormat(scale_dtype=compute_dtype, tile=(2, 1, 1), policy=ScalePolicy(policy))
     blocked = encode(compute_dtype([1.0, 0.25, -16.0, 2.0]), fmt, compute_dtype)
     assert blocked.scales[0] != blocked.scales[1]
     assert blocked.values.shape == (2, 2)
@@ -86,7 +87,7 @@ def test_hand_computed_nearest_even_and_boundaries() -> None:
 @pytest.mark.parametrize("scale_dtype", COMPUTE_DTYPES)
 @pytest.mark.parametrize("policy", POLICIES)
 def test_extreme_scale_fitting(scale_dtype: Any, policy: str) -> None:
-    fmt = BlockedFormat(scale_dtype=scale_dtype, tile=(1, 1, 1), policy=policy)
+    fmt = BlockedFormat(scale_dtype=scale_dtype, tile=(1, 1, 1), policy=ScalePolicy(policy))
     finfo = np.finfo(scale_dtype)
     assert fit_scale(0, fmt) == 1
     if policy == "power_of_two":
@@ -106,7 +107,7 @@ def test_extreme_scale_fitting(scale_dtype: Any, policy: str) -> None:
 
 @pytest.mark.parametrize("policy", POLICIES)
 def test_cross_precision_scale_fit_precedes_narrowing(policy: str) -> None:
-    fmt = BlockedFormat(scale_dtype=np.float32, tile=(1, 1, 1), policy=policy)
+    fmt = BlockedFormat(scale_dtype=np.float32, tile=(1, 1, 1), policy=ScalePolicy(policy))
     maximum = np.float64(1.0e40)
     expected_scale = (
         np.float32(maximum / np.float64(127))
@@ -126,7 +127,7 @@ def test_cross_precision_scale_fit_precedes_narrowing(policy: str) -> None:
 def test_numpy_cross_dtype_combinations(
     source_dtype: Any, compute_dtype: Any, scale_dtype: Any, policy: str
 ) -> None:
-    fmt = BlockedFormat(scale_dtype=scale_dtype, tile=(4, 1, 1), policy=policy)
+    fmt = BlockedFormat(scale_dtype=scale_dtype, tile=(4, 1, 1), policy=ScalePolicy(policy))
     source = source_dtype([0.0, 1.0, -2.0, 0.5])
     blocked = encode(source, fmt, compute_dtype=compute_dtype)
     expected_scale = compute_dtype(2) / compute_dtype(127) if policy == "linear" else np.ldexp(compute_dtype(1), -5)

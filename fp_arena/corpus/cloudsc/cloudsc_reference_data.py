@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import dace
-import h5py
 import numpy as np
 
 CLOUDSC_SPECIES: dict[str, int] = {
@@ -53,6 +52,9 @@ _YDTHF_NAMES: frozenset[str] = frozenset(
 @lru_cache(maxsize=1)
 def _load() -> dict[str, np.ndarray]:
     """``corpus/cloudsc/input.h5`` as ``{lowercase name: array}``, booleans widened to int32."""
+    # In-function: h5py comes with the extra `corpus`
+    import h5py
+
     state: dict[str, np.ndarray] = {}
     with h5py.File(Path(__file__).resolve().parent / "input.h5", "r") as handle:
         for name, dataset in handle.items():
@@ -138,10 +140,7 @@ class _ZerosGenerator:
 
 
 class _ReplicatedGenerator:
-    """``source`` with its 100 columns replicated to ``klon``.
-
-    A class, not a closure, so the config pickles to the search's spawned workers.
-    """
+    """``source``'s 100 columns repeated to ``klon``. It is a class, so the config pickles to the search workers."""
 
     def __init__(self, source: np.ndarray, klon: int):
         self.source = source

@@ -1,15 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-What values go into a run: per-array input generators, optional additive noise,
-and the materialisation of a run's call arguments.
+The argument values of a run: input distributions, additive noise and memory layout.
 
-An input is specified in one of two ways:
-
-* **any SciPy distribution** (anything exposing ``rvs(size=, random_state=)``,
-  which covers the whole ``scipy.stats`` catalogue.)
-* **an initialisation function** ``(shape, rng) -> ndarray``.
-
-As a default, any read array is sampled from a uniform distribution on [0, 1] without noise.
+An input is a SciPy distribution or a function ``(shape, rng) -> ndarray``. A read array without one is uniform
+on [0, 1].
 """
 
 from __future__ import annotations
@@ -33,31 +27,28 @@ from scipy import stats as _stats
 if TYPE_CHECKING:
     from fp_arena.search.config import ExperimentConfig
 
-#: Default generator for unspecified read arrays (uniform on [0, 1]).
+#: For read arrays without a distribution
 _DEFAULT_INPUT = _stats.uniform(0.0, 1.0)
 
 
 @runtime_checkable
 class SupportsRVS(Protocol):
-    """Structural type for SciPy distributions: a ``rvs`` sampling method."""
+    """A SciPy distribution."""
 
     def rvs(self, *args: Any, **kwargs: Any) -> Any: ...
 
 
 class InputDistribution:
-    """Internal base: produce one array realisation of a given shape/dtype."""
+    """Draws one array of a shape and dtype."""
 
     def sample(
         self, shape: Sequence[int], dtype: np.dtype, rng: np.random.Generator
     ) -> np.ndarray:
-        """Return an array of ``shape``/``dtype`` drawn from ``rng``."""
         raise NotImplementedError
 
 
 @dataclass
 class _ScipyDistribution(InputDistribution):
-    """Adapter around a SciPy distribution (frozen or unfrozen)."""
-
     dist: SupportsRVS
 
     def sample(
@@ -70,8 +61,6 @@ class _ScipyDistribution(InputDistribution):
 
 @dataclass
 class _CallableDistribution(InputDistribution):
-    """Adapter around a user ``(shape, rng) -> ndarray`` initialisation function."""
-
     fn: Callable[[Sequence[int], np.random.Generator], np.ndarray]
 
     def sample(
@@ -86,7 +75,7 @@ DistributionLike = Union[
 
 
 def as_distribution(spec: DistributionLike) -> InputDistribution:
-    """Coerce a SciPy distribution or ``(shape, rng) -> ndarray`` fn into one."""
+    """Accept a SciPy distribution or a ``(shape, rng)`` function."""
     if isinstance(spec, InputDistribution):
         return spec
     if isinstance(spec, SupportsRVS):
@@ -102,12 +91,8 @@ def as_distribution(spec: DistributionLike) -> InputDistribution:
 @dataclass
 class Noise:
     """
-    Additive perturbation on an input array: ``x + relative*|x|*R + absolute*A``,
-    where ``R``/``A`` are draws from ``relative_dist``/``absolute_dist``. Attach
-    per array via an analysis config's ``noise`` field.
-
-    Each term needs both its magnitude and its distribution; a half-specified
-    term (or a ``Noise`` that perturbs nothing) raises at construction.
+    Additive noise on an input: ``x + relative*|x|*R + absolute*A``. ``R`` and ``A`` are draws from
+    ``relative_dist`` and ``absolute_dist``. Each term needs both its magnitude and its distribution.
     """
 
     relative: float = 0.0
@@ -145,7 +130,7 @@ class Noise:
 def materialize_shape(
     shape: Sequence[Any], symbols: Mapping[str, float]
 ) -> tuple[int, ...]:
-    """Resolve a (possibly symbolic) shape to a tuple of ints using ``symbols``."""
+    """The integer shape under ``symbols``."""
     out: list[int] = []
     for dim in shape:
         if isinstance(dim, (int, np.integer)):
@@ -164,11 +149,7 @@ def materialize_shape(
 def _in_layout(
     arr: np.ndarray, desc: dace.data.Array, symbols: Mapping[str, float]
 ) -> np.ndarray:
-    """
-    ``arr``'s values in the memory layout of ``desc.strides``: the SDFG indexes
-    the buffer it receives by those strides, so a C-ordered array passed for a
-    reordered descriptor would be read in the wrong order.
-    """
+    """``arr`` laid out by ``desc.strides``, which the SDFG indexes by."""
     if arr.ndim < 2:
         return np.ascontiguousarray(arr)
     strides = materialize_shape(desc.strides, symbols)
@@ -197,6 +178,14 @@ def check_noise(sdfg: dace.SDFG, noise: Mapping[str, Noise], reads: set[str]) ->
             raise ValueError(f"Perturbed array {name!r} is not a read input of SDFG {sdfg.name!r}")
 
 
+def check_inputs(sdfg: dace.SDFG, inputs: Mapping[str, DistributionLike]) -> None:
+    """Refuse an input distribution that names no array argument of ``sdfg``."""
+    arguments = {n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Array) and not d.transient}
+    unknown = sorted(set(inputs) - arguments)
+    if unknown:
+        raise ValueError(f"ExperimentConfig.inputs {unknown} name no array argument of SDFG {sdfg.name!r}")
+
+
 def make_call_args(
     sdfg: dace.SDFG,
     experiment: ExperimentConfig,
@@ -205,13 +194,13 @@ def make_call_args(
     reads: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Build the kwargs for one run: every non-transient array (read arrays sampled
-    from their distribution then optionally perturbed by ``noise``) plus the symbol and scalar values.
-    Each array is laid out in memory as its descriptor's strides say.
+    The keyword arguments of one run: arrays, symbols and scalars. Read arrays are sampled and then perturbed by
+    ``noise``. Written arrays are zero.
     """
     noise = noise or {}
     read = sdfg.read_and_write_sets()[0] if reads is None else reads
     check_noise(sdfg, noise, read)
+    check_inputs(sdfg, experiment.inputs)
     args: dict[str, Any] = {}
     defaulted: list[str] = []
     for name, desc in sdfg.arrays.items():
@@ -246,7 +235,7 @@ def make_call_args(
 
 
 def zero_call_args(sdfg: dace.SDFG, experiment: ExperimentConfig) -> dict[str, Any]:
-    """Call arguments for ``sdfg`` with every array filled with zeros."""
+    """Call arguments with all arrays zero."""
     args: dict[str, Any] = {}
     for name, desc in sdfg.arrays.items():
         if desc.transient or not isinstance(desc, dace.data.Array):

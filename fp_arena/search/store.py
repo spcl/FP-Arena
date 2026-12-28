@@ -97,7 +97,7 @@ class StoredResult(BaseModel):
 
 
 def plain_values(values: Mapping[str, Any] | None) -> dict[str, Any]:
-    """``values`` with NumPy scalars, which a run takes too, as the Python scalars of the record."""
+    """``values`` with NumPy scalars as Python scalars."""
     return {name: v.item() if isinstance(v, np.generic) else v for name, v in (values or {}).items()}
 
 
@@ -127,7 +127,7 @@ class ResultStore:
         scalars: Mapping[str, int | float | bool | str] | None = None,
         vectorization: VectorizeConfig | None = None,
     ) -> int:
-        """Append one result record. :returns: the new row id."""
+        """Append one record. :returns: its row id."""
         kind = _KIND_OF.get(type(result))
         if kind is None:
             raise TypeError(f"Cannot store a {type(result).__name__}")
@@ -153,7 +153,7 @@ class ResultStore:
     def query(
         self, experiment: str | None = None, kind: str | None = None
     ) -> list[StoredResult]:
-        """Fetch stored results, newest first, optionally filtered by experiment/kind."""
+        """Stored results, newest first."""
         clauses, params = [], []
         if experiment is not None:
             clauses.append("experiment = ?")

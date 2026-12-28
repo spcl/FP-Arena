@@ -1,11 +1,9 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-CloudSC with every argument array stored in its physically derived format (``formats.json``),
-all arithmetic in fp64 (``storage_only``), against the fp64 program.
+CloudSC with each argument array in its format from ``formats.json`` and all arithmetic in fp64.
 
-Same setup as ``experiment_storage_formats.py --problems cloudsc`` (GPU, no vectorization, the
-reference input replicated to ``KLON`` columns): the error of every output is its variance SNR in
-dB against fp64, next to the CloudSC time-step noise floor.
+The setup is that of ``experiment_storage_formats.py --problems cloudsc``. The error of every output is its
+variance SNR in dB against fp64, next to the time-step noise floor.
 
 Usage::
 

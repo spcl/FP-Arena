@@ -24,7 +24,9 @@ from fp_arena.corpus.cloudsc.offload_cloudsc_to_gpu import offload_cloudsc_to_gp
 from fp_arena.search import (
     ErrorBudget,
     ExperimentConfig,
+    Objective,
     SelectionSearchConfig,
+    Target,
 )
 
 KLON = 262144
@@ -46,7 +48,7 @@ def build_experiment(name: str, sdfg: dace.SDFG | None = None) -> ExperimentConf
         symbols=reference_free_symbols(sdfg, klon=KLON, klev=KLEV),
         scalar_args=scalar_args,
         inputs=reference_input_distributions(sdfg, klon=KLON),
-        target="gpu",
+        target=Target.GPU,
         gpu_offload=offload_cloudsc_to_gpu,
         gpu_vectorize=False,
         gpu_block_size=(256, 1, 1),
@@ -70,9 +72,8 @@ def main() -> None:
     experiment = build_experiment(f"cloudsc_{tag}")
     sdfg = experiment.program
 
-    # A point is feasible when its end-of-step state (and with --all-outputs
-    # every written array) stays at least as close to fp64 as one step and two
-    # half steps are to each other (variance SNR).
+    # A feasible point stays at least as close to fp64 as one step and two half steps are to each
+    # other, in variance SNR.
     floor = timestep_snr_floor(sdfg, nsub=2, dt=PTSPHY, outputs=args.all_outputs)
     for state, db in floor.items():
         print(f"  noise floor {state:10s} {db:7.2f} dB")
@@ -83,7 +84,7 @@ def main() -> None:
         budget=budget,
         knobs=knobs,
         n_warmup=3,
-        objective="kernel",
+        objective=Objective.KERNEL,
         compute_budget=args.max_configs,
         prune_above_feasible=args.prune_above_feasible,
         devices=[0, 1, 2, 3],

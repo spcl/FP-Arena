@@ -1,17 +1,13 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Calls of the C++ runtime that a tasklet or a symbolic expression can spell: the blocked codec and
-``round_to_half``.
+C++ runtime calls that tasklets and symbolic expressions can use: the blocked codec and ``round_to_half``.
 
-``blocked_decode(v, s)``, ``blocked_encode(x, s)``, ``blocked_encode_status(x, s)``,
-``blocked_fit_scale(m)`` and ``blocked_fit_scale_power_of_two(m)`` are sympy Functions, like
-DaCe's ``int_floor``. In a Python tasklet they lower to the ``fp_arena::blocked::`` call of the
-C++ runtime; in a symbolic expression (memlet, interstate edge) DaCe parses them to these
-classes and its C++ printer prints the same call. :func:`register` installs both hooks.
+The calls are sympy Functions, like DaCe's ``int_floor``. A Python tasklet and a symbolic expression both become
+the same C++ call. :func:`register` installs both hooks.
 
-The calls are scalar: ``blocked_decode`` computes in double, ``blocked_encode`` and its status
-compute in the value's type, and ``blocked_fit_scale*`` returns a scale of the maximum's type
-(NaN when no positive finite scale fits, so a later encode reports ``invalid_scale``).
+All calls are scalar. ``blocked_decode`` computes in double. ``blocked_encode`` and its status compute in the
+value's type. ``blocked_fit_scale*`` returns a scale of the maximum's type. It returns NaN when no positive
+finite scale fits, so a later encode reports ``invalid_scale``.
 """
 
 from __future__ import annotations
@@ -29,7 +25,7 @@ DACE_PRINTER = symbolic.DacePrinter if flavour.EXTENDED else symbolic.DaceSympyP
 
 
 class RuntimeCall(sympy.Function):
-    """A call of the C++ runtime: prints as itself in Python and as ``cpp_name`` in C++."""
+    """Prints as itself in Python and as ``cpp_name`` in C++."""
 
     cpp_name: ClassVar[str] = ""
 
@@ -89,7 +85,7 @@ class round_to_half(RuntimeCall):
 
 
 def register() -> None:
-    """Make DaCe parse the calls in symbolic strings and lower them in tasklets; idempotent."""
+    """Make DaCe parse the calls and lower them in tasklets. Safe to call twice."""
     calls: dict[str, type[RuntimeCall]] = {**BLOCKED_CALLS, round_to_half.__name__: round_to_half}
     symbolic._PYSTR2SYM_locals.update(calls)
     symbolic._pystr_to_symbolic_cached.cache_clear()

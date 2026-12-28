@@ -10,7 +10,7 @@ import numpy as np
 from search_common import fuse_stencil_maps, run_stencil_search, shared_rng
 
 from fp_arena.corpus.heat3d import heat3d_kernel
-from fp_arena.search import ExperimentConfig
+from fp_arena.search import ExperimentConfig, Target
 
 GRID_N = 1024
 TSTEPS = 40
@@ -34,7 +34,7 @@ def build_experiment(name: str) -> ExperimentConfig:
         symbols={"N": GRID_N},
         scalar_args={"TSTEPS": TSTEPS},
         inputs=INPUTS,
-        target="gpu",
+        target=Target.GPU,
         gpu_vectorize=True,
         gpu_block_size=(256, 1, 1),
     )

@@ -1,7 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""
-The bridge between an :class:`ExperimentConfig` and DaCe: build a fresh SDFG and retarget its precision using :func:`change_and_propagate_fp_types`.
-"""
+"""Build a fresh SDFG for an experiment and retype it."""
 
 from __future__ import annotations
 
@@ -26,7 +24,7 @@ from fp_arena.search.config import (
 )
 from fp_arena.search.instruction_mix import embed_ptx
 from fp_arena.transformations.change_and_propagate_fp_types import (
-    _add_fusion_barrier,
+    add_fusion_barrier,
     _class_types,
     _collect_sdfgs,
     _is_fp,
@@ -41,9 +39,7 @@ class PrecisionRefusedError(ValueError):
 
 
 def fresh_sdfg(experiment: ExperimentConfig) -> dace.SDFG:
-    """
-    A deep copy of the experiment's SDFG -- lowering mutates in place, so every precision point needs its own.
-    """
+    """A copy of the program. Each precision point needs one, because lowering mutates."""
     if not isinstance(experiment.program, dace.SDFG):
         raise TypeError(
             f"program must be a dace.SDFG, got {type(experiment.program).__name__}"
@@ -68,8 +64,8 @@ def _single_element(desc: dace.data.Data) -> bool:
 
 def scalar_classes(sdfg: dace.SDFG) -> list[list[str]]:
     """
-    :returns: the top-level names of each float class that holds one element in
-        every SDFG and is transient at the top level -- what :data:`SCALARS_KEY` pins.
+    :returns: the top-level names of each float class that is scalar everywhere and transient at the top. These
+        are what :data:`SCALARS_KEY` pins.
     """
     sdfgs = _collect_sdfgs(sdfg)
     uf = _unify_nested_boundaries(sdfgs)
@@ -121,9 +117,7 @@ def apply_precision(
     promotion_rules: PromotionRules | None,
     storage_only: bool = False,
 ) -> None:
-    """
-    Retarget ``sdfg`` in place to the precisions in ``pin_map`` via :func:`change_and_propagate_fp_types`
-    """
+    """Retype ``sdfg`` in place to the precisions of ``pin_map``."""
     if not pin_map:
         return
     pins = dict(pin_map)
@@ -152,10 +146,8 @@ def apply_reference(
     promotion_rules: PromotionRules | None,
 ) -> None:
     """
-    Lower ``sdfg`` in place to the reference precision (a single key for every fp array, or a per-array ``{name: key}`` map).
-
-    A single MPFR key also retypes float literals and float symbols (the
-    constants knob), so the whole computation runs at that precision.
+    Retype ``sdfg`` in place to the reference precision. One MPFR key also retypes literals and float symbols, so
+    all computation runs at that precision.
     """
     if isinstance(reference, str):
         ref_map = {name: reference for name in candidate_fp_arrays(sdfg)}
@@ -217,9 +209,7 @@ def resolve_vectorize_config(
 
 
 def _set_gpu_block_size(sdfg: dace.SDFG, gpu_block_size: Sequence[int]) -> None:
-    """
-    Set ``gpu_block_size`` on every GPU kernel map of ``sdfg``.
-    """
+    """Set ``gpu_block_size`` on every GPU kernel map of ``sdfg``."""
 
     InsertExplicitCopies().apply_pass(sdfg, {})
     sdfg.expand_library_nodes(recursive=True)
@@ -241,11 +231,7 @@ def apply_target(
     gpu_vectorize_config: VectorizeConfig | None = None,
     gpu_offload: Callable[[dace.SDFG], None] | None = None,
 ) -> None:
-    """
-    Retarget ``sdfg`` in place for the execution target.
-
-    On GPU, ``gpu_offload`` (if given) replaces the generic offload.
-    """
+    """Move ``sdfg`` to the target. ``gpu_offload`` replaces the generic offload."""
     if target == "cpu":
         return
     if target == "gpu":
@@ -256,7 +242,7 @@ def apply_target(
             sdfg.apply_gpu_transformations(simplify=False)
             for state in sdfg.states():
                 if _transfer_direction(sdfg, state) is not None:
-                    _add_fusion_barrier(state)
+                    add_fusion_barrier(state)
             sdfg.simplify()
         config = resolve_vectorize_config(target, gpu_vectorize, gpu_vectorize_config)
         if config is not None:

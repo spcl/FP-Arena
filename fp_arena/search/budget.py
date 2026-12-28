@@ -1,8 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""
-Error budget: turn an :class:`~fp_arena.search.config.ErrorBudget` into numeric
-per-array limits and judge a precision point's error against them.
-"""
+"""Turn an ErrorBudget into per-array limits and judge errors against them."""
 
 from __future__ import annotations
 
@@ -18,9 +15,7 @@ from fp_arena.search.results import (
 def noise_floor(
     results: list[PerturbationResult], metrics: list[str]
 ) -> dict[str, dict[str, float]]:
-    """
-    Worst-case output deviation induced by input noise, as ``{metric: {array: value}}``.
-    """
+    """The worst deviation that input noise causes, as ``{metric: {array: value}}``."""
     floor: dict[str, dict[str, float]] = {m: {} for m in metrics}
     for r in results:
         for array, stats in r.errors.items():
@@ -38,9 +33,7 @@ def resolve_limits(
     floor: dict[str, dict[str, float]],
     arrays: list[str],
 ) -> dict[str, dict[str, float]]:
-    """
-    The numeric thresholds a point must meet, as ``{metric: {array: limit}}``.
-    """
+    """The limits a point must meet, as ``{metric: {array: limit}}``."""
     out: dict[str, dict[str, float]] = {}
     for metric, spec in budget.limits.items():
         per = out.setdefault(metric, {})
@@ -71,10 +64,9 @@ def resolve_limits(
 def resolve_site_limits(
     limits: dict[str, dict[str, float]], n_sites: int
 ) -> dict[str, dict[str, float]]:
-    """Give each of ``n_sites`` an equal error-amplitude share of every limit.
+    """Give each of ``n_sites`` an equal share of every limit, in error amplitude.
 
-    Under additive one-site perturbations, these shares compose conservatively.
-    Decibel metrics shift by the corresponding amplitude ratio via ``Metric.scale``.
+    The shares add up safely when the effects of the sites add.
     """
     if n_sites < 1:
         raise ValueError(f"Expected a positive number of sites, got {n_sites}")

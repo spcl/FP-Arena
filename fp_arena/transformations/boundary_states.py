@@ -12,7 +12,7 @@ from sympy.logic.boolalg import Boolean
 def add_entry_state(
     sdfg: dace.SDFG, label: str, assignments: dict[str, str] | None = None
 ) -> SDFGState:
-    """A new start state of *sdfg*. Edges back to the old start block stay, so a loop does not repeat it."""
+    """Add a start state. Loop back edges still go to the old start block."""
     first = sdfg.start_block
     entry = sdfg.add_state(label, is_start_block=True)
     sdfg.add_edge(entry, first, dace.InterstateEdge(assignments=assignments))
@@ -20,19 +20,19 @@ def add_entry_state(
 
 
 def add_state_ahead(block: ControlFlowBlock, label: str) -> SDFGState:
-    """A new state that runs whenever *block* is about to, in the region that holds *block*."""
+    """Add a state that runs right before *block*."""
     region = block.parent_graph
     return region.add_state_before(block, label, is_start_block=region.start_block is block)
 
 
 def one_always_holds(conditions: list[sympy.Basic]) -> bool:
-    """Whether the disjunction of *conditions* is provably true, as for the two edges of a loop guard."""
+    """Whether one of *conditions* provably holds, as for the two edges of a loop guard."""
     truths = [c if isinstance(c, Boolean) else sympy.Ne(c, 0) for c in conditions]
     return bool(sympy.Or(*truths) == sympy.true)
 
 
 def add_exit_states(sdfg: dace.SDFG, label: str) -> list[SDFGState]:
-    """New empty states, one on every way out of *sdfg*: before each ``return``, and one that joins the ends."""
+    """Add one empty state before each ``return`` and one after all other ends."""
     returns = [block for block in sdfg.all_control_flow_blocks() if isinstance(block, ReturnBlock)]
     exits = [add_state_ahead(block, label) for block in returns]
     ends: list[tuple[ControlFlowBlock, dace.InterstateEdge]] = []

@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 """
-Drivers that execute the experiment kinds.
+The analysis drivers.
 
-* :func:`run_performance` -- compile each precision point and time it.
-* :func:`run_error` -- dual-execute each point against a high-precision reference (lockstep on identical inputs).
-* :func:`run_perturbation` -- perturb one input at a time and compare against the clean run at the same precision point.
+* :func:`run_performance` times each precision point.
+* :func:`run_error` runs each point and a high-precision reference on the same inputs.
+* :func:`run_perturbation` perturbs one input at a time and compares with the clean run.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 import dace
@@ -50,7 +51,7 @@ from fp_arena.search.timers import (
 
 
 def _copy_args(args: dict[str, Any]) -> dict[str, Any]:
-    """Independent copy of the array arguments; scalars/symbols pass through."""
+    """Copies the arrays. Scalars and symbols pass through."""
     return {
         k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v)
         for k, v in args.items()
@@ -60,45 +61,21 @@ def _copy_args(args: dict[str, Any]) -> dict[str, Any]:
 def _reset_arrays(
     working: dict[str, Any], source: dict[str, Any], names: set[str] | None = None
 ) -> None:
-    """Refill ``working``'s array buffers in place from ``source`` (only ``names``, if given)."""
+    """Copy ``source``'s arrays into ``working``, only ``names`` if given."""
     for k, v in source.items():
         if isinstance(v, np.ndarray) and (names is None or k in names):
             working[k][...] = v
 
 
 def _sample_rngs(seed: int, n: int) -> list[np.random.Generator]:
-    """
-    ``n`` independent, reproducible per-sample generators from one base seed.
-    """
+    """``n`` independent, reproducible generators from one seed."""
     return [
         np.random.default_rng(child) for child in np.random.SeedSequence(seed).spawn(n)
     ]
 
 
-def _new_acc() -> dict[str, float]:
-    return {
-        "abs_sum": 0.0,
-        "abs_cnt": 0,
-        "abs_max": 0.0,
-        "rel_sum": 0.0,
-        "rel_cnt": 0,
-        "rel_max": 0.0,
-        "sq_err_sum": 0.0,
-        "sq_ref_sum": 0.0,
-        "ref_abs_sum": 0.0,
-        "ref_abs_max": 0.0,
-        # Running count, mean and sum of squared deviations of r and of e, for snr_var.
-        "var_n": 0,
-        "ref_mean": 0.0,
-        "ref_m2": 0.0,
-        "err_mean": 0.0,
-        "err_m2": 0.0,
-        "err_nonfinite": False,
-    }
-
-
-def _merge_moments(
-    n: float, mean: float, m2: float, n_b: int, mean_b: float, m2_b: float
+def merge_moments(
+    n: int, mean: float, m2: float, n_b: int, mean_b: float, m2_b: float
 ) -> tuple[float, float]:
     """Mean and sum of squared deviations of two merged samples (sizes ``n``, ``n_b``)."""
     total = n + n_b
@@ -106,95 +83,119 @@ def _merge_moments(
     return mean + delta * n_b / total, m2 + m2_b + delta * delta * n * n_b / total
 
 
-def _accumulate(acc: dict[str, float], ref: np.ndarray, cand: np.ndarray) -> None:
-    """Fold one (reference, candidate) array pair into the running error stats."""
-    r = np.asarray(ref, dtype=np.float64).ravel()
-    c = np.asarray(cand, dtype=np.float64).ravel()
-    if r.size:
-        err = c - r
-        if not np.isfinite(err).all():
-            acc["err_nonfinite"] = True
-        else:
-            n = acc["var_n"]
-            for key, x in (("ref", r), ("err", err)):
-                mean_b = float(x.mean())
-                # Saturation is intentional: _finalize maps non-finite variance to the SNR edge cases.
-                with np.errstate(over="ignore"):
-                    m2_b = float(np.square(x - mean_b).sum())
-                acc[f"{key}_mean"], acc[f"{key}_m2"] = _merge_moments(
-                    n, acc[f"{key}_mean"], acc[f"{key}_m2"], r.size, mean_b, m2_b
-                )
-            acc["var_n"] = n + r.size
-    diff = np.abs(c - r)
-    diff = np.where(np.isnan(diff), np.inf, diff)
-    denom = np.abs(r)
-    if diff.size:
-        acc["abs_sum"] += float(diff.sum())
-        acc["abs_cnt"] += int(diff.size)
-        acc["abs_max"] = max(acc["abs_max"], float(diff.max()))
-        with np.errstate(over="ignore"):
-            acc["sq_err_sum"] += float(np.square(diff).sum())
-            acc["sq_ref_sum"] += float(np.square(r).sum())
-        acc["ref_abs_sum"] += float(denom.sum())
-        acc["ref_abs_max"] = max(acc["ref_abs_max"], float(denom.max()))
-    mask = denom > 0
-    with np.errstate(invalid="ignore"):
-        rel = diff[mask] / denom[mask]
-    rel = np.where(np.isnan(rel), np.inf, rel)
-    if rel.size:
-        acc["rel_sum"] += float(rel.sum())
-        acc["rel_cnt"] += int(rel.size)
-        acc["rel_max"] = max(acc["rel_max"], float(rel.max()))
-
-
-def _ratio(num: float, den: float) -> float:
+def ratio(num: float, den: float) -> float:
     """``num/den`` with the zero-reference convention: ``0/0 -> 0``, ``x/0 -> inf``."""
     if den > 0.0:
         return num / den
     return 0.0 if num <= 0.0 else math.inf
 
 
-def _finalize(acc: dict[str, float]) -> ErrorStats:
-    abs_mean = acc["abs_sum"] / acc["abs_cnt"] if acc["abs_cnt"] else 0.0
-    rel_mean = acc["rel_sum"] / acc["rel_cnt"] if acc["rel_cnt"] else 0.0
-    err_power = acc["sq_err_sum"]
-    ref_power = acc["sq_ref_sum"]
-    if err_power <= 0.0:
-        snr = math.inf
-    elif (
-        ref_power <= 0.0 or not math.isfinite(ref_power) or not math.isfinite(err_power)
-    ):
-        snr = -math.inf
-    else:
-        snr = 10.0 * math.log10(ref_power / err_power)
+@dataclass(slots=True)
+class ErrorAccumulator:
+    """Running error statistics over (reference, candidate) array pairs."""
 
-    err_var = acc["err_m2"] / acc["var_n"] if acc["var_n"] else 0.0
-    ref_var = acc["ref_m2"] / acc["var_n"] if acc["var_n"] else 0.0
-    if acc["err_nonfinite"] or not math.isfinite(err_var):
-        # A non-finite error, or finite errors whose variance overflows (e.g. near 1e154).
-        snr_var = -math.inf
-    elif err_var <= 0.0:
-        snr_var = math.inf
-    elif ref_var <= 0.0 or not math.isfinite(ref_var):
-        snr_var = -math.inf
-    else:
-        snr_var = 10.0 * math.log10(ref_var / err_var)
-    l1 = acc["abs_sum"]
-    l2 = math.sqrt(err_power)
-    linf = acc["abs_max"]
-    return ErrorStats(
-        abs_mean=abs_mean,
-        rel_mean=rel_mean,
-        rel_max=acc["rel_max"],
-        l1=l1,
-        l2=l2,
-        linf=linf,
-        l1_norm=_ratio(l1, acc["ref_abs_sum"]),
-        l2_norm=_ratio(l2, math.sqrt(ref_power)),
-        linf_norm=_ratio(linf, acc["ref_abs_max"]),
-        snr=snr,
-        snr_var=snr_var,
-    )
+    abs_sum: float = 0.0
+    abs_count: int = 0
+    abs_max: float = 0.0
+    rel_sum: float = 0.0
+    rel_count: int = 0
+    rel_max: float = 0.0
+    sq_err_sum: float = 0.0
+    sq_ref_sum: float = 0.0
+    ref_abs_sum: float = 0.0
+    ref_abs_max: float = 0.0
+    # Running count, means and sums of squared deviations of r and of e, for snr_var
+    var_count: int = 0
+    ref_mean: float = 0.0
+    ref_m2: float = 0.0
+    err_mean: float = 0.0
+    err_m2: float = 0.0
+    err_nonfinite: bool = False
+
+    def add(self, ref: np.ndarray, cand: np.ndarray) -> None:
+        """Fold one array pair into the statistics."""
+        r = np.asarray(ref, dtype=np.float64).ravel()
+        c = np.asarray(cand, dtype=np.float64).ravel()
+        if r.size:
+            self.add_moments(r, c - r)
+        diff = np.abs(c - r)
+        diff = np.where(np.isnan(diff), np.inf, diff)
+        denom = np.abs(r)
+        if diff.size:
+            self.abs_sum += float(diff.sum())
+            self.abs_count += int(diff.size)
+            self.abs_max = max(self.abs_max, float(diff.max()))
+            with np.errstate(over="ignore"):
+                self.sq_err_sum += float(np.square(diff).sum())
+                self.sq_ref_sum += float(np.square(r).sum())
+            self.ref_abs_sum += float(denom.sum())
+            self.ref_abs_max = max(self.ref_abs_max, float(denom.max()))
+        mask = denom > 0
+        with np.errstate(invalid="ignore"):
+            rel = diff[mask] / denom[mask]
+        rel = np.where(np.isnan(rel), np.inf, rel)
+        if rel.size:
+            self.rel_sum += float(rel.sum())
+            self.rel_count += int(rel.size)
+            self.rel_max = max(self.rel_max, float(rel.max()))
+
+    def add_moments(self, r: np.ndarray, err: np.ndarray) -> None:
+        if not np.isfinite(err).all():
+            self.err_nonfinite = True
+            return
+        ref_mean, err_mean = float(r.mean()), float(err.mean())
+        # Saturation is intentional: stats() maps non-finite variance to the SNR edge cases
+        with np.errstate(over="ignore"):
+            ref_m2 = float(np.square(r - ref_mean).sum())
+            err_m2 = float(np.square(err - err_mean).sum())
+        n = self.var_count
+        self.ref_mean, self.ref_m2 = merge_moments(
+            n, self.ref_mean, self.ref_m2, r.size, ref_mean, ref_m2
+        )
+        self.err_mean, self.err_m2 = merge_moments(
+            n, self.err_mean, self.err_m2, r.size, err_mean, err_m2
+        )
+        self.var_count = n + r.size
+
+    def stats(self) -> ErrorStats:
+        err_power = self.sq_err_sum
+        ref_power = self.sq_ref_sum
+        if err_power <= 0.0:
+            snr = math.inf
+        elif (
+            ref_power <= 0.0
+            or not math.isfinite(ref_power)
+            or not math.isfinite(err_power)
+        ):
+            snr = -math.inf
+        else:
+            snr = 10.0 * math.log10(ref_power / err_power)
+
+        err_var = self.err_m2 / self.var_count if self.var_count else 0.0
+        ref_var = self.ref_m2 / self.var_count if self.var_count else 0.0
+        if self.err_nonfinite or not math.isfinite(err_var):
+            # A non-finite error, or finite errors whose variance overflows (e.g. near 1e154)
+            snr_var = -math.inf
+        elif err_var <= 0.0:
+            snr_var = math.inf
+        elif ref_var <= 0.0 or not math.isfinite(ref_var):
+            snr_var = -math.inf
+        else:
+            snr_var = 10.0 * math.log10(ref_var / err_var)
+        l2 = math.sqrt(err_power)
+        return ErrorStats(
+            abs_mean=self.abs_sum / self.abs_count if self.abs_count else 0.0,
+            rel_mean=self.rel_sum / self.rel_count if self.rel_count else 0.0,
+            rel_max=self.rel_max,
+            l1=self.abs_sum,
+            l2=l2,
+            linf=self.abs_max,
+            l1_norm=ratio(self.abs_sum, self.ref_abs_sum),
+            l2_norm=ratio(l2, math.sqrt(ref_power)),
+            linf_norm=ratio(self.abs_max, self.ref_abs_max),
+            snr=snr,
+            snr_var=snr_var,
+        )
 
 
 def format_pins(precision: PrecisionMap) -> str:
@@ -203,7 +204,7 @@ def format_pins(precision: PrecisionMap) -> str:
 
 
 def _output_arrays(sdfg: dace.SDFG) -> list[str]:
-    """Non-transient written array names -- the arrays error metrics are reduced over."""
+    """The written argument arrays, which errors are computed on."""
     _, writes = sdfg.read_and_write_sets()
     return sorted(
         name
@@ -244,7 +245,7 @@ _TAG_BUDGET = 120
 
 
 def _pin_tag(pin_map: PrecisionMap) -> str:
-    """Identifier-safe tag naming a precision point's build folder."""
+    """The build folder tag of a precision point."""
 
     if not pin_map:
         return "baseline"
@@ -271,7 +272,7 @@ def finish_build(experiment: ExperimentConfig, sdfg: dace.SDFG, tag: str) -> Non
 def compile_reference(
     experiment: ExperimentConfig, reference: str | dict[str, str]
 ) -> CompiledSDFG:
-    """Build and compile the high-precision reference SDFG once."""
+    """Build and compile the reference."""
     sdfg = fresh_sdfg(experiment)
     apply_reference(sdfg, reference, experiment.promotion_rules)
     finish_build(experiment, sdfg, "reference")
@@ -280,10 +281,7 @@ def compile_reference(
 
 def build_candidate_sdfg(experiment: ExperimentConfig, pin_map: PrecisionMap) -> dace.SDFG:
     """
-    Retarget one precision point into its own SDFG (unique build folder).
-
-    Returns the SDFG, not the compiled handle, so the caller can insert timers
-    (:func:`fp_arena.search.timers.insert_timers`) before ``.compile()``.
+    One precision point as its own SDFG. It is not compiled yet, so the caller can insert timers first.
     """
     sdfg = fresh_sdfg(experiment)
     apply_precision(sdfg, pin_map, experiment.promotion_rules, experiment.storage_only)
@@ -311,14 +309,10 @@ def measure(
     written: set[str] | None = None,
 ) -> dict[str, Any]:
     """
-    Run ``n_warmup`` untimed then ``n_reps`` timed invocations, then reduce the
-    timer buffer into the per-rep :class:`PerfResult` timing kwargs.
+    Run ``n_warmup`` untimed and ``n_reps`` timed calls and return the timing fields of :class:`PerfResult`.
 
-    The buffer is reset up front, so earlier invocations of ``csdfg`` (e.g. the
-    search's error grading) are discarded -- only the reps here are timed.
-    ``csdfg`` is finalized here; the caller must not run or finalize it again.
-
-    ``initial_args`` reuses inputs the caller already built.
+    It resets the timers first, so earlier calls do not count. It finalizes ``csdfg``, so do not use it again.
+    ``initial_args`` reuses inputs the caller built.
     """
     reset_timers(csdfg)
     if initial_args is None:
@@ -393,10 +387,8 @@ def run_perturbation(
     cfg: PerturbationAnalysisConfig, store: ResultStore | None = None
 ) -> list[PerturbationResult]:
     """
-    Measure per-array output sensitivity to input noise: for each precision
-    point, execute clean and perturbed inputs (one noisy array at a time) on the
-    same compiled SDFG and reduce the output deviation over ``cfg.n_samples``
-    input realisations. One result per (precision point, perturbed input).
+    Run each precision point clean and with one noisy input at a time. One result per point and input, over
+    ``cfg.n_samples`` samples.
     """
     if not cfg.noise:
         raise ValueError(
@@ -416,7 +408,7 @@ def run_perturbation(
         reads, _ = sdfg.read_and_write_sets()
         check_noise(sdfg, cfg.noise, reads)
         outputs = _checked_outputs(exp, sdfg)
-        acc = {pert: {out: _new_acc() for out in outputs} for pert in cfg.noise}
+        acc = {pert: {out: ErrorAccumulator() for out in outputs} for pert in cfg.noise}
 
         for rng in tqdm(
             _sample_rngs(exp.seed, cfg.n_samples),
@@ -434,13 +426,13 @@ def run_perturbation(
                 csdfg(**pert_args)
                 pert_out = _collect_outputs(exp, pert_args, outputs)
                 for out in outputs:
-                    _accumulate(acc[pert_name][out], base_out[out], pert_out[out])
+                    acc[pert_name][out].add(base_out[out], pert_out[out])
 
         for pert_name in cfg.noise:
             result = PerturbationResult(
                 precision=dict(pin_map),
                 perturbed=pert_name,
-                errors={out: _finalize(a) for out, a in acc[pert_name].items()},
+                errors={out: a.stats() for out, a in acc[pert_name].items()},
                 n_samples=cfg.n_samples,
                 seed=exp.seed,
             )
@@ -460,13 +452,8 @@ def run_error(
     cfg: ErrorAnalysisConfig, store: ResultStore | None = None
 ) -> list[ErrorResult]:
     """
-    Measure per-array error of each precision point, optionally appending to
-    ``store`` database.
-
-    Samples are the outer loop: every point is compiled up front, then each
-    input realisation is executed by the reference and by every candidate in
-    lockstep and folded into that point's accumulator. Only one sample is ever
-    resident, so memory is flat in ``n_samples``.
+    The error of each precision point. All points compile first. Each sample then runs on the reference and on
+    every point, so memory does not grow with ``n_samples``.
     """
     exp = cfg.experiment
     results: list[ErrorResult] = []
@@ -481,8 +468,8 @@ def run_error(
         compile_candidate(exp, pin_map)
         for pin_map in tqdm(cfg.precisions, desc="compiling", unit="pt")
     ]
-    # One accumulator per (precision point, written array); the samples fold in.
-    accs = [{name: _new_acc() for name in outputs} for _ in cfg.precisions]
+    # One accumulator per precision point and output
+    accs = [{name: ErrorAccumulator() for name in outputs} for _ in cfg.precisions]
 
     for rng in tqdm(
         _sample_rngs(exp.seed, cfg.n_samples),
@@ -493,8 +480,7 @@ def run_error(
         args = make_call_args(exp.program, exp, rng, cfg.noise, reads=reads)
         ref_args = _copy_args(args)
         ref_csdfg(**ref_args)
-        # Only the reference's written arrays are compared against; dropping the
-        # rest keeps the read-only inputs from being held a third time over.
+        # Keep only the outputs, so the inputs are not held a third time
         ref_out = _collect_outputs(exp, ref_args, outputs)
         del ref_args
         cand_args = _copy_args(args)
@@ -505,10 +491,10 @@ def run_error(
             candidates[i](**cand_args)
             cand_out = _collect_outputs(exp, cand_args, outputs)
             for name in outputs:
-                _accumulate(accs[i][name], ref_out[name], cand_out[name])
+                accs[i][name].add(ref_out[name], cand_out[name])
 
     if cfg.n_samples > 0:
-        # Release each point's persistent (on GPU, device-resident) state.
+        # Release persistent state, which lives on the device on GPU
         ref_csdfg.finalize()
         for csdfg in candidates:
             csdfg.finalize()
@@ -516,7 +502,7 @@ def run_error(
     for pin_map, acc in zip(cfg.precisions, accs):
         result = ErrorResult(
             precision=dict(pin_map),
-            errors={name: _finalize(a) for name, a in acc.items()},
+            errors={name: a.stats() for name, a in acc.items()},
             n_samples=cfg.n_samples,
             seed=exp.seed,
         )

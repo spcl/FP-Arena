@@ -1,8 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""
-Phase timing by inserted timer tasklets.
-
-"""
+"""Phase timing with inserted timer tasklets."""
 
 from __future__ import annotations
 
@@ -49,7 +46,7 @@ def _classify_state(sdfg: dace.SDFG, state: dace.SDFGState) -> str:
 
 
 def _homogeneous_category(sdfg: dace.SDFG, block: ControlFlowBlock) -> str | None:
-    """The block's one phase, or ``None`` if it's a region spanning several."""
+    """The block's phase, or ``None`` if it spans several."""
     if isinstance(block, dace.SDFGState):
         return _classify_state(sdfg, block)
     cats = {_classify_state(sdfg, s) for s in block.states()}
@@ -94,8 +91,7 @@ def _touches_no_data(block: ControlFlowBlock) -> bool:
 
 
 def _phase_sequence(sdfg: dace.SDFG) -> list[tuple[ControlFlowBlock, str]]:
-    """The top-level blocks in execution order, each with its phase. Blocks that
-    touch no data do not end the leading or trailing run of copies and casts."""
+    """The top-level blocks in order, each with its phase. Blocks without data do not end a run of copies or casts."""
     blocks = list(sdfg_utils.dfs_topological_sort(sdfg))
     cats = [_homogeneous_category(sdfg, b) or "kernel" for b in blocks]
     head = 0
@@ -115,9 +111,9 @@ def _phase_sequence(sdfg: dace.SDFG) -> list[tuple[ControlFlowBlock, str]]:
 
 def insert_timers(sdfg: dace.SDFG, target: str) -> list[str]:
     """
-    Bracket each phase with start/stop timer tasklets.
+    Add start and stop timers around each phase.
 
-    Must run last, after retargeting -- otherwise a later fusion pass would move the timer states.
+    Call it after retargeting. A later fusion would move the timer states.
     """
     categories: list[str] = []
     slot_of: dict[str, int] = {}
@@ -185,12 +181,7 @@ def read_timers(csdfg: CompiledSDFG, n_slots: int) -> np.ndarray:
 def phase_breakdown(
     categories: list[str], buf: np.ndarray, n_reps: int
 ) -> dict[str, list[float]]:
-    """
-    Reduce the timer buffer to the per-rep :class:`PerfResult` series.
-
-    Leading rows are warmups and dropped; ``total`` is the per-rep sum over the
-    phases present.
-    """
+    """The per-repetition series of :class:`PerfResult`. It drops the warmup rows."""
     empty: dict[str, list[float]] = {"total_times": [], **{f"{p}_times": [] for p in PHASES}}
     if buf.size == 0:
         return empty

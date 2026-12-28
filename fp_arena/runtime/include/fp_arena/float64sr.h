@@ -1,14 +1,12 @@
 // Copyright 2024-2026 ETH Zurich and the FP-Arena authors. All rights reserved.
 //
-// ``fp_arena::float64sr`` -- a double-precision value that uses stochastic
-// rounding for every arithmetic result. It stores a plain ``double`` and is a
-// trivially-copyable, standard-layout drop-in replacement for ``double``.
+// ``fp_arena::float64sr`` is a ``double`` with stochastic rounding. It has the
+// size and ABI of ``double``.
 //
-// Because there is no wider native type, each operation captures its exact
-// result as an unevaluated sum (``hi + lo``) using error-free transforms
-// (TwoSum for +/-, FMA-based TwoProd for *, FMA residual for /), then rounds
-// stochastically (see ``stochastic_rounding.h``). Construction from ``float``,
-// ``int`` or ``double`` is exact.
+// No wider native type exists. Each operation captures its exact result as ``hi
+// + lo`` with error-free transforms and rounds that stochastically (see
+// ``stochastic_rounding.h``). Construction from ``float``, ``int`` or
+// ``double`` is exact.
 #pragma once
 
 #include "stochastic_rounding.h"
