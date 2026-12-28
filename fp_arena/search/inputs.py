@@ -197,6 +197,14 @@ def check_noise(sdfg: dace.SDFG, noise: Mapping[str, Noise], reads: set[str]) ->
             raise ValueError(f"Perturbed array {name!r} is not a read input of SDFG {sdfg.name!r}")
 
 
+def check_inputs(sdfg: dace.SDFG, inputs: Mapping[str, DistributionLike]) -> None:
+    """Refuse an input distribution that names no array argument of ``sdfg``."""
+    arguments = {n for n, d in sdfg.arrays.items() if isinstance(d, dace.data.Array) and not d.transient}
+    unknown = sorted(set(inputs) - arguments)
+    if unknown:
+        raise ValueError(f"ExperimentConfig.inputs {unknown} name no array argument of SDFG {sdfg.name!r}")
+
+
 def make_call_args(
     sdfg: dace.SDFG,
     experiment: ExperimentConfig,
@@ -212,6 +220,7 @@ def make_call_args(
     noise = noise or {}
     read = sdfg.read_and_write_sets()[0] if reads is None else reads
     check_noise(sdfg, noise, read)
+    check_inputs(sdfg, experiment.inputs)
     args: dict[str, Any] = {}
     defaulted: list[str] = []
     for name, desc in sdfg.arrays.items():

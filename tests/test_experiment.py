@@ -968,3 +968,10 @@ def test_an_experiment_takes_its_target_as_a_string_and_refuses_an_unknown_one()
     assert _exp(target="gpu").target is Target.GPU
     with pytest.raises(ValueError, match="tpu"):
         _exp(target="tpu")
+
+
+def test_an_input_that_names_no_array_is_refused() -> None:
+    experiment = _exp(inputs={"A": stats.uniform(0, 1)})
+
+    with pytest.raises(ValueError, match="name no array argument"):
+        make_call_args(_AXPY_SDFG, experiment, np.random.default_rng(0))
