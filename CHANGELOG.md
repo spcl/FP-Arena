@@ -2,10 +2,10 @@
 
 # Changelog
 
-## 0.8.0 (unreleased)
+## 0.8.0 (2026-12-28)
 
 - `apply_blocked_storage` stores named arrays of an ordinary program in blocked storage. It cuts the tiles itself. It
-  changes no other loop.
+  fuses and reorders no loop.
 - `RescaleMode` decides when a scale changes. `ON_WRITE` refits a tile at every write, as before. `EXPLICIT` keeps every
   scale until a rescale step that you place. A value too large for its scale is an `out_of_range` status.
 - `rescale_blocked_array` takes `before`, the label of a state, loop or conditional to rescale ahead of.
@@ -13,9 +13,12 @@
 - *Breaking*: `BlockedBinding` takes one `dtype`, a `BlockedFloat`, instead of a tile, three dtype names and a policy. A
   lowered array has typed fields instead of the `metadata` dict, and `validate_metadata_record` is gone.
 - `ScalePolicy` and `BlockedStatus` are enums.
-- A blocked codec call in an interstate edge, a loop statement or a branch condition gets its header.
+- A blocked codec call in control flow, a memlet subset or a map range gets its header.
 - On spcl's dace the CloudSC builder raises `ExtendedOnlyError`. The storage-format example then runs its other problems.
-- The enums `KnobKind` and `Outcome` replace the strings of the search.
+- The enums `KnobKind`, `Outcome`, `Target` and `Objective` replace strings of the search. Plain strings still work for
+  the target and the objective. An unknown target raises when you build the `ExperimentConfig`.
+- The search refuses an `inputs` key that names no array argument.
+- The README covers every feature.
 
 ## 0.7.0 (2026-12-27)
 

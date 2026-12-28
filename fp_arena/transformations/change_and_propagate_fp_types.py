@@ -406,7 +406,7 @@ def _connector_type(
     return dtype if scalar else dace.dtypes.pointer(dtype)
 
 
-def _apply_connector_types(
+def apply_connector_types(
     sdfg: dace.SDFG,
     inferred: dict[str, dace.dtypes.typeclass],
 ) -> None:
@@ -976,7 +976,7 @@ class FusionBarrier(nodes.LibraryNode):
 
 
 # Adds an empty side-effecting library node to prevent state fusion.
-def _add_fusion_barrier(state: SDFGState) -> None:
+def add_fusion_barrier(state: SDFGState) -> None:
     state.add_node(FusionBarrier("fusion_barrier"))
 
 
@@ -1482,13 +1482,13 @@ def wrap_interface(
 
     outputs = [name for name in repl_dict if name in sdfg_outputs]
     for copy_out_state in add_exit_states(sdfg, "copy_out") if outputs else ():
-        _add_fusion_barrier(copy_out_state)
+        add_fusion_barrier(copy_out_state)
         for name in outputs:
             _add_interface_copy(copy_out_state, sdfg, repl_dict[name], name)
 
     # Copy in every renamed array -- even pure outputs may be overwritten only partially.
     copy_in_state = add_entry_state(sdfg, "copy_in")
-    _add_fusion_barrier(copy_in_state)
+    add_fusion_barrier(copy_in_state)
     for orig_name, casted_name in repl_dict.items():
         _add_interface_copy(copy_in_state, sdfg, orig_name, casted_name)
 
@@ -1685,7 +1685,7 @@ def change_and_propagate_fp_types(
         for name, dtype in level_inferred.items():
             sd.arrays[name].dtype = dtype
 
-        _apply_connector_types(sd, level_inferred)
+        apply_connector_types(sd, level_inferred)
         retyped = {
             name
             for name, dtype in level_inferred.items()

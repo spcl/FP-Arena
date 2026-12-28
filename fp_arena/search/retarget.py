@@ -24,7 +24,7 @@ from fp_arena.search.config import (
 )
 from fp_arena.search.instruction_mix import embed_ptx
 from fp_arena.transformations.change_and_propagate_fp_types import (
-    _add_fusion_barrier,
+    add_fusion_barrier,
     _class_types,
     _collect_sdfgs,
     _is_fp,
@@ -242,7 +242,7 @@ def apply_target(
             sdfg.apply_gpu_transformations(simplify=False)
             for state in sdfg.states():
                 if _transfer_direction(sdfg, state) is not None:
-                    _add_fusion_barrier(state)
+                    add_fusion_barrier(state)
             sdfg.simplify()
         config = resolve_vectorize_config(target, gpu_vectorize, gpu_vectorize_config)
         if config is not None:

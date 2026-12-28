@@ -43,8 +43,8 @@ from fp_arena.blocked_nodes import (
 from fp_arena.dtypes import BlockedFloat, blocked_float
 from fp_arena.transformations.boundary_states import add_entry_state, add_exit_states, add_state_ahead
 from fp_arena.transformations.change_and_propagate_fp_types import (
-    _add_fusion_barrier,
-    _apply_connector_types,
+    add_fusion_barrier,
+    apply_connector_types,
 )
 
 #: The most threads a CUDA or HIP thread block holds.
@@ -920,13 +920,13 @@ def lower_blocked_storage(
         lower_tile_store(working, writes, statuses, gpu)
 
     entry_state = add_entry_state(working, "blocked_encode_inputs")
-    _add_fusion_barrier(entry_state)
+    add_fusion_barrier(entry_state)
     for binding in normalized.values():
         add_input_encoder(working, entry_state, binding, statuses[binding.values])
 
     outputs = [binding for binding in normalized.values() if binding.values in written_values]
     for exit_state in add_exit_states(working, "blocked_decode_outputs") if outputs else ():
-        _add_fusion_barrier(exit_state)
+        add_fusion_barrier(exit_state)
         for binding in outputs:
             add_output_decoder(working, exit_state, binding)
 
@@ -943,7 +943,7 @@ def lower_blocked_storage(
         )
         validate_lowered_array(working, array)
         lowered[binding.source] = array
-    _apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
+    apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
     working.validate()
     return BlockedLoweringResult(working, lowered)
 
@@ -1015,7 +1015,7 @@ def rescale_blocked_array(
     )
     for destination in destinations:
         rescale_state = add_state_ahead(destination, f"blocked_rescale_{values_name}")
-        _add_fusion_barrier(rescale_state)
+        add_fusion_barrier(rescale_state)
         node = add_blocked_rescale(
             rescale_state,
             dtype,
@@ -1025,7 +1025,7 @@ def rescale_blocked_array(
             f"blocked_rescale_{values_name}",
         )
         expand_inline(working, rescale_state, node)
-    _apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
+    apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
     working.validate()
     return BlockedRescaleResult(working, status_name, dtype)
 

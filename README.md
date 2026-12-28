@@ -29,7 +29,7 @@ without an extra.
 Some features need dace-extended. On spcl's DaCe they raise `fp_arena.flavour.ExtendedOnlyError`:
 
 - GPU vectorization (`gpu_vectorize`).
-- The GPU tile store of blocked storage (`lower_blocked_storage(gpu=True)`).
+- The GPU tile store of blocked storage (`apply_blocked_storage(..., gpu=True)`).
 - The CloudSC SDFG builder (`fp_arena.corpus.build_cloudsc`).
 
 ## Quick start
@@ -77,7 +77,8 @@ width holds for the whole process until you set it again. `0` removes the limit.
 - They have no subnormals, infinities or NaNs. Large values saturate.
 - `fp_arena.storage.encode` and `decode` convert NumPy arrays to and from the bits.
 
-**Blocked storage** supports decode, encode and rescale only. See [docs/blocked.md](docs/blocked.md).
+**Blocked storage** compresses an array. `fp_arena.apply_blocked_storage(sdfg, {"A": dtype})` stores `A` in it. The
+program still computes in its own type. [docs/blocked.md](docs/blocked.md) explains the formats and the rescale modes.
 
 ## Retype a program
 
