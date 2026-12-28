@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import dace
-import h5py
 import numpy as np
 
 CLOUDSC_SPECIES: dict[str, int] = {
@@ -53,6 +52,9 @@ _YDTHF_NAMES: frozenset[str] = frozenset(
 @lru_cache(maxsize=1)
 def _load() -> dict[str, np.ndarray]:
     """``corpus/cloudsc/input.h5`` as ``{lowercase name: array}``, booleans widened to int32."""
+    # In-function: h5py comes with the extra `corpus`
+    import h5py
+
     state: dict[str, np.ndarray] = {}
     with h5py.File(Path(__file__).resolve().parent / "input.h5", "r") as handle:
         for name, dataset in handle.items():

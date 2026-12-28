@@ -956,7 +956,9 @@ def test_noise_on_a_scalar_argument_reaches_the_program() -> None:
 # storage-format example then ran no problem at all.
 def test_cloudsc_builder_on_spcl_dace_names_the_extended_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "dace.transformation.passes.canonicalize.pipeline", None)
+    monkeypatch.setitem(sys.modules, "h5py", None)
     monkeypatch.delitem(sys.modules, "fp_arena.corpus.build_cloudsc", raising=False)
+    monkeypatch.delitem(sys.modules, "fp_arena.corpus.cloudsc.cloudsc_reference_data", raising=False)
     monkeypatch.setattr(flavour, "EXTENDED", False)
     builder = importlib.import_module("fp_arena.corpus.build_cloudsc")
 

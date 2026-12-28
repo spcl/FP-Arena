@@ -212,7 +212,12 @@ def test_explicit_keeps_every_loop_of_the_program() -> None:
     assert len(codec_maps) == 4, "one entry encode and one exit decode per array"
     before, after = Counter(map_ranges(sdfg)), Counter(map_ranges(result.sdfg)) - Counter(codec_maps)
     assert not before - after
-    assert (after - before).total() == 1, "the copy of the new slice into A became a map"
+    # dace-extended stores the new slice into A with a copy, spcl's dace with the last map
+    copies = [
+        edge for state in sdfg.states() for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
+    ]
+    assert (after - before).total() == len(copies), "only a copy becomes a map"
 
 
 def growing_program() -> dace.SDFG:
