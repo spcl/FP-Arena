@@ -43,13 +43,13 @@ from fp_arena.dtypes import (
 from fp_arena.environments import FPArenaSR
 from fp_arena.transformations.boundary_states import add_entry_state, add_exit_states
 
-# Default promotion rules for the standard float/SR types.
+# Default promotion rules for the native and SR types.
 DEFAULT_PROMOTION_RULES: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass] = {
     # Exact IEEE floats: widen.
     frozenset({dace.float16, dace.float32}): dace.float32,
     frozenset({dace.float16, dace.float64}): dace.float64,
     frozenset({dace.float32, dace.float64}): dace.float64,
-    # Exact float mixed with an SR float: widen, result stays stochastic.
+    # An exact and an SR float widen. The result stays stochastic.
     frozenset({dace.float16, float32sr}): float32sr,
     frozenset({dace.float32, float32sr}): float32sr,
     frozenset({dace.float64, float32sr}): float64sr,
@@ -58,7 +58,7 @@ DEFAULT_PROMOTION_RULES: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.type
     frozenset({dace.float64, float64sr}): float64sr,
     # Two SR floats: widen.
     frozenset({float32sr, float64sr}): float64sr,
-    # float16sr: an exact half joins it; wider types widen it.
+    # An exact half joins float16sr. Wider types widen it.
     frozenset({dace.float16, float16sr}): float16sr,
     frozenset({dace.float32, float16sr}): float32sr,
     frozenset({dace.float64, float16sr}): float64sr,
@@ -106,13 +106,12 @@ def _promote(
         return t2
     if t2 is None:
         return t1
-    # A storage float never computes: it joins as the native type it decodes to,
-    # also under user-supplied rules.
+    # A storage float never computes. It joins as the native type it decodes to, under user rules too.
     if isinstance(t1, StorageFloat):
         t1 = t1.compute_typeclass
     if isinstance(t2, StorageFloat):
         t2 = t2.compute_typeclass
-    # A storage-only type is the identity of the join. Two of them join their bases.
+    # A storage-only type never decides the join. Two of them join their bases.
     if isinstance(t1, StorageOnly) or isinstance(t2, StorageOnly):
         if isinstance(t1, StorageOnly) and isinstance(t2, StorageOnly):
             return StorageOnly(_promote(t1.base, t2.base, rules))
@@ -121,8 +120,8 @@ def _promote(
         return t1
     key = frozenset({t1, t2})
     if key not in rules and (isinstance(t1, mpfr) or isinstance(t2, mpfr)):
-        # MPFR is parametric, so no table can list it: it outranks every other
-        # float, and the higher precision wins.
+        # No table can list every MPFR precision. MPFR outranks every other float, and the higher
+        # precision wins.
         if isinstance(t1, mpfr) and isinstance(t2, mpfr):
             return t1 if t1.precision >= t2.precision else t2
         return t1 if isinstance(t1, mpfr) else t2
@@ -131,7 +130,7 @@ def _promote(
     return rules[key]
 
 
-# None-safe equality for optional typeclasses (``dace.typeclass != None`` is unreliable).
+# ``dace.typeclass != None`` is unreliable.
 def _types_equal(
     a: dace.dtypes.typeclass | None,
     b: dace.dtypes.typeclass | None,
@@ -141,9 +140,8 @@ def _types_equal(
     return bool(a == b)
 
 
-# All SDFGs in the hierarchy, root first. Rejects a nested SDFG object shared by
-# several nodes (retyping it would affect every call site) and References (the
-# container they alias is bound at run time).
+# All SDFGs, root first. A nested SDFG shared by several nodes is refused, because retyping it changes
+# every call site. A Reference is refused, because its target is bound at run time.
 def _collect_sdfgs(sdfg: dace.SDFG) -> list[dace.SDFG]:
     sdfgs = list(sdfg.all_sdfgs_recursive())
     seen: set[int] = set()
@@ -162,8 +160,7 @@ def _collect_sdfgs(sdfg: dace.SDFG) -> list[dace.SDFG]:
     return sdfgs
 
 
-# Union-find over array keys that merges the two sides of every NestedSDFG
-# boundary edge, so both always infer the same type.
+# Both sides of a NestedSDFG boundary edge must infer the same type.
 def _unify_nested_boundaries(sdfgs: list[dace.SDFG]) -> UnionFind[QKey]:
     uf: UnionFind[QKey] = UnionFind()
     for sd in sdfgs:
@@ -182,7 +179,6 @@ def _unify_nested_boundaries(sdfgs: list[dace.SDFG]) -> UnionFind[QKey]:
     return uf
 
 
-# Merges every View with the container it views.
 def _unify_views(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
     for sd in sdfgs:
         sid = id(sd)
@@ -199,10 +195,8 @@ def _unify_views(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
                 uf.union((sid, viewed.data), (sid, node.data))
 
 
-# Merges the floating-point buffers that MPI messages connect: those of one node
-# that only moves elements, and all point-to-point buffers of one original type,
-# because tags and ranks match sends to receives only at run time. A receive
-# buffer has no producer, so it would otherwise keep its original type.
+# Both ends of an MPI message need one type. Tags and ranks match sends to receives only at run time,
+# so all point-to-point buffers of one original type merge.
 def _unify_message_buffers(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
     point_to_point: dict[dace.dtypes.typeclass, QKey] = {}
     for sd in sdfgs:
@@ -227,8 +221,8 @@ def _unify_message_buffers(sdfgs: list[dace.SDFG], uf: UnionFind[QKey]) -> None:
                         uf.union(anchor, (sid, name))
 
 
-# The members and the single original dtype of every class. Members that disagree
-# on their dtype already reinterpret memory across a boundary or view: rejected.
+# The members and original dtype of every class. Mixed dtypes already reinterpret memory, so they are
+# refused.
 def _class_types(
     sdfgs: list[dace.SDFG],
     uf: UnionFind[QKey],
@@ -274,8 +268,7 @@ def copy_ends(
     return None
 
 
-# The array-level dataflow graph: array -> arrays feeding a computation or copy
-# that writes it, and the reverse map.
+# Returns which arrays feed each array, and the reverse map.
 def _build_dataflow(
     sdfgs: list[dace.SDFG],
     uf: UnionFind[QKey],
@@ -320,11 +313,9 @@ def _reachable_from(
     return reached
 
 
-# The type of every class: the join of its producers' types. Constant are the
-# pins, and at their original dtype the non-fp classes (an integer input must not
-# widen a float output), the sources, and cycles that no constant reaches. All
-# others start undefined and only widen, so demotion propagates and the worklist
-# terminates.
+# A class takes the join of its producers' types. Pins are constant. Non-float classes, sources and
+# cycles without a constant producer keep their original type, so an integer input never widens a
+# float output. Other classes start undefined and only widen, so the worklist ends.
 def _infer_types(
     members: dict[QKey, list[tuple[dace.SDFG, str]]],
     producers: dict[QKey, set[QKey]],
@@ -579,9 +570,8 @@ def _has_bulk_fp_connector(
     return False
 
 
-# A write-conflict resolution into a retyped container would add at the storage
-# type. Each one accumulates instead into a transient of the original type that is
-# read from the container before and written back once after.
+# A write-conflict resolution into a retyped container would add at the storage type. It accumulates
+# in a transient of the original type instead, and writes back once.
 def _accumulate_at_compute_type(
     sdfg: dace.SDFG,
     retyped: set[str],
@@ -633,7 +623,7 @@ def _accumulate_wcr(
     state.add_edge(acc_out, None, edge.dst, None, copy_memlet(acc))
 
 
-# Rejects what would still compute on a retyped container in place.
+# Refuse what would still compute on a retyped container in place.
 def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
     for state in sdfg.states():
         for node in state.nodes():
@@ -668,8 +658,7 @@ def _check_storage_only(sdfg: dace.SDFG, retyped: set[str]) -> None:
                         )
 
 
-# Wraps each read of a retyped container in *expr* (Python source) in a cast to
-# its original type: ``A[i] > 0.5`` becomes ``float64(A[i]) > 0.5``.
+# Cast each read in *expr* to the original type: ``A[i] > 0.5`` becomes ``float64(A[i]) > 0.5``.
 def _cast_reads_in_expr(
     expr: str, retyped: set[str], original: dict[str, dace.dtypes.typeclass]
 ) -> str:
@@ -710,8 +699,7 @@ def _cast_reads_in_expr(
     return ast.unparse(tree)
 
 
-# Storage-only: interstate assignments and conditions, loop statements and branch
-# conditions that read a retyped container decode it first (to its original type).
+# Storage-only: control flow decodes a retyped container to its original type before it reads it.
 def _cast_control_flow_reads(
     sd: dace.SDFG, retyped: set[str], original: dict[str, dace.dtypes.typeclass]
 ) -> None:
@@ -773,9 +761,8 @@ def splice_cast(
         state.add_edge(cast, "_out", edge.dst, edge.dst_conn, memlet)
 
 
-# Makes every tasklet read and write one floating-point dtype, the join of the
-# types it reads (from *compute_types* where given), and puts each conversion to or
-# from it into a cast tasklet.
+# Give every tasklet one floating-point type, the join of its input types. Cast tasklets do the
+# conversions.
 def _homogenize_tasklet_dtypes(
     sdfg: dace.SDFG,
     rules: dict[frozenset[dace.dtypes.typeclass], dace.dtypes.typeclass],
@@ -824,7 +811,7 @@ def _homogenize_tasklet_dtypes(
                 if conn is None or e.data.data is None:
                     continue
                 if not read and e.data.dynamic:
-                    # A conditional write: a cast would also store when it is not taken.
+                    # A cast would also store when the write does not happen
                     continue
                 dtype = sdfg.arrays[e.data.data].dtype
                 if _is_fp(dtype) and not _types_equal(dtype, join):
@@ -896,7 +883,7 @@ def cast_copy(
     cast = cast_tasklet(
         state, f"{prefix}_{src_name}_to_{dst_name}", descs[0].dtype, descs[1].dtype
     )
-    # Beyond the cast, the path only knows the container at its far end.
+    # Past the cast, the path only knows the far container
     for outer in state.memlet_path(edge) if in_map else ():
         if isinstance(edge.src, nodes.MapEntry) and outer.data.data == dst_name:
             outer.data = dace.Memlet(data=src_name, subset=both_subsets(outer.data)[0])
@@ -909,7 +896,7 @@ def cast_copy(
         state.add_edge(cast, "_out", edge.dst, edge.dst_conn, write(dst_subset))
         return
 
-    # An enclosing map's parameter in a subset must not be captured
+    # A new parameter must not capture an outer one
     taken = {str(name) for subset in (src_subset, dst_subset) for name in subset.free_symbols}
     free = (name for name in (f"_i{k}" for k in itertools.count()) if name not in taken)
     ranges = {name: f"0:{size}" for size, name in zip(sizes or [1], free)}
@@ -1037,10 +1024,8 @@ def _transform_body(node: nodes.Tasklet, transformer: ast.NodeTransformer) -> No
     node.code = CodeBlock(ast.unparse(tree), dace.Language.Python)
 
 
-# ``k ? half : double`` is ambiguous in C++ (a half converts to and from every
-# built-in, and ``?:`` cannot be overloaded), so both arms of a conditional with
-# a half arm and an arm of another type are cast to their common type. The same
-# holds for a stochastic type, which both arms then take.
+# ``k ? half : double`` is ambiguous in C++. Both arms of such a conditional are cast to their common
+# type. Stochastic types need the same.
 class _HalfTernaryCaster(ast.NodeTransformer):
     def __init__(self, symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._symbols = symbols
@@ -1101,7 +1086,7 @@ class _HalfPowCaster(ast.NodeTransformer):
         return _dace_cast(operand, "float32") if dtype == dace.float16 else operand
 
 
-# Rounds what a tasklet stores in a half once: an assignment converts through float.
+# An assignment to a half converts through float, so round once first.
 class _HalfStoreRounder(ast.NodeTransformer):
     def __init__(self, halves: set[str], symbols: dict[str, dace.dtypes.typeclass]) -> None:
         self._halves = halves
@@ -1203,8 +1188,7 @@ def _has_control_flow_constants(sdfgs: list[dace.SDFG]) -> bool:
     return False
 
 
-# Declares every float symbol that is only assigned on interstate edges at the
-# type it has in the unmodified SDFG.
+# Declare each float symbol that only interstate edges assign, at its type in the unmodified SDFG.
 def _declare_interstate_symbols(sdfgs: list[dace.SDFG]) -> None:
     for sd in sdfgs:
         found: dict[str, list[dace.dtypes.typeclass]] = {}
@@ -1287,9 +1271,8 @@ def _set_symbol_type(sdfg: dace.SDFG, name: str, dtype: dace.dtypes.typeclass) -
         sdfg.symbols[name] = dtype
 
 
-# Gives every float interface symbol of the root a copy of *dtype*, assigned on
-# entry, and makes the body read the copy; the signature keeps the original.
-# Returns the names of the copies.
+# The body reads a copy of each float interface symbol at *dtype*, assigned on entry. The signature
+# keeps the original. Returns the names of the copies.
 def _lower_interface_symbols(sdfg: dace.SDFG, dtype: dace.dtypes.typeclass) -> set[str]:
     repl = {
         name: sdfg.find_new_symbol(f"{name}_{dtype.to_string()}")
@@ -1316,10 +1299,8 @@ def _converted(expr: str, dtype: dace.dtypes.typeclass) -> str:
     return f"{dtype.to_string()}({value})"
 
 
-# Casts every float assignment of another type to the symbol's declared type:
-# constant propagation (e.g. in a later simplify) replaces the symbol by its
-# expression and drops the declared type. A half is rounded once, so the header of
-# round_to_half goes to every code node: any of them may end up with the expression.
+# Cast each float assignment to the declared type of its symbol. A later constant propagation would
+# otherwise drop that type. A half rounds once, so every code node gets the header of round_to_half.
 def _cast_symbol_definitions(sdfgs: list[dace.SDFG]) -> None:
     native = (dace.float16, dace.float32, dace.float64)
     rounds = False
@@ -1472,9 +1453,8 @@ def check_no_storage_only_left(sdfgs: list[dace.SDFG]) -> None:
                     check(f"out connector {conn!r} {where}", ctype)
 
 
-# Preserves the external interface of *sdfg*: each non-transient array in
-# *changed_interface* is renamed to an internal transient, and copy maps convert
-# it to and from an original-typed argument at the boundaries.
+# Keep the signature. Each changed argument becomes a transient, and copy maps convert it at the
+# boundaries.
 def wrap_interface(
     sdfg: dace.SDFG,
     changed_interface: set[str],
@@ -1523,25 +1503,20 @@ def change_and_propagate_fp_types(
     preserve_interface: bool = True,
     storage_only: bool = False,
 ) -> None:
-    """Retarget the floating-point types of ``sdfg``: pin ``initial_types`` (top-level array name ->
-    type), propagate them through the dataflow under ``promotion_rules`` and insert the casts the result
-    needs.
+    """Retype ``sdfg``: pin ``initial_types`` (top-level array name to type), propagate them through the dataflow
+    under ``promotion_rules`` and insert the casts.
 
-    With ``preserve_interface`` (the default) a non-transient array of the root SDFG whose type changed
-    keeps its type for the caller: the program works on a transient ``fp_casted_<name>_<type>`` copied
-    in at the start and out at the end. Without it the argument itself takes the new type, and the
-    caller passes (and reads back) data of that type.
+    With ``preserve_interface`` the caller keeps passing the original types. The program copies each changed
+    argument to a transient ``fp_casted_<name>_<type>`` at the start and back at the end. Without it the
+    argument takes the new type.
 
-    With ``storage_only`` only the pinned containers change type: nothing propagates, and every
-    tasklet computes at the join of the types its inputs had before the pass. A value stored in a
-    pinned container is converted on store and widened back on load, e.g. pinning the fp64 inputs to
-    fp16 keeps every operation in fp64 and only rounds the stored data. Pin an array with
-    ``storage_only(<type>)`` to keep its type out of the compute type of the uses that read it.
+    With ``storage_only`` only the pinned arrays change. Every tasklet computes at the join of its original
+    input types. A store converts and a load widens. Pin ``storage_only(<type>)`` to keep that type out of the
+    compute type of its readers.
 
-    ``constant_type`` types the float literals of Python tasklets. A plain type is strong: it joins
-    each operation's type, so ``constant_type=dace.float64`` widens ``0.5 * a`` to fp64. ``weak(<type>)``
-    makes the literals weak: each takes the type of its operation, or ``<type>`` when the operation
-    has no float operand.
+    ``constant_type`` types the float literals of Python tasklets. A plain type is strong and joins every
+    operation, so ``dace.float64`` widens ``0.5 * a``. ``weak(<type>)`` literals take the type of their
+    operation, or ``<type>`` without a float operand.
     """
     rules = DEFAULT_PROMOTION_RULES if promotion_rules is None else promotion_rules
 
@@ -1646,9 +1621,8 @@ def change_and_propagate_fp_types(
         consumers,
         literal=strong_constant is not None,
     )
-    # Symbols with a fixed type: the interface (the caller passes it) and its
-    # copies at the constant type keep their declared type; with a constant type
-    # wider than double (a reference) every other float symbol takes it.
+    # The interface and its constant copies keep their declared type. With a constant type wider than
+    # double, every other float symbol takes it.
     fixed = set(map(str, sdfg.free_symbols)) | constant_symbols
     for sd in sdfgs:
         for name, stype in sd.symbols.items():
@@ -1678,8 +1652,7 @@ def change_and_propagate_fp_types(
             rules,
         )
 
-    # Containers of storage-only classes, per SDFG level: they never join into a
-    # use's compute type.
+    # Storage-only containers never join a compute type
     storage_only_names: dict[int, set[str]] = {
         id(sd): {name for name in sd.arrays if uf[id(sd), name] in storage_only_classes}
         for sd in sdfgs
@@ -1723,9 +1696,8 @@ def change_and_propagate_fp_types(
             _check_storage_only(sd, retyped)
             _cast_control_flow_reads(sd, retyped, level_original)
 
-        # Give every conversion a node of its own: first the ones a tasklet body
-        # would otherwise hide, then those on edges between differently-typed
-        # containers.
+        # Each conversion gets its own node: first those a tasklet body would hide, then those between
+        # containers
         _homogenize_tasklet_dtypes(
             sd,
             rules,
