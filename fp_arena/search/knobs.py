@@ -36,7 +36,7 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
     _unify_views,
 )
 
-#: Bit width of each precision, low precision to high; the cap and ordering.
+#: Bit width of each native precision
 _BITS = {"fp16": 16, "fp32": 32, "fp64": 64}
 
 #: The default precision ladder, low precision to high.
@@ -80,12 +80,10 @@ class Knob(BaseModel):
 
 class KnobSelection(BaseModel):
     """
-    Which knobs are in scope for the search.
+    Which knobs the search uses.
 
-    ``include`` and ``exclude`` name single knobs and go before the scopes.
-    ``merge_scalars`` makes one knob of the scalar temporaries that ``include``
-    does not name. That knob cannot leave a temporary out, so naming one in
-    ``exclude`` keeps the others separate.
+    ``include`` and ``exclude`` name single knobs and override the scopes. ``merge_scalars`` makes one knob of
+    the scalar temporaries that ``include`` does not name. Excluding one of them keeps all separate.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -112,9 +110,7 @@ class KnobSelection(BaseModel):
 
 
 def _has_constants(sdfg: dace.SDFG, sdfgs: list[dace.SDFG]) -> bool:
-    """Whether the program has constants for the constants knob to lower: float
-    literals, constant Fills, read-only float scalar inputs, float interface
-    symbols or constants of the control flow."""
+    """Whether the constants knob has anything to lower."""
     return bool(
         _tasklets_with_literals(sdfgs)
         or _has_control_flow_constants(sdfgs)
@@ -146,8 +142,7 @@ def _domain(original_key: str, ladder: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _used_containers(sdfgs: list[dace.SDFG]) -> set[tuple[int, str]]:
-    """``(id(sdfg), name)`` of every container some SDFG accesses or reads as a
-    symbol (conditions, interstate edges, symbol mappings)."""
+    """Every container that some SDFG accesses or reads as a symbol."""
     used: set[tuple[int, str]] = set()
     for sd in sdfgs:
         names = {node.data for state in sd.states() for node in state.data_nodes()}
@@ -176,13 +171,11 @@ def find_knobs(
     ladder: tuple[str, ...] = DEFAULT_LADDER,
 ) -> list[Knob]:
     """
-    Enumerate the search's knobs from ``sdfg``'s propagation structures.
+    The search's knobs, sorted by name. Arrays the program never accesses have none.
 
     :param sdfg: the program under test.
-    :param selection: restrict to a subset; ``None`` keeps every knob, the scalar
-        temporaries merged.
-    :param ladder: the precision ladder, low precision to high.
-    :returns: the knobs, sorted by name. Classes the program never accesses are skipped.
+    :param selection: restricts the knobs. ``None`` keeps all, with the scalar temporaries merged.
+    :param ladder: the precisions, low to high.
     """
     if selection is None:
         selection = KnobSelection(constants=True, overrides=True)
@@ -257,18 +250,15 @@ def find_knobs(
     return sorted((k for k in knobs if selection.wants(k)), key=lambda k: k.name)
 
 
-# A candidate's identity: its inferred per-array (and per-scalar) typing plus the
-# constants precision.
-# Two pin-maps with the same key compile to the same program.
+# A candidate's identity is its inferred typing and the constants precision. Pin maps with the same
+# key compile to the same program.
 CanonicalKey = tuple[tuple[tuple[str, str], ...], str | None]
 
 
 def canonical_typing(
     experiment: ExperimentConfig, pin_map: PrecisionMap
 ) -> CanonicalKey:
-    """
-    The canonical key of ``pin_map``: the inferred typing it produces.
-    """
+    """The inferred typing that ``pin_map`` produces."""
     sdfg = fresh_sdfg(experiment)
     apply_precision(sdfg, pin_map, experiment.promotion_rules, experiment.storage_only)
     typing = sorted(precision_typing(sdfg).items())
