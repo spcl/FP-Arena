@@ -1,10 +1,9 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""Binding records, checked SoA lowering with tile-scoped stores, and whole-block rescaling."""
+"""Lower programs over tiled arrays to blocked storage, and add rescale steps to them."""
 
 from __future__ import annotations
 
 import copy
-import json
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping
@@ -20,7 +19,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 
 from fp_arena import flavour
-from fp_arena.blocked import POLICIES, BlockedFormat
+from fp_arena.blocked import BlockedStatus, ScalePolicy
 from fp_arena.blocked_nodes import (
     add_blocked_decode,
     add_blocked_encode,
@@ -33,8 +32,8 @@ from fp_arena.blocked_nodes import (
     lane_payload_code,
     lane_status_code,
     lane_geometry,
-    logical_tile,
     magnitude_code,
+    symbolic_ceil_grid,
     symbolic_dimensions_match,
     symbolic_expressions_match,
     tile_fit_lines,
@@ -50,24 +49,6 @@ from fp_arena.transformations.change_and_propagate_fp_types import (
 
 #: The most threads a CUDA or HIP thread block holds.
 GPU_BLOCK_THREADS = 1024
-NATIVE_DTYPES = {"float32": dace.float32, "float64": dace.float64}
-STATUS_NAMES = {
-    1: "out_of_range",
-    2: "non_finite",
-    3: "invalid_scale",
-}
-METADATA_FIELDS = {
-    "scales",
-    "logical_shape",
-    "block_grid",
-    "tile",
-    "rank",
-    "data_dtype",
-    "scale_dtype",
-    "compute_dtype",
-    "scale_policy",
-    "source",
-}
 
 
 class RescaleMode(Enum):
@@ -80,7 +61,7 @@ class RescaleMode(Enum):
 
 
 class BlockedLoweringError(ValueError):
-    """An invalid binding, metadata record, or unsupported SDFG access."""
+    """An invalid binding or an unsupported SDFG access."""
 
 
 class BlockedStoreError(RuntimeError):
@@ -90,7 +71,8 @@ class BlockedStoreError(RuntimeError):
         self.array = array
         self.flat_index = flat_index
         self.code = code
-        name = STATUS_NAMES.get(code, f"unknown_status_{code}")
+        known = code in BlockedStatus.__members__.values()
+        name = BlockedStatus(code).name if known else "unknown status"
         super().__init__(f"blocked store failed for {array!r} at flat index {flat_index}: {name} ({code})")
 
 
@@ -104,34 +86,20 @@ class BlockedBinding:
     original_descriptor: dace.data.Data
     logical_shape: tuple[str, ...]
     block_grid: tuple[str, ...]
-    tile: tuple[int, int, int] = (64, 1, 1)
-    data_dtype: str = "int8"
-    scale_dtype: str = "float64"
-    compute_dtype: str = "float64"
-    scale_policy: str = "linear"
-
-    @property
-    def dtype(self) -> BlockedFloat:
-        """The blocked_float format of this pair."""
-        return blocked_float(self.data_dtype, self.scale_dtype, self.tile, self.scale_policy, self.compute_dtype)
-
-
-def record_dtype(record: Mapping[str, Any], policy: str) -> BlockedFloat:
-    """The blocked_float format of a validated metadata record, with ``policy``."""
-    return blocked_float(
-        record["data_dtype"], record["scale_dtype"], tuple(record["tile"]), policy, record["compute_dtype"]
-    )
+    dtype: BlockedFloat
 
 
 @dataclass(frozen=True)
 class LoweredBlockedArray:
-    """Actual post-lowering names and the JSON-safe serialized binding."""
+    """One blocked array of a lowered program: its container names, its format and its shape."""
 
     source: str
     values: str
     scales: str
     status: str
-    metadata: dict[str, Any]
+    dtype: BlockedFloat
+    logical_shape: tuple[str, ...]
+    block_grid: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -144,13 +112,11 @@ class BlockedLoweringResult:
 
 @dataclass(frozen=True)
 class BlockedRescaleResult:
-    """A transformed deep copy and the checked status of one rescale operation."""
+    """A transformed deep copy, the status array of the new rescale and the format it fits the scales for."""
 
     sdfg: dace.SDFG
-    values: str
-    scales: str
     status: str
-    metadata: dict[str, Any]
+    dtype: BlockedFloat
 
 
 @dataclass
@@ -165,50 +131,6 @@ class AccessPlan:
     coordinates: tuple[str, ...]
 
 
-def validate_metadata_record(
-    record: Mapping[str, Any], values_name: str | None = None
-) -> dict[str, Any]:
-    """Validate and deep-copy one JSON-safe values/scales metadata record."""
-    if not isinstance(record, Mapping) or set(record) != METADATA_FIELDS:
-        raise BlockedLoweringError(f"blocked metadata fields must be exactly {sorted(METADATA_FIELDS)}")
-    result = copy.deepcopy(dict(record))
-    rank = result["rank"]
-    if isinstance(rank, bool) or not isinstance(rank, int) or not 1 <= rank <= 3:
-        raise BlockedLoweringError("blocked metadata rank must be 1..3")
-    if values_name is not None and (not isinstance(values_name, str) or not values_name):
-        raise BlockedLoweringError("blocked values metadata keys must be nonempty strings")
-    for field in ("scales", "data_dtype", "scale_dtype", "compute_dtype", "scale_policy", "source"):
-        if not isinstance(result[field], str) or not result[field]:
-            raise BlockedLoweringError(f"blocked metadata {field} must be a nonempty string")
-    for field in ("logical_shape", "block_grid"):
-        if not isinstance(result[field], list) or len(result[field]) != rank:
-            raise BlockedLoweringError(f"blocked metadata {field} must contain rank strings")
-        if any(not isinstance(dimension, str) or not dimension for dimension in result[field]):
-            raise BlockedLoweringError(f"blocked metadata {field} entries must be nonempty strings")
-    if not isinstance(result["tile"], list):
-        raise BlockedLoweringError("blocked metadata tile must be [X, Y, Z]")
-    # BlockedFormat also takes NumPy's aliases of a dtype, which a record must not hold
-    if result["data_dtype"] != "int8":
-        raise BlockedLoweringError("blocked metadata currently supports only int8 data")
-    if result["scale_dtype"] not in NATIVE_DTYPES or result["compute_dtype"] not in NATIVE_DTYPES:
-        raise BlockedLoweringError("blocked metadata scale/compute dtypes must be float32 or float64")
-    try:
-        tile = BlockedFormat(
-            result["data_dtype"], result["scale_dtype"], tuple(result["tile"]), result["scale_policy"]
-        ).logical_tile(rank)
-    except (TypeError, ValueError) as error:
-        raise BlockedLoweringError(f"blocked metadata: {error}") from error
-    for extent, tile_extent, grid in zip(result["logical_shape"], tile, result["block_grid"]):
-        expected = pystr_to_symbolic(f"int_ceil({extent}, {tile_extent})")
-        if not symbolic_expressions_match(grid, expected):
-            raise BlockedLoweringError(f"blocked metadata block_grid {grid!r} is not ceil({extent}/{tile_extent})")
-    try:
-        json.dumps(result, allow_nan=False)
-    except (TypeError, ValueError) as error:
-        raise BlockedLoweringError("blocked metadata record must be JSON-safe") from error
-    return result
-
-
 def validate_values_scales_ownership(scales_by_values: Mapping[str, str]) -> None:
     values_names = set(scales_by_values)
     scales_names = set(scales_by_values.values())
@@ -216,51 +138,42 @@ def validate_values_scales_ownership(scales_by_values: Mapping[str, str]) -> Non
         raise BlockedLoweringError("blocked values/scales names must have unique, disjoint ownership")
 
 
-def validate_registered_descriptors(sdfg: dace.SDFG, values_name: str, record: Mapping[str, Any]) -> None:
-    if values_name not in sdfg.arrays or record["scales"] not in sdfg.arrays:
-        raise BlockedLoweringError("blocked metadata names must identify top-level descriptors")
-    rank = record["rank"]
-    values = sdfg.arrays[values_name]
-    scales = sdfg.arrays[record["scales"]]
-    if values.dtype != dace.int8 or scales.dtype != NATIVE_DTYPES[record["scale_dtype"]]:
-        raise BlockedLoweringError("blocked metadata disagrees with values/scales descriptor dtypes")
+def validate_lowered_array(sdfg: dace.SDFG, array: LoweredBlockedArray) -> None:
+    """Check that the containers of ``sdfg`` still match ``array``."""
+    if array.values not in sdfg.arrays or array.scales not in sdfg.arrays:
+        raise BlockedLoweringError(f"the program has no arrays {array.values!r} and {array.scales!r}")
+    values, scales, dtype = sdfg.arrays[array.values], sdfg.arrays[array.scales], array.dtype
+    if values.dtype != dace.int8 or scales.dtype != dtype.scale_typeclass:
+        raise BlockedLoweringError(f"the dtypes of {array.values!r} and {array.scales!r} disagree with the format")
+    check_packed_shapes(values, scales, array)
+    source = sdfg.arrays.get(array.source)
+    if source is not None and source.dtype != dtype.compute_typeclass:
+        raise BlockedLoweringError(f"the logical source dtype of {array.source!r} disagrees with the format")
+    if source is not None and not symbolic_dimensions_match(source.shape, array.logical_shape):
+        raise BlockedLoweringError(f"the logical source shape of {array.source!r} disagrees with the binding")
+
+
+def check_packed_shapes(
+    values: dace.data.Data, scales: dace.data.Data, array: BlockedBinding | LoweredBlockedArray
+) -> None:
+    tile = array.dtype.format.logical_tile(len(array.logical_shape))
     if not isinstance(values, dace.data.Array) or isinstance(values, dace.data.View):
-        raise BlockedLoweringError("blocked values must be an ordinary array, not a view")
-    expected_values = record["block_grid"] + list(logical_tile(record["tile"], rank))
-    if not symbolic_dimensions_match(values.shape, expected_values):
-        raise BlockedLoweringError("blocked metadata disagrees with packed values shape")
-    if not symbolic_dimensions_match(scales.shape, record["block_grid"]):
-        raise BlockedLoweringError("blocked metadata disagrees with scales shape")
-    if record["source"] in sdfg.arrays:
-        source = sdfg.arrays[record["source"]]
-        if source.dtype != NATIVE_DTYPES[record["compute_dtype"]]:
-            raise BlockedLoweringError("blocked metadata disagrees with logical source dtype")
-        if not symbolic_dimensions_match(source.shape, record["logical_shape"]):
-            raise BlockedLoweringError("blocked metadata disagrees with logical source shape")
-
-
-def binding_record(binding: BlockedBinding) -> dict[str, Any]:
-    return validate_metadata_record(
-        {
-            "scales": binding.scales,
-            "logical_shape": list(binding.logical_shape),
-            "block_grid": list(binding.block_grid),
-            "tile": list(binding.tile),
-            "rank": len(binding.logical_shape),
-            "data_dtype": binding.data_dtype,
-            "scale_dtype": binding.scale_dtype,
-            "compute_dtype": binding.compute_dtype,
-            "scale_policy": binding.scale_policy,
-            "source": binding.source,
-        },
-        binding.values,
-    )
+        raise BlockedLoweringError(f"blocked values {array.values!r} must be an ordinary array, not a view")
+    if not symbolic_dimensions_match(values.shape, [*array.block_grid, *tile]):
+        raise BlockedLoweringError(f"packed values shape for {array.values!r} disagrees with binding")
+    if not symbolic_dimensions_match(scales.shape, array.block_grid):
+        raise BlockedLoweringError(f"scales shape for {array.scales!r} disagrees with binding")
 
 
 def validate_binding(sdfg: dace.SDFG, binding: BlockedBinding) -> None:
-    record = binding_record(binding)
-    if len(binding.block_grid) != len(binding.logical_shape):
-        raise BlockedLoweringError("blocked binding logical shape and block grid ranks differ")
+    rank, dtype = len(binding.logical_shape), binding.dtype
+    try:
+        tile = dtype.format.logical_tile(rank)
+    except ValueError as error:
+        raise BlockedLoweringError(f"blocked array {binding.source!r}: {error}") from error
+    grid = symbolic_ceil_grid(binding.logical_shape, dtype.format)
+    if not symbolic_dimensions_match(binding.block_grid, grid):
+        raise BlockedLoweringError(f"block_grid {binding.block_grid} of {binding.source!r} is not {grid}")
     if len({binding.values, binding.scales, binding.source}) != 3:
         raise BlockedLoweringError("blocked values, scales, and preserved source names must be distinct")
     if binding.values not in sdfg.arrays or binding.scales not in sdfg.arrays:
@@ -269,26 +182,19 @@ def validate_binding(sdfg: dace.SDFG, binding: BlockedBinding) -> None:
         raise BlockedLoweringError("preserved native source name collides with an existing descriptor")
     values = sdfg.arrays[binding.values]
     scales = sdfg.arrays[binding.scales]
-    compute = NATIVE_DTYPES[binding.compute_dtype]
-    expected_values = record["block_grid"] + list(logical_tile(record["tile"], record["rank"]))
-    if not symbolic_dimensions_match(values.shape, expected_values):
-        raise BlockedLoweringError(f"packed values shape for {binding.values!r} disagrees with binding")
-    if not symbolic_dimensions_match(scales.shape, record["block_grid"]):
-        raise BlockedLoweringError(f"scales shape for {binding.scales!r} disagrees with binding")
-    if values.dtype != compute or scales.dtype != NATIVE_DTYPES[binding.scale_dtype]:
+    check_packed_shapes(values, scales, binding)
+    if values.dtype != dtype.compute_typeclass or scales.dtype != dtype.scale_typeclass:
         raise BlockedLoweringError("native working descriptors disagree with requested compute/scale dtypes")
     if not values.transient or not scales.transient:
         raise BlockedLoweringError("working values/scales must be transient arrays")
-    if not isinstance(values, dace.data.Array) or isinstance(values, dace.data.View):
-        raise BlockedLoweringError("working values must be an ordinary array, not a view")
-    if not tiles_are_contiguous(values, record["rank"]):
+    if not tiles_are_contiguous(values, len(tile)):
         raise BlockedLoweringError(f"the tile dimensions of {binding.values!r} must be C-contiguous")
     original = binding.original_descriptor
     if not isinstance(original, dace.data.Array) or isinstance(original, dace.data.View):
         raise BlockedLoweringError("original descriptor must be an ordinary native array")
-    if original.transient or original.dtype != compute:
+    if original.transient or original.dtype != dtype.compute_typeclass:
         raise BlockedLoweringError("original descriptor must be a non-transient native-compute array")
-    if not symbolic_dimensions_match(original.shape, record["logical_shape"]):
+    if not symbolic_dimensions_match(original.shape, binding.logical_shape):
         raise BlockedLoweringError("original descriptor shape disagrees with binding")
 
 
@@ -451,7 +357,7 @@ def store_parameters(plan: AccessPlan) -> tuple[tuple[str, Any], ...]:
     rank = len(plan.binding.logical_shape)
     params = plan.entry.map.params
     found: list[tuple[str, Any]] = []
-    for dimension, extent in enumerate(logical_tile(plan.binding.tile, rank)):
+    for dimension, extent in enumerate(plan.binding.dtype.format.logical_tile(rank)):
         block, lane = plan.coordinates[dimension], plan.coordinates[rank + dimension]
         floor = unify_floor(block)
         cell = floor.args[0] if floor.func == symbolic.int_floor and floor.args[1] == extent else floor
@@ -823,7 +729,7 @@ def add_tile_fit(scope: TileScope, binding: BlockedBinding, buffers: TileBuffers
 
 def tile_encode_code(binding: BlockedBinding, scope: TileScope) -> str:
     """One lane of a tile store: encode once with the fitted scale, or keep the old payload if the tile fails."""
-    _, _, valid = lane_geometry(binding.tile, binding.logical_shape, list(scope.tiles))
+    _, _, valid = lane_geometry(binding.dtype.format, binding.logical_shape, list(scope.tiles))
     return "\n".join(
         [
             f"const bool fp_valid = {valid};",
@@ -886,10 +792,10 @@ def lower_tile_store(sdfg: dace.SDFG, writes: list[AccessPlan], statuses: Mappin
     first = writes[0]
     state, entry = first.state, first.entry
     assert entry is not None and first.exit_node is not None  # Guaranteed by collect_access_plans.
-    tile = logical_tile(first.binding.tile, len(first.binding.logical_shape))
+    tile = first.binding.dtype.format.logical_tile(len(first.binding.logical_shape))
     parameters = store_parameters(first)
     for write in writes[1:]:
-        if logical_tile(write.binding.tile, len(tile)) != tile or store_parameters(write) != parameters:
+        if write.binding.dtype.format.logical_tile(len(tile)) != tile or store_parameters(write) != parameters:
             raise BlockedLoweringError(
                 f"map {entry.map.label!r} stores blocked arrays with different tiles or offsets"
             )
@@ -1026,35 +932,21 @@ def lower_blocked_storage(
 
     lowered = {}
     for binding in normalized.values():
-        record = binding_record(binding)
-        validate_registered_descriptors(working, binding.values, record)
-        lowered[binding.source] = LoweredBlockedArray(
-            binding.source, binding.values, binding.scales, statuses[binding.values], copy.deepcopy(record)
+        array = LoweredBlockedArray(
+            source=binding.source,
+            values=binding.values,
+            scales=binding.scales,
+            status=statuses[binding.values],
+            dtype=binding.dtype,
+            logical_shape=binding.logical_shape,
+            block_grid=binding.block_grid,
         )
+        validate_lowered_array(working, array)
+        lowered[binding.source] = array
     _apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
     working.validate()
     return BlockedLoweringResult(working, lowered)
 
-
-
-def add_rescale_map(
-    sdfg: dace.SDFG,
-    state: dace.SDFGState,
-    values_name: str,
-    record: Mapping[str, Any],
-    status_name: str,
-    proposed_name: str | None,
-    policy: str,
-) -> None:
-    node = add_blocked_rescale(
-        state,
-        record_dtype(record, policy),
-        (values_name, record["scales"], status_name),
-        record["logical_shape"],
-        proposed_name,
-        f"blocked_rescale_{values_name}",
-    )
-    expand_inline(sdfg, state, node)
 
 
 def output_decode_states(sdfg: dace.SDFG, source: str) -> list[dace.SDFGState]:
@@ -1080,7 +972,7 @@ def rescale_blocked_array(
     *,
     before: str | None = None,
     new_scales: str | None = None,
-    scale_policy: str | None = None,
+    scale_policy: ScalePolicy | None = None,
 ) -> BlockedRescaleResult:
     """Refit every tile to its current decoded values, or give it a proposed scale.
 
@@ -1089,27 +981,27 @@ def rescale_blocked_array(
     :param before: Label of the state, loop or conditional to rescale ahead of, each time it runs. By default the
         rescale runs once, before the native output is decoded.
     :param new_scales: Optional existing descriptor with one proposed scale per block.
-    :param scale_policy: Optional replacement for this operation and the returned binding record.
-    :returns: A transformed deep copy, a new non-transient per-element status array, and the updated record.
+    :param scale_policy: The policy of this rescale. By default that of ``array``.
+    :returns: A transformed deep copy with a new argument, the status array of the rescale.
     """
     working = copy.deepcopy(sdfg)
     values_name = array.values
-    record = validate_metadata_record(array.metadata, values_name)
-    validate_registered_descriptors(working, values_name, record)
-    policy = record["scale_policy"] if scale_policy is None else scale_policy
-    if policy not in POLICIES:
-        raise BlockedLoweringError("rescale scale_policy must be linear or power_of_two")
+    validate_lowered_array(working, array)
+    fmt = array.dtype.format
+    dtype = array.dtype if scale_policy is None else blocked_float(
+        fmt.data_dtype, fmt.scale_dtype, fmt.tile, scale_policy, array.dtype.compute_dtype
+    )
     if new_scales is not None:
         if new_scales not in working.arrays:
             raise BlockedLoweringError("proposed scale descriptor is missing")
         proposed = working.arrays[new_scales]
-        if proposed.dtype != NATIVE_DTYPES[record["scale_dtype"]] or not symbolic_dimensions_match(
-            proposed.shape, record["block_grid"]
+        if proposed.dtype != dtype.scale_typeclass or not symbolic_dimensions_match(
+            proposed.shape, array.block_grid
         ):
             raise BlockedLoweringError("proposed scales disagree with the registered block grid or scale dtype")
     destinations: list[ControlFlowBlock]
     if before is None:
-        destinations = [*output_decode_states(working, record["source"])]
+        destinations = [*output_decode_states(working, array.source)]
     else:
         destinations = [labelled_block(working, before)]
     if not destinations:
@@ -1124,12 +1016,18 @@ def rescale_blocked_array(
     for destination in destinations:
         rescale_state = add_state_ahead(destination, f"blocked_rescale_{values_name}")
         _add_fusion_barrier(rescale_state)
-        add_rescale_map(working, rescale_state, values_name, record, status_name, new_scales, policy)
-    updated = copy.deepcopy(record)
-    updated["scale_policy"] = policy
+        node = add_blocked_rescale(
+            rescale_state,
+            dtype,
+            (values_name, array.scales, status_name),
+            array.logical_shape,
+            new_scales,
+            f"blocked_rescale_{values_name}",
+        )
+        expand_inline(working, rescale_state, node)
     _apply_connector_types(working, {name: descriptor.dtype for name, descriptor in working.arrays.items()})
     working.validate()
-    return BlockedRescaleResult(working, values_name, record["scales"], status_name, updated)
+    return BlockedRescaleResult(working, status_name, dtype)
 
 
 def check_blocked_status(statuses: Mapping[str, np.ndarray]) -> None:

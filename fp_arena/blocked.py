@@ -11,13 +11,29 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import IntEnum, StrEnum
 from typing import Any
 
 import numpy as np
 import numpy.typing as npt
 
-POLICIES = frozenset(("linear", "power_of_two"))
 COMPUTE_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
+
+
+class ScalePolicy(StrEnum):
+    """How a tile fits its scale to its largest magnitude."""
+
+    LINEAR = "linear"
+    POWER_OF_TWO = "power_of_two"
+
+
+class BlockedStatus(IntEnum):
+    """The status of one encoded element, as in the C++ ``status``."""
+
+    ok = 0
+    out_of_range = 1
+    non_finite = 2
+    invalid_scale = 3
 
 
 class BlockedCodecError(ValueError):
@@ -35,7 +51,7 @@ class BlockedFormat:
     data_dtype: Any = np.int8
     scale_dtype: Any = np.float64
     tile: tuple[int, int, int] = (64, 1, 1)
-    policy: str = "linear"
+    policy: ScalePolicy = ScalePolicy.LINEAR
 
     def __post_init__(self) -> None:
         data_dtype = np.dtype(self.data_dtype)
@@ -51,10 +67,11 @@ class BlockedFormat:
         x, y, z = self.tile
         if not x >= y >= z > 0:
             raise ValueError("BlockedFormat: tile extents must satisfy X >= Y >= Z > 0")
-        if self.policy not in POLICIES:
+        if self.policy not in ScalePolicy:
             raise ValueError(f"BlockedFormat: unknown scale policy {self.policy!r}")
         object.__setattr__(self, "data_dtype", data_dtype)
         object.__setattr__(self, "scale_dtype", scale_dtype)
+        object.__setattr__(self, "policy", ScalePolicy(self.policy))
 
     @property
     def quantum(self) -> int:
@@ -181,7 +198,7 @@ def fit_scale(maximum: Any, fmt: BlockedFormat) -> Any:
     if magnitude == 0:
         return fmt.scale_dtype.type(1)
     with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
-        if fmt.policy == "linear":
+        if fmt.policy is ScalePolicy.LINEAR:
             fitted = compute_type(magnitude / compute_type(fmt.quantum))
         else:
             mantissa, exponent = np.frexp(magnitude)

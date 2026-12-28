@@ -14,7 +14,7 @@ from dace import nodes
 
 import fp_arena
 from fp_arena import RescaleMode
-from fp_arena.blocked import BlockedArrays, BlockedCodecError, BlockedFormat, encode_scalar
+from fp_arena.blocked import BlockedArrays, BlockedCodecError, BlockedFormat, ScalePolicy, encode_scalar
 from fp_arena.blocked import decode as reference_decode
 from fp_arena.blocked import encode as reference_encode
 from fp_arena.corpus.heat3d import heat3d_kernel
@@ -78,7 +78,7 @@ STORES = {RescaleMode.ON_WRITE: refit_store, RescaleMode.EXPLICIT: keep_store}
 
 def heat3d_model(a: np.ndarray, b: np.ndarray, policy: str, mode: RescaleMode) -> tuple[np.ndarray, np.ndarray]:
     """heat3d on NumPy blocked arrays."""
-    fmt = BlockedFormat(tile=TILE, policy=policy)
+    fmt = BlockedFormat(tile=TILE, policy=ScalePolicy(policy))
     stored_a, stored_b = reference_encode(a, fmt), reference_encode(b, fmt)
     interior = (slice(1, -1),) * 3
     for _ in range(1, TSTEPS):

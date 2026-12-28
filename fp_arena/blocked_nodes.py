@@ -33,6 +33,7 @@ from dace.symbolic import pystr_to_symbolic
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.transformation import ExpandTransformation
 
+from fp_arena.blocked import BlockedFormat
 from fp_arena.dtypes import BlockedFloat
 from fp_arena.environments import FPArenaBlocked
 
@@ -70,12 +71,8 @@ def symbolic_dimensions_match(actual: Iterable[Any], expected: Iterable[Any]) ->
     )
 
 
-def logical_tile(tile: Iterable[int], rank: int) -> tuple[int, ...]:
-    return tuple(reversed(tuple(tile)))[3 - rank :]
-
-
-def symbolic_ceil_grid(shape: Iterable[str], tile: Iterable[int], rank: int) -> tuple[str, ...]:
-    return tuple(f"int_ceil({extent}, {extent_tile})" for extent, extent_tile in zip(shape, logical_tile(tile, rank)))
+def symbolic_ceil_grid(shape: Sequence[str], fmt: BlockedFormat) -> tuple[str, ...]:
+    return tuple(f"int_ceil({extent}, {width})" for extent, width in zip(shape, fmt.logical_tile(len(shape))))
 
 
 def array_memlet(sdfg: dace.SDFG, name: str) -> dace.Memlet:
@@ -129,8 +126,8 @@ def cpp_expression(expression: Any) -> str:
     return printed
 
 
-def physical_indices(tile: tuple[int, int, int], parameters: list[str]) -> tuple[list[str], list[str]]:
-    extents = logical_tile(tile, len(parameters))
+def physical_indices(fmt: BlockedFormat, parameters: list[str]) -> tuple[list[str], list[str]]:
+    extents = fmt.logical_tile(len(parameters))
     blocks = [f"int_floor({parameter}, {extent})" for parameter, extent in zip(parameters, extents)]
     within = [f"({parameter}) % {extent}" for parameter, extent in zip(parameters, extents)]
     return blocks, within
@@ -147,10 +144,10 @@ def lane_declarations(rank: int, tile: tuple[int, int, int]) -> list[str]:
 
 
 def lane_geometry(
-    tile: tuple[int, int, int], logical_shape: Sequence[str], blocks: list[str]
+    fmt: BlockedFormat, logical_shape: Sequence[str], blocks: list[str]
 ) -> tuple[list[str], list[str], str]:
     rank = len(blocks)
-    extents = logical_tile(tile, rank)
+    extents = fmt.logical_tile(rank)
     lanes = [f"fp_lane_{dimension}" for dimension in range(rank)]
     logical = [f"({blocks[dimension]} * {extents[dimension]} + {lanes[dimension]})" for dimension in range(rank)]
     valid = " && ".join(f"{index} < {cpp_expression(extent)}" for index, extent in zip(logical, logical_shape))
@@ -246,7 +243,7 @@ def tile_store_code(
     compute = dtype.compute_ctype
     tile = dtype.format.tile
     volume = dtype.format.volume
-    _, _, valid = lane_geometry(tile, logical_shape, blocks)
+    _, _, valid = lane_geometry(dtype.format, logical_shape, blocks)
     declarations = lane_declarations(len(blocks), tile)
     refused = "!std::isfinite(_old_scale) || !(_old_scale > 0)" if in_place else "false"
     payload = lane_payload_code(dtype, "fp_tile[fp_offset]", valid, "fp_scale")
@@ -277,7 +274,7 @@ def tile_store_code(
 def encode_code(dtype: BlockedFloat, logical_shape: Sequence[str], strides: Sequence[Any], blocks: list[str]) -> str:
     """One tile of a checked encode: fit the scale to the tile maximum, commit every lane only if the tile fits.
     ``strides`` are those of the native source."""
-    _, logical, _ = lane_geometry(dtype.format.tile, logical_shape, blocks)
+    _, logical, _ = lane_geometry(dtype.format, logical_shape, blocks)
     flat = " + ".join(f"{index} * ({cpp_expression(stride)})" for index, stride in zip(logical, strides))
     load = f"fp_value = static_cast<{dtype.compute_ctype}>(_input[{flat}]);"
     return tile_store_code(dtype, logical_shape, blocks, load)
@@ -303,7 +300,7 @@ def build_decode_map(
     rank = len(logical_shape)
     parameters = [f"fp_out_{dimension}" for dimension in range(rank)]
     ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, logical_shape)}
-    blocks, within = physical_indices(dtype.format.tile, parameters)
+    blocks, within = physical_indices(dtype.format, parameters)
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
         label,
@@ -331,7 +328,7 @@ def build_encode_map(
     rank = len(logical_shape)
     parameters = [f"fp_block_{dimension}" for dimension in range(rank)]
     ranges = {parameter: f"0:{extent}" for parameter, extent in zip(parameters, block_grid)}
-    tile_suffix = ", ".join(f"0:{extent}" for extent in logical_tile(dtype.format.tile, rank))
+    tile_suffix = ", ".join(f"0:{extent}" for extent in dtype.format.logical_tile(rank))
     entry, exit_node = state.add_map(f"{label}_map", ranges)
     codec = state.add_tasklet(
         label,
@@ -374,7 +371,7 @@ def build_rescale_map(
     rank = len(logical_shape)
     blocks = [f"fp_rescale_block_{dimension}" for dimension in range(rank)]
     ranges = {parameter: f"0:{extent}" for parameter, extent in zip(blocks, block_grid)}
-    suffix = ", ".join(f"0:{extent}" for extent in logical_tile(dtype.format.tile, rank))
+    suffix = ", ".join(f"0:{extent}" for extent in dtype.format.logical_tile(rank))
     values_expression = f"{values}[{', '.join(blocks)}, {suffix}]"
     scale_expression = f"{scales}[{', '.join(blocks)}]"
     status_expression = f"{status}[{', '.join(blocks)}, {suffix}]"
@@ -428,8 +425,8 @@ def check_pair(node: nodes.LibraryNode, dtype: BlockedFloat, values: Any, scales
         raise ValueError(f"{name}: values dtype must be int8 or {dtype.typename}, got {values.dtype}")
     if scales.dtype != dtype.scale_typeclass:
         raise ValueError(f"{name}: scales dtype must be {dtype.scale_typeclass}, got {scales.dtype}")
-    grid = symbolic_ceil_grid([str(extent) for extent in logical_shape], dtype.format.tile, rank)
-    expected_values = [*grid, *logical_tile(dtype.format.tile, rank)]
+    grid = symbolic_ceil_grid([str(extent) for extent in logical_shape], dtype.format)
+    expected_values = [*grid, *dtype.format.logical_tile(rank)]
     if not symbolic_dimensions_match(values.shape, expected_values):
         raise ValueError(f"{name}: values shape {tuple(values.shape)} is not {tuple(expected_values)}")
     if not symbolic_dimensions_match(scales.shape, grid):

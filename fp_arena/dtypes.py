@@ -20,7 +20,7 @@ from dace import typeclass
 from dace.libraries.standard.nodes.fill import common as fill_common
 from pydantic import BaseModel, ConfigDict
 
-from fp_arena.blocked import BlockedFormat, validate_compute_dtype
+from fp_arena.blocked import BlockedFormat, ScalePolicy, validate_compute_dtype
 from fp_arena.storage import StorageFormat, encode, quantize
 
 
@@ -351,7 +351,7 @@ def cached_blocked_float(
     data_dtype: str, scale_dtype: str, tile: tuple[int, ...], policy: str, compute_dtype: str
 ) -> BlockedFloat:
     # BlockedFormat refuses a tile that is not three positive integers
-    fmt = BlockedFormat(data_dtype=data_dtype, scale_dtype=scale_dtype, tile=cast(tuple[int, int, int], tile), policy=policy)
+    fmt = BlockedFormat(data_dtype=data_dtype, scale_dtype=scale_dtype, tile=cast(tuple[int, int, int], tile), policy=ScalePolicy(policy))
     return BlockedFloat(fmt, numpy.dtype(validate_compute_dtype(compute_dtype)))
 
 

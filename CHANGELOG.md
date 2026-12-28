@@ -10,6 +10,9 @@
   scale until a rescale step that you place. A value too large for its scale is an `out_of_range` status.
 - `rescale_blocked_array` takes `before`, the label of a state, loop or conditional to rescale ahead of.
 - Blocked storage refuses a map range that reads a blocked array.
+- *Breaking*: `BlockedBinding` takes one `dtype`, a `BlockedFloat`, instead of a tile, three dtype names and a policy. A
+  lowered array has typed fields instead of the `metadata` dict, and `validate_metadata_record` is gone.
+- `ScalePolicy` and `BlockedStatus` are enums.
 - A blocked codec call in an interstate edge, a loop statement or a branch condition gets its header.
 - On spcl's dace the CloudSC builder raises `ExtendedOnlyError`. The storage-format example then runs its other problems.
 - The enums `KnobKind` and `Outcome` replace the strings of the search.

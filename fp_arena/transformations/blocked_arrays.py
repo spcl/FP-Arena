@@ -48,7 +48,7 @@ def tile_array(sdfg: dace.SDFG, name: str, dtype: BlockedFloat) -> BlockedBindin
     except ValueError as error:
         raise BlockedLoweringError(f"array {name!r}: {error}") from error
     shape = shape_strings(original.shape)
-    grid = symbolic_ceil_grid(shape, dtype.format.tile, rank)
+    grid = symbolic_ceil_grid(shape, dtype.format)
     values, _ = sdfg.add_array(
         f"{name}_values", [*grid, *tile], dtype.compute_typeclass, transient=True, find_new_name=True
     )
@@ -62,7 +62,7 @@ def tile_array(sdfg: dace.SDFG, name: str, dtype: BlockedFloat) -> BlockedBindin
             if boundary or subset is None or subset.num_elements() != 1:
                 edge.data.subset = array_memlet(sdfg, values).subset
             else:
-                blocks, lanes = physical_indices(dtype.format.tile, [str(index) for index in subset.min_element()])
+                blocks, lanes = physical_indices(dtype.format, [str(index) for index in subset.min_element()])
                 edge.data.subset = subsets.Range.from_string(", ".join(blocks + lanes))
             edge.data.data = values
         for node in state.data_nodes():
@@ -76,11 +76,7 @@ def tile_array(sdfg: dace.SDFG, name: str, dtype: BlockedFloat) -> BlockedBindin
         original_descriptor=original,
         logical_shape=shape,
         block_grid=grid,
-        tile=dtype.format.tile,
-        data_dtype=dtype.format.data_dtype.name,
-        scale_dtype=dtype.format.scale_dtype.name,
-        compute_dtype=dtype.compute_dtype.name,
-        scale_policy=dtype.format.policy,
+        dtype=dtype,
     )
 
 

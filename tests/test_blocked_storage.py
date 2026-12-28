@@ -1,5 +1,5 @@
 # Copyright 2026 ETH Zurich and the FP-Arena authors. All rights reserved.
-"""Public-contract tests for blocked metadata, SoA codecs, and rescaling."""
+"""lower_blocked_storage on tiled programs, and rescale_blocked_array."""
 
 import copy
 import json
@@ -14,7 +14,7 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 
 import fp_arena
-from fp_arena.blocked import BlockedArrays, BlockedFormat
+from fp_arena.blocked import BlockedArrays, BlockedFormat, ScalePolicy
 from fp_arena.blocked import decode as reference_decode
 from fp_arena.blocked import encode as reference_encode
 from fp_arena.flavour import EXTENDED, ExtendedOnlyError
@@ -52,10 +52,9 @@ def binding(
         original_descriptor=descriptor,
         logical_shape=(shape,),
         block_grid=(block_grid,),
-        tile=(tile_extent, 1, 1),
-        scale_dtype=scale,
-        compute_dtype=compute,
-        scale_policy=policy,
+        dtype=fp_arena.blocked_float(
+            tile=(tile_extent, 1, 1), scale_dtype=scale, policy=policy, compute_dtype=compute
+        ),
     )
 
 
@@ -182,10 +181,7 @@ def heat3d_packed_sdfg(
             original_descriptor=dace.data.Array(dace.float64, [dace.symbol("N")] * 3),
             logical_shape=shape,
             block_grid=block_grid,
-            tile=tile,
-            scale_dtype="float64",
-            compute_dtype="float64",
-            scale_policy=policy,
+            dtype=fp_arena.blocked_float(tile=tile, policy=policy),
         )
     sdfg = dace.SDFG("blocked_heat3d")
     sdfg.add_symbol("N", dace.int64)
@@ -277,7 +273,7 @@ def heat3d_reference(
     a: np.ndarray, b: np.ndarray, policy: str = "linear", tile: tuple[int, int, int] = (2, 2, 2)
 ) -> tuple[BlockedArrays, BlockedArrays]:
     """Encode A and B, then the half steps A -> B and B -> A, each storing the interior with :func:`tile_store`."""
-    fmt = BlockedFormat(tile=tile, policy=policy)
+    fmt = BlockedFormat(tile=tile, policy=ScalePolicy(policy))
     stored_a = reference_encode(a, fmt)
     stored_b = reference_encode(b, fmt)
     interior = (slice(1, -1),) * 3
@@ -299,7 +295,7 @@ def stencil_reference(
     storage: bool = False,
 ) -> Any:
     np_compute = NUMPY[compute]
-    fmt = BlockedFormat(scale_dtype=NUMPY[scale], tile=(tile_extent, 1, 1), policy=policy)
+    fmt = BlockedFormat(scale_dtype=NUMPY[scale], tile=(tile_extent, 1, 1), policy=ScalePolicy(policy))
     decoded_a = reference_decode(reference_encode(a, fmt, compute_dtype=np_compute), np_compute)
     updated = np.zeros_like(decoded_a)
     updated[1:-1] = (decoded_a[:-2] + decoded_a[2:]) / np_compute(2)
@@ -338,10 +334,7 @@ def test_asymmetric_rank2_sdfg_matches_numpy_layout() -> None:
             original_descriptor=dace.data.Array(dace.float64, [dace.symbol(extent) for extent in shape]),
             logical_shape=shape,
             block_grid=block_grid,
-            tile=(3, 2, 1),
-            scale_dtype="float64",
-            compute_dtype="float64",
-            scale_policy="linear",
+            dtype=fp_arena.blocked_float(tile=(3, 2, 1)),
         )
     sdfg = dace.SDFG("blocked_rank2_asymmetric")
     sdfg.add_symbol("M", dace.int64)
@@ -504,8 +497,8 @@ def test_canonical_relayout_symbols_lower_and_execute(policy: str) -> None:
     np.testing.assert_array_equal(actual_b, stencil_reference(SUCCESS_A, SUCCESS_B, 4, policy,
                                                                    "float64", "float64"))
     fp_arena.check_blocked_status(statuses)
-    assert result.arrays["A"].metadata["block_grid"] == ["__int_floor(N + 3, 4)"]
-    assert result.arrays["B"].metadata["block_grid"] == ["__int_floor(N + 3, 4)"]
+    assert result.arrays["A"].block_grid == ("__int_floor(N + 3, 4)",)
+    assert result.arrays["B"].block_grid == ("__int_floor(N + 3, 4)",)
 
 
 def test_biased_floor_grid_with_wrong_bias_is_refused_immutably() -> None:
@@ -764,7 +757,7 @@ def test_a_store_at_a_constant_offset_of_the_parameters(tile_extent: int) -> Non
             original_descriptor=dace.data.Array(dace.float64, [dace.symbol("M"), dace.symbol("N")]),
             logical_shape=("M", "N"),
             block_grid=("M", grid("N", tile_extent)),
-            tile=(tile_extent, 1, 1),
+            dtype=fp_arena.blocked_float(tile=(tile_extent, 1, 1)),
         )
     sdfg = dace.SDFG("blocked_offset_store")
     sdfg.add_symbol("M", dace.int64)
@@ -1029,12 +1022,12 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
     stored = stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64", storage=True)
     expected = reference_decode(reference_rescale(stored))
     np.testing.assert_array_equal(actual_b, expected)
-    assert result.metadata["scale_policy"] == "linear"
+    assert result.dtype.format.policy is fp_arena.ScalePolicy.LINEAR
 
     proposed_sdfg = copy.deepcopy(lowered.sdfg)
     proposed_sdfg.add_array("proposed", [grid("N", 2)], dace.float64)
     fixed = fp_arena.rescale_blocked_array(
-        proposed_sdfg, lowered.arrays["B"], new_scales="proposed", scale_policy="power_of_two"
+        proposed_sdfg, lowered.arrays["B"], new_scales="proposed", scale_policy=fp_arena.ScalePolicy.POWER_OF_TWO
     )
     fixed_a = SUCCESS_A.copy()
     fixed_b = SUCCESS_B.copy()
@@ -1054,7 +1047,7 @@ def test_whole_array_refit_and_fixed_scale_failure() -> None:
     np.testing.assert_array_equal(
         fixed_b, stencil_reference(SUCCESS_A, SUCCESS_B, 2, "linear", "float64", "float64")
     )
-    assert fixed.metadata["scale_policy"] == "power_of_two"
+    assert fixed.dtype.format.policy is fp_arena.ScalePolicy.POWER_OF_TWO
 
 
 def test_fixed_scale_refit_constructs_proposed_memlet_without_textual_name_replacement() -> None:
@@ -1129,7 +1122,7 @@ def fixed_sdfg(name: str) -> tuple[Any, dict[str, fp_arena.BlockedBinding]]:
     sdfg.add_array("V", [2, 4], dace.float64, transient=True)
     sdfg.add_array("S", [2], dace.float64, transient=True)
     record = fp_arena.BlockedBinding(
-        "V", "S", "A", dace.data.Array(dace.float64, [8]), ("8",), ("2",), (4, 1, 1)
+        "V", "S", "A", dace.data.Array(dace.float64, [8]), ("8",), ("2",), fp_arena.blocked_float(tile=(4, 1, 1))
     )
     return sdfg, {"V": record}
 
@@ -1224,7 +1217,7 @@ def test_a_fortran_ordered_source_is_encoded_and_strided_tiles_are_refused() -> 
         external_edges=True,
     )
     source = dace.data.Array(dace.float64, [2, 4], strides=[1, 2])
-    records = {"V": fp_arena.BlockedBinding("V", "S", "A", source, ("2", "4"), ("1", "2"), (2, 2, 1))}
+    records = {"V": fp_arena.BlockedBinding("V", "S", "A", source, ("2", "4"), ("1", "2"), fp_arena.blocked_float(tile=(2, 2, 1)))}
     result = fp_arena.lower_blocked_storage(sdfg, records)
     a, b = np.asfortranarray(np.arange(8.0).reshape(2, 4)), np.zeros((2, 4))
     result.sdfg(A=a, B=b, **{result.arrays["A"].status: np.zeros((1, 2, 2, 2), np.int32)})
