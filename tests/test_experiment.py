@@ -2,6 +2,8 @@
 # DaCe annotations name symbols (dace.float64[N]): valid DaCe, not type expressions.
 # pyright: reportInvalidTypeForm=false
 
+import importlib
+import sys
 from typing import Any
 
 import dace
@@ -10,6 +12,7 @@ import pytest
 from scipy import stats
 
 import fp_arena  # noqa: F401
+from fp_arena import flavour
 from fp_arena.search import (
     METRICS,
     ErrorAnalysisConfig,
@@ -949,3 +952,15 @@ def test_noise_on_a_scalar_argument_reaches_the_program() -> None:
 
     assert result.errors["c"].rel_max == pytest.approx(1e-3)
     assert args["s"] == pytest.approx(2.002) and np.isscalar(args["s"])
+
+
+# Reproducer (never remove): on spcl's dace, importing the CloudSC builder failed on a dace-extended module, and the
+# storage-format example then ran no problem at all.
+def test_cloudsc_builder_on_spcl_dace_names_the_extended_extra(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "dace.transformation.passes.canonicalize.pipeline", None)
+    monkeypatch.delitem(sys.modules, "fp_arena.corpus.build_cloudsc", raising=False)
+    monkeypatch.setattr(flavour, "EXTENDED", False)
+    builder = importlib.import_module("fp_arena.corpus.build_cloudsc")
+
+    with pytest.raises(flavour.ExtendedOnlyError, match="dace-extended"):
+        builder.build_cloudsc_sdfg()
