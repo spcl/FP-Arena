@@ -2,9 +2,8 @@
 """
 FP-Arena float types as DaCe typeclasses.
 
-Each type stores like its numpy counterpart and emits its own C++ value type
-(``runtime/include/fp_arena``). :func:`register` adds them to DaCe's registries
-at import time; DaCe itself is not changed.
+Each type has a numpy layout and its own C++ value type (``runtime/include/fp_arena``).
+:func:`register` adds them to DaCe's registries at import. DaCe itself stays unchanged.
 """
 
 import ctypes
@@ -25,13 +24,13 @@ from fp_arena.storage import StorageFormat, encode, quantize
 
 
 def inject(name: str, tc: object) -> None:
-    """Expose ``tc`` as ``dace.<name>`` and ``dace.dtypes.<name>`` (DaCe resolves type names there)."""
+    """DaCe resolves type names in ``dace`` and ``dace.dtypes``."""
     dace_dtypes.__dict__[name] = tc
     dace.__dict__[name] = tc
 
 
 class SRFloat(dace_dtypes.typeclass):
-    """A stochastically-rounded float: numpy storage, ``fp_arena::<name>`` arithmetic."""
+    """A float with stochastic rounding."""
 
     def __init__(self, numpy_type: type, name: str) -> None:
         super().__init__(numpy_type, typename=name)
@@ -144,10 +143,9 @@ class StorageFloat(typeclass):
     """
     A storage-only float with ``e`` exponent and ``m`` mantissa bits (``fp_arena::storage_float<E, M, Signed>``).
 
-    It is held in the smallest unsigned integer that fits, so its arrays are
-    unsigned-integer arrays of the bits (see :mod:`fp_arena.storage`). It cannot
-    compute: a value is decoded to a native float before every use. Create one
-    with :func:`storage_float`; equal formats give the same object.
+    The smallest unsigned integer that fits holds the bits (see :mod:`fp_arena.storage`). The type cannot compute.
+    Every use decodes a value to a native float. Create one with :func:`storage_float`. Equal formats give the
+    same object.
     """
 
     def __init__(self, fmt: StorageFormat) -> None:
@@ -162,7 +160,7 @@ class StorageFloat(typeclass):
 
     @property
     def compute_typeclass(self) -> typeclass:
-        """The native type a value decodes to exactly (float32 if it fits, else float64)."""
+        """The narrowest native type that holds every value exactly."""
         return dace.float32 if self.format.compute_dtype == numpy.float32 else dace.float64
 
     def to_string(self) -> str:
@@ -183,7 +181,7 @@ class StorageFloat(typeclass):
         return (storage_float, (fmt.e, fmt.m, fmt.signed))
 
     def __call__(self, value: float = 0) -> numpy.generic:
-        """``value`` encoded: the storage bits as a numpy unsigned scalar."""
+        """:returns: the storage bits of ``value``."""
         return cast(numpy.generic, encode(value, self.format)[()])
 
     def as_ctypes(self) -> UintCtype:
@@ -206,7 +204,7 @@ def cached_storage_float(e: int, m: int, signed: bool) -> StorageFloat:
 
 
 def storage_float(e: int, m: int, signed: bool = True) -> StorageFloat:
-    """The storage float typeclass with ``e`` exponent and ``m`` mantissa bits, e.g. ``storage_float(5, 2)``."""
+    """The storage float type with ``e`` exponent and ``m`` mantissa bits."""
     return cached_storage_float(int(e), int(m), bool(signed))
 
 
@@ -245,11 +243,8 @@ class BlockedFloat(typeclass):
     """
     Blocked floating-point storage: an integer payload per element and one scale per tile.
 
-    The typeclass is the payload integer (``std::int8_t``), so an array of it holds the packed
-    payload and a separate array holds the scales (the SoA layout). It describes the format:
-    payload and scale dtypes, ``(X, Y, Z)`` tile, scale policy and the native compute dtype a
-    value decodes to. The payload supports only decode, encode and rescale, never arithmetic.
-    Create one with :func:`blocked_float`; equal formats give the same object.
+    An array of this type holds the integer payload. A second array holds the scales. The payload supports
+    decode, encode and rescale only. Create one with :func:`blocked_float`. Equal formats give the same object.
     """
 
     def __init__(self, fmt: BlockedFormat, compute_dtype: numpy.dtype) -> None:
@@ -384,9 +379,9 @@ def blocked_float(
 class StorageOnly(typeclass):
     """Storage-only wrapper around *base*: ``storage_only(dace.float16)`` stores fp16.
 
-    A storage-only type is the identity element of the promotion join: ``storage_only(X) join T == T``
-    for every strong T, and ``storage_only(X) join storage_only(Y) == storage_only(X join Y)``. Its descriptor
-    allocates and copies like ``base``; only the lowering turns it into ``base`` + casts.
+    It never decides a compute type: ``storage_only(X) join T == T`` for every strong ``T``, and
+    ``storage_only(X) join storage_only(Y) == storage_only(X join Y)``. Its descriptor allocates and copies like
+    ``base``. The precision pass lowers it to ``base`` and casts.
     """
 
     def __init__(self, base: typeclass) -> None:
@@ -450,18 +445,16 @@ class StorageOnly(typeclass):
 
 @functools.cache
 def storage_only(base: typeclass) -> StorageOnly:
-    """The storage-only wrapper of *base*, e.g. ``storage_only(dace.float16)``; cached per base."""
+    """The storage-only wrapper of ``base``."""
     return StorageOnly(base)
 
 
 class Weak(typeclass):
     """Weakly typed float literals: pass ``weak(dace.float64)`` as ``constant_type``.
 
-    A weak literal adopts the type of the operation it appears in, as a Python scalar
-    does in JAX: in ``0.5 * a`` the literal is fp16 when ``a`` is fp16 and fp64 when
-    ``a`` is fp64. It is the identity of the promotion join, so it never widens an
-    operation. A literal with no floating-point operand (``b = 0.5``) takes ``base``.
-    Only literals are weak; an array or symbol cannot take this type.
+    A weak literal takes the type of its operation, as a Python scalar does in JAX. It never widens an
+    operation. A literal with no floating-point operand (``b = 0.5``) takes ``base``. Arrays and symbols cannot
+    take this type.
     """
 
     def __init__(self, base: typeclass) -> None:
@@ -486,12 +479,12 @@ class Weak(typeclass):
 
 @functools.cache
 def weak(base: typeclass) -> Weak:
-    """Weak literals falling back to *base*, e.g. ``weak(dace.float64)``; cached per base."""
+    """Weak literals that fall back to ``base``."""
     return Weak(base)
 
 
 def register() -> dict[str, SRFloat]:
-    """Register the FP-Arena types as ``dace.<name>``; idempotent. Returns the registered types."""
+    """Register the FP-Arena types as ``dace.<name>``. Safe to call twice."""
     for name, tc in FP_ARENA_TYPECLASSES.items():
         dace_serialize._DACE_SERIALIZE_TYPES.setdefault(name, tc)
         inject(name, tc)
@@ -518,11 +511,11 @@ taught = False
 
 def teach_dace_types() -> None:
     """
-    Make DaCe infer result types and render Fill literals for the types numpy does not have; idempotent.
+    Teach DaCe's type inference and Fill literals the types numpy lacks. Safe to call twice.
 
-    - mpfr outranks every other float, the higher precision wins (the rule of the precision pass).
-    - A storage float is an unsigned integer to numpy: its compute type decides.
-    - A blocked payload is an integer to the compiler: arithmetic on it is refused.
+    - mpfr outranks every other float, as in the precision pass. The higher precision wins.
+    - numpy sees a storage float as an unsigned integer, so its compute type decides.
+    - The compiler sees a blocked payload as an integer, so arithmetic on it is refused.
     """
     global taught
     if taught:
@@ -547,7 +540,7 @@ def teach_dace_types() -> None:
 
     def numpy_scalar(value: Any, dtype: typeclass) -> Any:
         if isinstance(dtype, mpfr):
-            # A double, which mpfr assigns from. Its size never matches mpfr_t, so no fill of an mpfr array
+            # mpfr assigns from a double. Its size never matches mpfr_t. So no fill of an mpfr array
             # becomes a memset, which would clobber the limb pointer.
             return numpy.float64(value)
         if isinstance(dtype, StorageFloat):
