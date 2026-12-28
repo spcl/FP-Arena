@@ -63,13 +63,18 @@ PRECISE_MATH_ENVIRONMENTS = (FPArenaSR, FPArenaBlocked, MPFR)
 
 
 def type_strings(sdfg: dace.SDFG) -> Iterator[str]:
-    """:returns: every data C type and tasklet body in ``sdfg`` and its nested SDFGs.
+    """:returns: every data C type, tasklet body and control flow expression in ``sdfg`` and its nested SDFGs.
 
     A blocked library node, not yet expanded, stands for its codec calls.
     """
     for nested in sdfg.all_sdfgs_recursive():
         for desc in nested.arrays.values():
             yield desc.dtype.ctype
+        for edge in nested.all_interstate_edges():
+            yield edge.data.condition.as_string
+            yield from edge.data.assignments.values()
+        for block in nested.all_control_flow_blocks():
+            yield from (code.as_string for code in block.get_meta_codeblocks())
         for state in nested.states():
             for node in state.nodes():
                 if isinstance(node, nodes.Tasklet):

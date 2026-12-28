@@ -9,6 +9,7 @@ import dace
 import numpy as np
 import pytest
 from dace.codegen.exceptions import CompilationError
+from dace.sdfg.state import LoopRegion
 
 import fp_arena
 from fp_arena.extensions import strip_fast_math
@@ -126,3 +127,30 @@ def test_precise_math_removes_every_flag_that_reassociates() -> None:
     """Reproducer (never remove): -Ofast and -funsafe-math-optimizations stayed, and stochastic rounding was off."""
     args = "-O3 -Ofast -funsafe-math-optimizations -fassociative-math -ffast-math -march=native"
     assert strip_fast_math(args) == "-O3 -O3 -march=native"
+
+
+# Reproducer (never remove): a codec call that only control flow made got no header, and the build failed.
+def test_a_codec_call_on_an_interstate_edge_gets_its_header() -> None:
+    sdfg = dace.SDFG("interstate_codec_call")
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_symbol("x", dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    last = sdfg.add_state("last")
+    sdfg.add_edge(first, last, dace.InterstateEdge(assignments={"x": "blocked_decode(3, 0.5)"}))
+    tasklet = last.add_tasklet("store", {}, {"o"}, "o = x")
+    last.add_edge(tasklet, "o", last.add_write("out"), None, dace.Memlet("out[0]"))
+    out = np.zeros(1)
+
+    sdfg(out=out)
+
+    assert out[0] == 1.5
+
+
+# Reproducer (never remove): a codec call in a loop condition needed no environment.
+def test_a_codec_call_in_a_loop_condition_needs_the_blocked_runtime() -> None:
+    sdfg = dace.SDFG("loop_codec_call")
+    loop = LoopRegion("loop", "i < blocked_decode(3, 2.0)", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True)
+
+    assert fp_arena.required_environments(sdfg) == {"fp_arena.environments.FPArenaBlocked"}
