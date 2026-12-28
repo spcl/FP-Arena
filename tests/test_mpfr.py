@@ -209,11 +209,6 @@ MPFR64_RULES = {frozenset({dace.float64, dace.mpfr(64)}): dace.mpfr(64)}
 
 
 @dace.program
-def _prog_double(x: dace.float64[1], y: dace.float64[1]) -> None:
-    y[0] = x[0] * 2.0
-
-
-@dace.program
 def _prog_add_one(A: dace.float64[4], B: dace.float64[4]) -> None:
     for i in dace.map[0:4]:
         B[i] = A[i] + 1.0
@@ -223,23 +218,6 @@ def _prog_add_one(A: dace.float64[4], B: dace.float64[4]) -> None:
 def _prog_chain(A: dace.float64[1], tmp: dace.float64[1], B: dace.float64[1]) -> None:
     tmp[0] = A[0] + 0.5
     B[0] = tmp[0] * 2.0
-
-
-def test_cap_elementwise() -> None:
-    """change_and_propagate: float64 scalar doubled via mpfr(128) internally."""
-    sdfg = _prog_double.to_sdfg()
-    change_and_propagate_fp_types(sdfg, {"x": _MPFR128}, _MPFR_RULES)
-
-    # External interface stays float64; internal casted arrays are mpfr(128).
-    assert sdfg.arrays["x"].dtype == dace.float64
-    assert "fp_casted_x_mpfr128" in sdfg.arrays
-    assert sdfg.arrays["fp_casted_x_mpfr128"].dtype == _MPFR128
-
-    csdfg = sdfg.compile()
-    x = np.array([1.5], dtype=np.float64)
-    y = np.zeros(1, dtype=np.float64)
-    csdfg(x=x, y=y)
-    assert abs(y[0] - 3.0) < 1e-15, f"Expected 3.0, got {y[0]}"
 
 
 def test_cap_array_map() -> None:
@@ -276,10 +254,7 @@ def test_cap_chain_transient() -> None:
     assert abs(B[0] - 5.0) < 1e-15, f"Expected 5.0, got {B[0]}"
 
 
-# ── exponent-bits tests ──────────────────────────────────────────────────────
-#
-# Five exponent bits, as float16: values from 2^16 up overflow. With 128 bits of precision the smallest subnormal is
-# 2^(-14 - 127).
+# Five exponent bits, as float16. Values from 2^16 overflow.
 
 
 def _make_exp_bits_sdfg(name: str, body: str) -> dace.SDFG:

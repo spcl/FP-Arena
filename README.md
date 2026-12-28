@@ -66,6 +66,10 @@ This computes `a * b + c` with stochastic rounding.
 **Stochastic rounding** rounds up or down at random. The probability follows the distance to each neighbor. On
 average the result is exact.
 
+**MPFR exponent width.** The exponent is unlimited by default. A C++ tasklet can set an IEEE exponent width with
+`dace::set_mpfr_exponent_bits(bits)`, declared in `fp_arena/mpfr.h`. Call it in a state before the computation. The
+width holds for the whole process until you set it again. `0` removes the limit.
+
 **Storage floats** only hold data. All arithmetic uses a native float.
 
 - Stores round to nearest even. Loads are exact.
