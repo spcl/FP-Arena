@@ -2,6 +2,11 @@
 
 # Changelog
 
+## Unreleased
+
+- On AArch64, a double rounds to float16 with one instruction. A store on Grace takes 0.8 ns, before 2.9 ns. The results
+  are the same. Other machines keep the integer code.
+
 ## 0.8.0 (2026-12-28)
 
 - `apply_blocked_storage` stores named arrays of an ordinary program in blocked storage. It cuts the tiles itself. It
