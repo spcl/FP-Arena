@@ -291,6 +291,32 @@ def test_sr_operators_take_every_number_on_both_sides(sr: dace.dtypes.typeclass)
     assert column == per_other - 1
 
 
+def test_round_to_half_agrees_with_numpy() -> None:
+    """Every half, every midpoint of two halves and their neighbours in double. AArch64 rounds with an instruction,
+    other machines with integer code."""
+    halves = np.arange(2**16, dtype=np.uint16).view(np.float16).astype(np.float64)
+    finite = np.unique(halves[np.isfinite(halves)])
+    points = np.concatenate([finite, (finite[1:] + finite[:-1]) / 2, [65520.0, -65520.0, 1e300, -1e300, 5e-324, -0.0]])
+    values = np.concatenate(
+        [points, np.nextafter(points, np.inf), np.nextafter(points, -np.inf), [np.inf, -np.inf, np.nan]]
+    )
+    sdfg = dace.SDFG("round_to_half_values")
+    sdfg.add_array("A", [values.size], dace.float64)
+    sdfg.add_array("B", [values.size], dace.float32)
+    code = "_out = fp_arena::round_to_half(_in);"
+    tasklet, *_ = sdfg.add_state().add_mapped_tasklet(
+        "round", {"i": f"0:{values.size}"}, {"_in": dace.Memlet("A[i]")}, code, {"_out": dace.Memlet("B[i]")},
+        language=dace.Language.CPP, external_edges=True,
+    )  # fmt: skip
+    tasklet.environments = {dace.nodes.full_class_path(fp_arena.FPArenaSR)}
+    rounded = np.zeros(values.size, np.float32)
+    sdfg(A=values, B=rounded)
+    with np.errstate(over="ignore"):
+        expected = values.astype(np.float16).astype(np.float32)
+    np.testing.assert_array_equal(rounded, expected)
+    np.testing.assert_array_equal(np.signbit(rounded[:-1]), np.signbit(expected[:-1]))
+
+
 def test_operators_of_two_sr_types_round_to_the_wider() -> None:
     """Reproducer (never remove): float16sr + float32sr was ambiguous. A result in plain float would not round
     stochastically, so the types are asserted in C++."""

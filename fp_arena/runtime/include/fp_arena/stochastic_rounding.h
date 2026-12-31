@@ -28,6 +28,13 @@
 #define FP_ARENA_DEVICE_CODE
 #endif
 
+// AArch64 converts a double to binary16 in one instruction and rounds once. GCC 13 and Clang 15 are the first with
+// ``_Float16`` in C++. x86 has no such instruction before AVX512-FP16.
+#if defined(__aarch64__) && !defined(__CUDACC__) && !defined(__HIPCC__) && \
+    ((defined(__clang__) && __clang_major__ >= 15) || (!defined(__clang__) && __GNUC__ >= 13))
+#define FP_ARENA_NATIVE_HALF_ROUNDING
+#endif
+
 // The error-free transforms need strict IEEE rounding. ``import fp_arena``
 // builds without fast-math, so they need no ``volatile`` barriers.
 
@@ -235,7 +242,14 @@ FP_ARENA_HD inline uint16_t round_to_half_bits(double x) {
 
 // The value of *x* rounded to binary16 once, as a float (exact).
 FP_ARENA_HD inline float round_to_half(double x) {
+#if defined(FP_ARENA_NATIVE_HALF_ROUNDING)
+    // Not a cast: GCC vectorizes it as double -> float -> half, which rounds twice.
+    _Float16 half;
+    asm("fcvt %h0, %d1" : "=w"(half) : "w"(x));
+    return static_cast<float>(half);
+#else
     return static_cast<float>(half_bits_to_double(round_to_half_bits(x)));
+#endif
 }
 
 //==========================================================================

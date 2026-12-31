@@ -84,3 +84,31 @@ jobs:
         rm -rf .dacecache tests/.dacecache
         # tests/conftest.py gives each xdist worker its own DaCe build folder.
         OMP_NUM_THREADS=2 pytest -v -m "not gpu" -n auto tests/
+
+  # AArch64 rounds a double to float16 with an instruction, x86 with integer code.
+  arm:
+    if: ${{ !contains(github.event.pull_request.labels.*.name, 'no-ci') }}
+    runs-on: ubuntu-24.04-arm
+    name: rounding tests (AArch64)
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install build toolchain
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build gcc g++ libgomp1 libmpfr-dev openmpi-bin libopenmpi-dev
+
+    - name: Install FP-Arena with DaCe
+      run: |
+        rm -f ~/.dace.conf
+        python -m pip install --upgrade pip
+        pip install ".[dace,testing]"
+
+    - name: Run the rounding tests
+      run: |
+        OMP_NUM_THREADS=2 pytest -v -m "not gpu" -n auto tests/test_stochastic_rounding.py
+        OMP_NUM_THREADS=2 pytest -v -m "not gpu" -n auto tests/test_change_and_propagate_fp_types.py -k half
