@@ -243,7 +243,10 @@ FP_ARENA_HD inline uint16_t round_to_half_bits(double x) {
 // The value of *x* rounded to binary16 once, as a float (exact).
 FP_ARENA_HD inline float round_to_half(double x) {
 #if defined(FP_ARENA_NATIVE_HALF_ROUNDING)
-    return static_cast<float>(static_cast<_Float16>(x));
+    // Not a cast: GCC vectorizes it as double -> float -> half, which rounds twice.
+    _Float16 half;
+    asm("fcvt %h0, %d1" : "=w"(half) : "w"(x));
+    return static_cast<float>(half);
 #else
     return static_cast<float>(half_bits_to_double(round_to_half_bits(x)));
 #endif

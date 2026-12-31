@@ -4,8 +4,8 @@
 
 ## Unreleased
 
-- On AArch64, a double rounds to float16 with one instruction. A store on Grace takes 0.8 ns, before 2.9 ns. The results
-  are the same. Other machines keep the integer code.
+- On AArch64, a double rounds to float16 with one instruction. A store on Grace takes 0.9 ns, before 2.3 ns or more. The
+  results are the same. Other machines keep the integer code.
 
 ## 0.8.0 (2026-12-28)
 
