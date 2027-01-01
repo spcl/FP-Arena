@@ -74,12 +74,13 @@ def newest(name: str) -> str:
 
 
 def order(version: str) -> tuple[tuple[int, ...], str, int]:
-    """Sort key of X.Y.Z or a pre-release of it (2.0.0a8), which comes before its final version."""
-    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:(a|b|rc)([0-9]+))?", version)
+    """Sort key of X.Y.Z. A pre-release (2.0.0a8) comes before it, a post-release (1.2.1.post1) after it."""
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)*)(?:(a|b|rc|\.post)([0-9]+))?", version)
     if match is None:
         sys.exit(f"cannot order version {version!r}")
     numbers = tuple(int(part) for part in match.group(1).split("."))
-    return numbers + (0,) * (4 - len(numbers)), match.group(2) or "z", int(match.group(3) or 0)
+    stage = {"a": "0a", "b": "1b", "rc": "2rc", None: "3final", ".post": "4post"}[match.group(2)]
+    return numbers + (0,) * (4 - len(numbers)), stage, int(match.group(3) or 0)
 
 
 for name in OURS:
